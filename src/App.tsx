@@ -49,21 +49,58 @@ function useVisualViewport() {
     if (!viewport) return
 
     const root = document.documentElement
-    function update() {
-      // Leave pinch zoom under browser control.
-      if (!viewport || viewport.scale !== 1) return
-      root.style.setProperty('--viewport-height', `${viewport.height}px`)
-      root.style.setProperty('--viewport-top', `${viewport.offsetTop}px`)
-    }
+    let frame = 0
+    let settle = 0
+    let restoreScroll = false
 
-    update()
-    viewport.addEventListener('resize', update)
-    viewport.addEventListener('scroll', update)
-    return () => {
-      viewport.removeEventListener('resize', update)
-      viewport.removeEventListener('scroll', update)
+    function clearViewport() {
       root.style.removeProperty('--viewport-height')
       root.style.removeProperty('--viewport-top')
+    }
+
+    function update() {
+      if (!viewport || Math.abs(viewport.scale - 1) > 0.01) {
+        // Restore the CSS viewport while native pinch zoom is active.
+        clearViewport()
+        return
+      }
+
+      if (restoreScroll && !document.activeElement?.matches('textarea, input, select, [contenteditable="true"]')) {
+        if (window.scrollX || window.scrollY) window.scrollTo(0, 0)
+      }
+      root.style.setProperty('--viewport-height', `${viewport.height}px`)
+      root.style.setProperty('--viewport-top', `${Math.max(0, viewport.offsetTop)}px`)
+    }
+
+    function schedule() {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(update)
+    }
+
+    function settleViewport(event: Event) {
+      restoreScroll = event.type !== 'focusin'
+      schedule()
+      clearTimeout(settle)
+      settle = window.setTimeout(() => {
+        update()
+        restoreScroll = false
+      }, 400)
+    }
+
+    const layoutEvents = ['resize', 'orientationchange', 'pageshow', 'focusin', 'focusout']
+    schedule()
+    viewport.addEventListener('resize', schedule)
+    viewport.addEventListener('scroll', schedule)
+    layoutEvents.forEach((event) => window.addEventListener(event, settleViewport))
+    document.addEventListener('visibilitychange', settleViewport)
+    return () => {
+      cancelAnimationFrame(frame)
+      clearTimeout(settle)
+      viewport.removeEventListener('resize', schedule)
+      viewport.removeEventListener('scroll', schedule)
+      layoutEvents.forEach((event) => window.removeEventListener(event, settleViewport))
+      document.removeEventListener('visibilitychange', settleViewport)
+      clearViewport()
     }
   }, [])
 }
