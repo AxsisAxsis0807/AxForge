@@ -2,7 +2,7 @@
 /// <reference types="@webgpu/types" />
 
 import { type Command, type Gpu, type Phase, type Update } from './protocol'
-import { clearCache, discoverRevision, downloadFile, readManifest, writeManifest } from './storage'
+import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, writeManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const emit = (message: Update) => worker.postMessage(message)
@@ -88,7 +88,7 @@ async function download(signal: AbortSignal) {
   const existing = await readManifest(false)
   const metadata = existing
     ? { ...existing, sizes: new Map(Object.entries(existing.files)) }
-    : await discoverRevision(signal)
+    : await discoverRevision(signal, await findCachedRevision())
   const { revision, license } = metadata
   const sizes = new Map<string, number | undefined>(metadata.sizes)
   const files: Record<string, number> = {}

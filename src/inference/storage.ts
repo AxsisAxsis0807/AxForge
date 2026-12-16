@@ -42,7 +42,8 @@ export async function readManifest(verifyFiles = true): Promise<Manifest | null>
   try {
     const handle = await (await directory()).getFileHandle(manifestName)
     const manifest = JSON.parse(await (await handle.getFile()).text()) as Manifest
-    if (!Object.keys(manifest.files).length) return null
+    if (!manifest?.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files) ||
+        !Object.keys(manifest.files).length) return null
     if (!/^[a-f0-9]{40}$/.test(manifest.revision)) return null
     for (const [path, size] of verifyFiles ? Object.entries(manifest.files) : []) {
       if (!size || (await cachedFile(manifest.revision, path))?.size !== size) return null
@@ -52,6 +53,21 @@ export async function readManifest(verifyFiles = true): Promise<Manifest | null>
     if (isMissing(error) || error instanceof SyntaxError) return null
     throw error
   }
+}
+
+export async function findCachedRevision() {
+  const revisions = new Set<string>()
+  try {
+    const folder = await directory()
+    for await (const [name] of folder.entries()) {
+      const match = /^([a-f0-9]{40})-/.exec(name)
+      if (match) revisions.add(match[1])
+    }
+  } catch (error) {
+    if (!isMissing(error)) throw error
+  }
+  if (revisions.size > 1) throw new Error('複数のキャッシュリビジョンがあり、修復対象を特定できません。既存ファイルは保持されています。')
+  return revisions.values().next().value
 }
 
 export async function clearCache() {
@@ -103,6 +119,9 @@ export async function downloadFile(
 ) {
   signal.throwIfAborted()
   const existing = await cachedFile(revision, path)
+  if (existing?.size && expected === undefined) {
+    throw new Error(`${path}: 配布サイズを確認できないため、取得済みファイルを保持しました。`)
+  }
   if (expected && existing?.size === expected) {
     if (!path.endsWith('.json')) return expected
     try {
