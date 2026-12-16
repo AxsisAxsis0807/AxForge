@@ -58,3 +58,12 @@
 - Qwen3.5 4B、ローカル推論エンジン、モデル取得、RAM・推論速度の最適化、履歴の永続化、GitHub 連携、ファイル編集、PDF、アプリ内 UI プレビュー、ツール呼び出し、自律実行・自己修正、複数専門エージェントは後工程。
 - 推論の接続点は `src/chat/runtime.ts` の `ChatModelAdapter`。実アダプター接続時は `src/chat/Thread.tsx` の未接続用の送信処理を公式 Composer の送信処理に切り替える。履歴保存時は assistant-ui のランタイムアダプターを検討する。
 - 次の指示に従い、同じ作業ブランチと Draft PR に追加する。iPhone 実機が利用できる場合は未検証項目を確認する。
+
+# Phase 1 第2回（2/10）
+
+開始コミット `94ca3ab1f775d042b0581b8a178afa446a96056f`。Draft PR #1 の先頭と一致。チャットは従来のランタイムで維持し、独立した検証画面を追加する。
+
+Transformers.js 4.3.2（Apache-2.0）は Qwen3.5 の causal LM とテキスト専用セッションを提供し、Web 版は ONNX Runtime Web 1.31.0-dev.20260914-8d85527a0（MIT）を使用する。
+lofi-agent（現 tanstack-ai-browser、MIT）の Safari 向け OPFS、外部重みの逐次読込、prefill の実装を調査。参考実装が挙げる Qwen3.5 の実績は主に別サイズであり、今回の 4B の実機実績には含めない。
+
+Cloud の Hugging Face モデル・Space は HTTP 403。許可ドメインの追加も公開環境設定により拒否された。モデル配布物と Space の直接確認、実モデルテストは現時点で未実施。次にランタイムと検証画面を実装する。
