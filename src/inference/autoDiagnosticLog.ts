@@ -1,4 +1,4 @@
-export const lowChecks = ['webgpu', 'wasm', 'jspi', 'asyncify', 'opfs', 'config', 'tokenizer', 'onnx'] as const
+export const lowChecks = ['webgpu', 'gpu-limits', 'gpu-allocation', 'wasm', 'jspi', 'asyncify', 'opfs', 'tensor-range', 'config', 'tokenizer', 'onnx'] as const
 export const fullChecks = ['4b-standard', '4b-ultra'] as const
 export type LowCheck = typeof lowChecks[number]
 export type FullCheck = typeof fullChecks[number]
@@ -9,8 +9,12 @@ export type Measurement = Record<string, unknown>
 export type Sample = { at: number; stage: string; values?: Measurement }
 export type CheckResult = { outcome: 'success' | 'failed' | 'unmeasurable'; detail?: string; values?: Measurement }
 export type ProbeUpdate = { sample: Omit<Sample, 'at'> } | { result: CheckResult }
+// Part 1 results stay readable. A new diagnostic revision can be run explicitly once per heavy check.
+export const instrumentationRevision = 2
+
 export type Entry = {
   check: Check
+  instrumentation?: number
   build: string
   startedAt: number
   samples: Sample[]
@@ -20,6 +24,10 @@ export type Entry = {
   detail?: string
 }
 export type Journal = { version: 1; entries: Entry[] }
+
+export function currentEntry(journal: Journal, check: Check) {
+  return journal.entries.findLast((entry) => entry.check === check && entry.instrumentation === instrumentationRevision)
+}
 
 export const journalKey = 'axforge-auto-diagnostics-v1'
 export const diagnosticLock = journalKey

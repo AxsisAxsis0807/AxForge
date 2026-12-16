@@ -305,3 +305,46 @@ A/C の最大値は観測できた単一のシャード応答バッファ、B �
 
 - iPhone 16e / Safari、実 2.63 GiB キャッシュでの標準・超低メモリの初期化と生成、OS による実際の強制終了、端末 RAM・GPU メモリは未検証。Playwright WebKit は配布先が HTTP 403 を返し、この環境では実行できなかった。
 - Part 2 では iPhone の同じオリジンで低負荷結果を採取し、必要に応じて実 4B の各モードを明示実行する。最後の到達工程、最後の読取量、実ランタイム、経過時間を照らし合わせ、取得可能なら端末の解析ログと時刻を突合する。低負荷検査で通った経路と実 4B の SDK 内部工程の差を基に、ONNX グラフ・外部重み・セッション生成のさらに細かい観測点を検討する。Part 1 の保存形式はバージョン 1。
+
+# 自動診断基盤 Part 2/3 — ONNX 初期化の詳細計測
+
+[Draft PR #7](https://github.com/AxsisAxsis0807/AxForge/pull/7) の `feat/automatic-diagnostics` を継続した。起点は Part 1 の `27dc8af`。
+
+## 修正前後と計測境界
+
+修正前は、実 4B の自動診断で ONNX をまとめて一工程とし、既存の外部重み読取量と初期化時間を保存していた。修正後は、自動診断でだけ詳細計測を取り付ける。各観測を、開始・終了時刻、回数、失敗数、最大サイズ、最後の開始と終了で集約し、Part 1 の永続記録と一括コピーに含める。終了側に対応する開始時刻も保存するため、並行するグラフ取得の境界を区別できる。詳細スナップショットは項目ごとに最新の一件を保存する。既存の手動モードは詳細フックを取り付けず、タイムアウトと初期化設定を維持する。
+
+固定 npm 版の `__commit.txt` は `8d85527a010e294a26b274749f74294b2a32cec5`。配布物と同梱 JavaScript/TypeScript、同一コミットの C++ と WASM 用 JavaScript、Transformers.js 4.3.2 の `ensureWasmLoaded`、`createInferenceSession`、`getModelFile` を照合した。
+
+| 区間 | 固定版の処理と記録内容 |
+| --- | --- |
+| WASM の取得・初期化 | SDK の `ensureWasmLoaded` は MJS・WASM の事前取得を試み、ORT の `wasm-factory` は提供されたバイナリまたは URL で実体化する。ORT JS の import、対象 URL の fetch 応答まで、利用できる Resource Timing、`WebAssembly.instantiate/instantiateStreaming` の実時間を記録。ストリーミングの取得・コンパイルの重なりと `_OrtInit` 単体の時間は計測不能。 |
+| WASM 線形メモリ | 実体化時の公開 exports/imports から `WebAssembly.Memory` に到達できた場合、初回、直前、現在、最大の `buffer.byteLength` を記録。セッションとテンソル要求の境界、実 4B では約 1 秒ごとにも観測する。増加回数はサンプル間で確認した変化の数。内部 `memory.grow` の個別時刻・メモリ確保の原因・物理 RAM は計測不能。 |
+| ONNX グラフの取得・展開・解析 | OPFS のファイル参照と SDK が既存の `Response.arrayBuffer()` で取得したグラフの時刻・パス・バイト数を記録。ORT の `copyFromExternalBuffer` は必要時に `_malloc` と `HEAPU8.set` を行い、その後のネイティブセッション作成で解析する。WASM 内コピーと解析の時刻、各内部一時バッファは計測不能。 |
+| 外部重みとテンソル範囲 | 標準は OPFS 参照と SDK の全体読取、同期 OPFS と JSPI Blob は個々の観測範囲の開始・終了、ファイル、offset、長さ、最大要求範囲を記録。同期経路は scratch の確保サイズ・失敗、再利用時の容量も記録。Blob の内部 scratch とテンソル名は計測不能。標準の全体読取量はテンソル範囲と区別する。 |
+| GPU バッファ・一時バッファ・転送 | 固定版 `webgpuUploadExternalBuffer` は要求範囲を 16 バイトに整列し、書込み用 mapped staging にコピーし、`copyBufferToBuffer → submit → destroy` を呼ぶ。公開 API で createBuffer の要求サイズ、mapped range、観測した staging コピーの submit 要求量、`writeBuffer` の要求量、destroy 呼出しを記録。作成要求と明示 destroy の差分で同時バッファ件数・容量とそのピークを推定する。CPU コピー単体、GPU 実転送完了時刻、物理使用量・解放時刻、観測外の割り当ては計測不能。 |
+| CPU 初期化子、演算、グラフ最適化、Constant Folding | C++ セッション初期化と `ConstantFolding::ApplyImpl` の処理。公開 API は各処理の開始・終了、テンソル名、最後の演算を露出しないため計測不能。セッション作成へ渡したグラフ最適化設定・無効化指定を記録。設定値と実際に適用された最適化は別。 |
+| セッション確立と解放 | `InferenceSession.create` の開始・終了・失敗を実測。内部の `_OrtCreateSession` は C++ の `CreateSessionFromArray` につながり、JS の `finally` はモデル入力・設定の解放と外部データのアンマウントを行う。これら個別の時刻は計測不能。AxForge の同期ハンドル・scratch 参照の解放、小型検査の `session.release`、観測対象 GPU バッファの destroy は別途記録。 |
+
+[SDK の ORT バックエンド](https://github.com/huggingface/transformers.js/blob/4.3.2/packages/transformers/src/backends/onnx.js) · [ORT の WASM ファクトリー](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/wasm-factory.ts) · [ORT のセッション実装](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/wasm-core-impl.ts) · [外部データローダー](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/framework/external_data_loader.cc) · [GPU 転送](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/wasm/post-webgpu.js) · [C API ブリッジ](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/wasm/api.cc) · [Constant Folding](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/optimizer/constant_folding.cc)
+
+## 互換性・追加負荷
+
+- 公開 ORT API は `InferenceSession.create` の境界で観測し、Resource Timing、WebAssembly、WebGPU の公開ブラウザ API を利用する。ブラウザメソッドの一時的なラップは明示操作で起動した Dedicated Worker またはその GPU オブジェクト内に限定する。呼び出しは同じ引数で元 API へ委譲する。ORT 本体へのパッチやエンジン再ビルドは不要。公式 npm の MJS・WASM と Pages ビルドの対応ファイルは SHA-256 が一致した。
+- 計測イベントには数値・識別子・時刻だけを入れ、グラフ・重み・GPU マップの複製は行わない。GPU オブジェクトの追跡は弱参照、集約は観測区分ごとの定数領域。各区分の最初の開始・終了と重要な失敗を早期送信し、実 4B の通常更新は約 1 秒単位。試行中の詳細記録の容量はイベント数に比例しない。
+- Cloud の Node 24 で、外部範囲の疑似イベント 100,000 件を 4 回集約し、1,000 件ごとに JSON 化した結果、28〜146 ms、最終 JSON は約 1.15 kB だった。これは集約コードの負荷測定。実機 Safari でのひっ迫時の CPU・RAM、モデル初期化全体への影響は未測定。
+- 再現手順はロック済み依存関係を導入後、`npm run typecheck`、`npm run build -- --base=/AxForge/`。Chromium と Playwright がある環境で `npm run preview -- --base=/AxForge/` を起動し、`TEST_SOFTWARE_WEBGPU=1 CHROMIUM_PATH=/usr/bin/chromium node tests/inference-initialization.cjs` を実行する。Playwright を別に導入した場合は `NODE_PATH` で参照する。既存キャッシュは読み取り専用の診断対象。
+
+## 変更ファイルと Part 3 への引き継ぎ
+
+- `initializationTrace.ts`、`wasmTrace.ts`、`gpuTrace.ts` は集約器と API 観測。 `ortRuntime.ts`、`engine.ts`、`externalWeights.ts`、`weightProgress.ts` はセッション・ファイル・同期/Blob 範囲の観測点。
+- `inference.worker.ts`、`protocol.ts`、`runAutoDiagnostic.ts`、`AutoDiagnostics.tsx`、`autoDiagnosticLog.ts`、`autoDiagnostic.worker.ts` は自動診断への接続、低負荷検査、永続化・表示。既存ログのキーと形式を引き継ぐ。Part 1 の結果を残したまま、Part 2 の計測を明示操作で実行できる。完了記録のない実 4B の自動再実行は行わず、新しい計測版でも各モードは一度ずつ明示実行する。追加検査は GPU 上限、小型 GPU 割り当て・転送、外部テンソル範囲。
+- Part 3 では iPhone 16e / Safari で低負荷の結果を採取した後、既存 2.63 GiB キャッシュを使って標準・超低メモリの記録を比較する。最後の開始・完了時刻、外部範囲、WASM 容量サンプル、GPU API エラーと端末解析ログを突き合わせる。完了記録なしだけでは原因を特定できない。ネイティブ内部の確保・最適化が候補として残る場合、必要な観測点を定めてから ORT の計測専用ビルドを検討する。
+
+## Part 2 の検証結果と未検証項目
+
+- 型チェック、`npm run build -- --base=/AxForge/`、`git diff --check` が成功。既存の Vite チャンクサイズ警告あり。
+- Chromium 156 の通常設定で既存回帰と診断復元を確認。WebGPU ソフトウェア設定で小型 Add の期待出力 5、外部重みの offset 4 / 長さ 4 B、WASM の公開メモリ容量、GPU の 4 B の staging コピーと 4 B の `writeBuffer`、観測した 2 バッファの同時要求容量 8 B を確認。
+- 故障注入で WebGPU 非対応、GPU 上限不足、GPU 割り当てエラー、GPU デバイス喪失、WASM コンパイル失敗、JSPI 非対応、OPFS 読取失敗、外部テンソル範囲不整合、未登録 ONNX 演算を確認。ページを閉じる強制終了の模擬では、最後に開始した `session-create` と外部重み計測を復元し、完了記録なしとして扱った。キャッシュの保持とモデルのネットワーク未取得もテストした。
+- OPFS 上の小型 ONNX フィクスチャを同じ SDK / Worker 経路で使用し、手動の標準・OPFS 範囲・Constant Folding 無効・超低メモリ全モードでセッション生成と解放を確認。自動診断の標準・超低メモリでも実際に同じフィクスチャのセッションを生成し、グラフ読取、標準でのシャード全体読取、超低メモリでの範囲読取を確認。ソフトウェア GPU の FP16 事前検査だけをテスト側で補った。テスト用 Add は Qwen の生成動作を模擬していない。
+- iPhone 16e / Safari、実 4B 初期化・生成、実機の GPU/CPU 割り当てと強制終了の原因、実機での計測負荷は未検証。WebKit の Playwright 配布は Part 1 で HTTP 403 だった。

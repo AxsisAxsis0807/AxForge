@@ -28,6 +28,9 @@ function startFullCheck(worker: Worker, check: FullCheck, report: Report, finish
       case 'runtime':
         report({ stage: 'WASM ランタイムの選択', values: data.runtime })
         break
+      case 'initialization-trace':
+        report({ stage: 'ONNX 初期化の詳細計測', values: { trace: data.trace } })
+        break
       case 'weights':
         report({ stage: '外部重みの読み込み', values: data.progress })
         break
@@ -46,7 +49,7 @@ function startFullCheck(worker: Worker, check: FullCheck, report: Report, finish
       case 'finished':
         if (!loading && data.id === inspectId && data.success) {
           loading = true
-          send({ id: loadId, command: { action: 'load', mode: ultra ? 'ultra-low-memory' : 'standard' } })
+          send({ id: loadId, command: { action: 'load', mode: ultra ? 'ultra-low-memory' : 'standard', trace: true } })
         } else {
           finish({ outcome: data.success ? 'success' : 'failed', detail })
         }

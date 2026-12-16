@@ -2,6 +2,7 @@
 /// <reference types="@webgpu/types" />
 
 import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, type WasmRuntime, buildId, stages } from './protocol'
+import { createInitializationTrace } from './initializationTrace'
 import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, verifyManifest, writeManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
@@ -199,19 +200,35 @@ async function execute(command: Command, id: string) {
           emit({ type: 'file', id, path, checked, total, milliseconds }))
         stage('sessionLock')
         releaseSessionLock = await reserveModelSession()
+        const trace = command.trace ? createInitializationTrace((snapshot) => emit({ type: 'initialization-trace', id, trace: snapshot })) : undefined
+        let stopTracing: (() => void) | undefined
+        let pulse: ReturnType<typeof setInterval> | undefined
         try {
           stage('engine')
+          if (trace) {
+            const ort = await import('./ortRuntime')
+            ort.setOrtTrace(trace)
+            stopTracing = () => ort.setOrtTrace()
+            pulse = setInterval(() => {
+              trace.observeMemory()
+              trace.flush()
+            }, 1_000)
+          }
           const { loadModel, runtime } = await openEngine()
           loaded = await loadModel(manifest, command.mode, runtime.backend, stage, (detail) => {
             if (restarting) return
             emit({ type: 'error', error: `WebGPU デバイス喪失: ${detail}` })
             restart()
-          }, (progress) => emit({ type: 'weights', id, progress }))
+          }, (progress) => emit({ type: 'weights', id, progress }), trace)
           stage('cacheRelease')
         } catch (error) {
           releaseSessionLock()
           releaseSessionLock = undefined
           throw error
+        } finally {
+          clearInterval(pulse)
+          stopTracing?.()
+          trace?.close()
         }
       })
       stage('complete')

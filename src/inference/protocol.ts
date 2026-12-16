@@ -1,3 +1,5 @@
+import type { InitializationSnapshot } from './initializationTrace'
+
 export const buildId = import.meta.env.VITE_BUILD_ID || 'local-dev'
 export const modelId = 'onnx-community/Qwen3.5-4B-ONNX-OPT'
 export const dtype = 'q4f16'
@@ -35,7 +37,7 @@ export type WeightProgress = {
 export type Command =
   | { action: 'inspect'; requestJspi: boolean }
   | { action: 'download' | 'cancelDownload' | 'stop' | 'release' | 'clear' }
-  | { action: 'load'; mode: LoadMode }
+  | { action: 'load'; mode: LoadMode; trace?: true }
   | { action: 'generate'; prompt: string }
 export type Request = { id: string; command: Command } | { ping: true }
 
@@ -72,6 +74,7 @@ export type Update =
   | { type: 'gpu'; gpu: Gpu }
   | { type: 'cache'; manifest: Manifest | null }
   | { type: 'progress'; file: string; received: number; total?: number }
+  | { type: 'initialization-trace'; id: string; trace: InitializationSnapshot }
   | { type: 'weights'; id: string; progress: WeightProgress }
   | { type: 'runtime'; runtime: WasmRuntime }
   | { type: 'loaded'; milliseconds: number }

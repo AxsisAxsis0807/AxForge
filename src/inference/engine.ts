@@ -7,6 +7,8 @@ import {
   TextStreamer,
   env,
 } from '@huggingface/transformers'
+import type { InitializationTrace } from './initializationTrace'
+import { observeGpu } from './gpuTrace'
 import { externalWeightPaths, openExternalWeights } from './externalWeights'
 import { cachedFile, modelFilePrefix } from './storage'
 import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type LoadStage, type Manifest, type Update, type WasmRuntime, type WeightProgress } from './protocol'
@@ -28,6 +30,7 @@ env.allowRemoteModels = false
 env.useBrowserCache = false
 env.useCustomCache = true
 let tokenizerRevision: string | undefined
+let initializationTrace: InitializationTrace | undefined
 let observeWholeFile: { revision: string; paths: Set<string>; read: WeightReader } | undefined
 env.customCache = {
   async match(key) {
@@ -37,15 +40,23 @@ env.customCache = {
     // Transformers.js 4.3.2 probes tokenizer_config.json without passing revision.
     const pinned = revision === 'main' && path === 'tokenizer_config.json' ? tokenizerRevision : revision
     if (!pinned || pinned === 'main') return undefined
-    const file = await cachedFile(pinned, path)
+    const observer = observeWholeFile
+    const graph = path.endsWith('.onnx')
+    const weight = observer?.revision === pinned && observer.paths.has(path)
+    const trace = initializationTrace
+    const file = trace && (graph || weight)
+      ? await trace.measure(graph ? 'graph-reference' : 'external-reference', () => cachedFile(pinned, path), { path },
+        (value) => ({ found: Boolean(value), ...(value && { bytes: value.size }) }))
+      : await cachedFile(pinned, path)
     if (!file) return undefined
     const response = new Response(file, { headers: { 'Content-Length': String(file.size) } })
-    const observer = observeWholeFile
-    if (observer?.revision === pinned && observer.paths.has(path)) {
+    if (weight || (trace && graph)) {
       const readBody = response.arrayBuffer.bind(response)
       response.arrayBuffer = async () => {
-        const buffer = await readBody()
-        observer.read(path, 0, buffer.byteLength, buffer.byteLength, true, buffer.byteLength)
+        const buffer = trace
+          ? await trace.measure(graph ? 'graph-read' : 'external-read', readBody, { path }, (value) => ({ bytes: value.byteLength }))
+          : await readBody()
+        if (weight) observer.read(path, 0, buffer.byteLength, buffer.byteLength, true, buffer.byteLength)
         return buffer
       }
     }
@@ -105,7 +116,7 @@ export async function loadTokenizer(revision: string) {
   return tokenizer
 }
 
-export async function loadModel(manifest: Manifest, mode: LoadMode, backend: WasmRuntime['backend'], stage: (name: LoadStage) => void, lost: (detail: string) => void, reportWeights?: (progress: WeightProgress) => void) {
+export async function loadModel(manifest: Manifest, mode: LoadMode, backend: WasmRuntime['backend'], stage: (name: LoadStage) => void, lost: (detail: string) => void, reportWeights?: (progress: WeightProgress) => void, trace?: InitializationTrace) {
   const { revision } = manifest
   const options = localOptions(revision)
   stage('config')
@@ -127,8 +138,14 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
   })
   webgpu.device = gpuDevice
   void gpuDevice.lost.then((info) => {
-    if (info.reason !== 'destroyed') lost(info.message || info.reason)
+    if (info.reason !== 'destroyed') {
+      trace?.mark('gpu-lost', 'api', { reason: info.reason, message: info.message.slice(0, 300) })
+      trace?.flush()
+      lost(info.message || info.reason)
+    }
   })
+  const stopGpu = trace && observeGpu(gpuDevice, trace)
+  initializationTrace = trace
   try {
     const ultra = mode === 'ultra-low-memory'
     const useRanges = ultra || mode === 'opfs'
@@ -150,7 +167,7 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
     const source = ultra && backend === 'JSPI' ? 'blob' : 'sync'
     const total = paths.reduce((sum, path) => sum + (manifest.files[path] ?? 0), 0)
     const tracker = reportWeights ? trackWeights(useRanges ? source : 'whole', total, reportWeights) : undefined
-    const weights = useRanges ? await openExternalWeights(manifest, source, paths, tracker?.read) : undefined
+    const weights = useRanges ? await openExternalWeights(manifest, source, paths, tracker?.read, trace) : undefined
     try {
       stage('onnx')
       tracker?.flush()
@@ -167,11 +184,23 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
     } finally {
       observeWholeFile = undefined
       tracker?.flush()
-      weights?.close()
+      if (weights) {
+        const end = trace?.start('initialization-release', 'measured', { boundary: 'AxForge external weights' })
+        try {
+          weights.close()
+          end?.()
+        } catch (error) {
+          end?.({ error: String(error).slice(0, 300) }, true)
+          throw error
+        }
+      }
     }
   } catch (error) {
     gpuDevice.destroy()
     throw error
+  } finally {
+    initializationTrace = undefined
+    stopGpu?.()
   }
 }
 

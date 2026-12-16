@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  diagnosticLock, fullChecks, journalKey, lowChecks, readJournal, recoverJournal, saveJournal,
+  currentEntry, diagnosticLock, fullChecks, instrumentationRevision, journalKey, lowChecks, readJournal, recoverJournal, saveJournal,
   type Check, type Entry, type Journal, type Outcome,
 } from './autoDiagnosticLog'
 import { buildId, modelId } from './protocol'
 import { runAutoDiagnostic } from './runAutoDiagnostic'
 
 const names: Record<Check, string> = {
-  webgpu: 'WebGPU', wasm: 'WASM', jspi: 'JSPI', asyncify: 'Asyncify', opfs: 'OPFS',
+  webgpu: 'WebGPU', 'gpu-limits': 'GPU バッファ上限', 'gpu-allocation': '小型 GPU バッファの確保',
+  'tensor-range': '外部テンソル範囲', wasm: 'WASM', jspi: 'JSPI', asyncify: 'Asyncify', opfs: 'OPFS',
   config: 'モデル設定', tokenizer: 'トークナイザー', onnx: 'ONNX（小型 Add / WebGPU 指定）',
   '4b-standard': '実 4B 初期化（標準）', '4b-ultra': '実 4B 初期化（超低メモリ）',
 }
@@ -84,7 +85,7 @@ export default function AutoDiagnostics({ running, onRunning }: { running: boole
         }
         let snapshot = recoverJournal(readJournal())
         if (restart) snapshot = { ...snapshot, entries: snapshot.entries.filter((entry) => !(lowChecks as readonly Check[]).includes(entry.check)) }
-        const pending = selection.filter((check) => !snapshot.entries.some((entry) => entry.check === check))
+        const pending = selection.filter((check) => !currentEntry(snapshot, check))
         function persist() {
           saveJournal(snapshot)
           setJournal(snapshot)
@@ -92,7 +93,7 @@ export default function AutoDiagnostics({ running, onRunning }: { running: boole
         for (const check of pending) {
           if (abort.signal.aborted) break
           const startTime = performance.now()
-          let entry: Entry = { check, build: buildId, startedAt: Date.now(), samples: [], elapsedMs: 0 }
+          let entry: Entry = { check, instrumentation: instrumentationRevision, build: buildId, startedAt: Date.now(), samples: [], elapsedMs: 0 }
           function update(changes: Partial<Entry>) {
             entry = { ...entry, ...changes, elapsedMs: Math.round(performance.now() - startTime) }
             snapshot = { ...snapshot, entries: [...snapshot.entries.slice(0, -1), entry] }
@@ -101,8 +102,8 @@ export default function AutoDiagnostics({ running, onRunning }: { running: boole
           snapshot = { ...snapshot, entries: [...snapshot.entries, entry] }
           persist()
           function record(stage: string, values?: Record<string, unknown>) {
-            const samples = stage === '外部重みの読み込み' && entry.samples.at(-1)?.stage === stage
-              ? entry.samples.slice(0, -1) : entry.samples
+            const replaceable = stage === 'ONNX 初期化の詳細計測' || stage === '外部重みの読み込み'
+            const samples = replaceable ? entry.samples.filter((sample) => sample.stage !== stage) : entry.samples
             update({ samples: [...samples, { at: Date.now(), stage, values }] })
           }
           record('Worker 起動要求')
@@ -127,7 +128,7 @@ export default function AutoDiagnostics({ running, onRunning }: { running: boole
     }
   }
 
-  const completed = lowChecks.filter((check) => journal.entries.some((entry) => entry.check === check && entry.outcome)).length
+  const completed = lowChecks.filter((check) => currentEntry(journal, check)?.outcome).length
   const lastStarted = journal.entries.at(-1)
   const lastFinished = journal.entries.findLast((entry) => entry.finishedAt !== undefined)
   const disabled = running || remoteRunning || !canRun
@@ -149,15 +150,24 @@ export default function AutoDiagnostics({ running, onRunning }: { running: boole
   return (
     <section className="grid gap-3" aria-label="自動診断モード">
       <p>低負荷の検査から順に実行します。実 4B の初期化は、低負荷検査の後で設定ごとに開始できます。</p>
+      <details>
+        <summary>詳細計測の値の読み方</summary>
+        <ul>
+          <li>measured は実行境界の時刻や実際に読み出したバイト数です。</li>
+          <li>api は公開 API の戻り値、上限値、割り当てや転送の要求値です。</li>
+          <li>GPU の同時バッファ量は、作成要求から観測済みの destroy を差し引いた推定値です。</li>
+          <li>unavailable は WASM 内部の各工程など、今回の計測境界で観測できない項目です。</li>
+        </ul>
+      </details>
       <div className="diagnostic-actions">
         {completed < lowChecks.length && <button disabled={disabled} onClick={() => void start(lowChecks)}>
-          {journal.entries.length ? '未実行の低負荷検査を再開' : '低負荷検査を開始'}
+          {completed > 0 ? '未実行の低負荷検査を再開' : '低負荷検査を開始'}
         </button>}
         {completed === lowChecks.length && <button disabled={disabled} onClick={() => void start(lowChecks, true)}>
           低負荷検査を新規実行
         </button>}
         {fullChecks.map((check) => <button key={check}
-          disabled={disabled || completed !== lowChecks.length || journal.entries.some((entry) => entry.check === check)}
+          disabled={disabled || completed !== lowChecks.length || Boolean(currentEntry(journal, check))}
           onClick={() => void start([check])}>{names[check]}を開始</button>)}
         {running && <button onClick={() => controller.current?.abort()}>自動診断を中断</button>}
         <button disabled={!journal.entries.length} onClick={() => void copy()}>自動診断結果をコピー</button>
@@ -176,11 +186,13 @@ export default function AutoDiagnostics({ running, onRunning }: { running: boole
         <div><dt>RAM 使用量</dt><dd>計測不能</dd></div>
       </dl>
       {[...lowChecks, ...fullChecks].map((check) => {
-        const entry = journal.entries.find((item) => item.check === check)
+        const current = currentEntry(journal, check)
+        const previous = journal.entries.findLast((item) => item.check === check && item.instrumentation !== instrumentationRevision)
+        const entry = current ?? previous
         const lastSample = entry?.samples.at(-1)
         return (
           <details key={check}>
-            <summary>{names[check]} · {entry?.outcome ? outcomes[entry.outcome] : entry ? '実行中' : '未実行'}</summary>
+            <summary>{names[check]} · {entry?.outcome ? outcomes[entry.outcome] : entry ? '実行中' : '未実行'}{!current && previous && '（旧診断）'}</summary>
             {entry && <p>最終計測 {entry.elapsedMs} ms · {lastSample?.stage ?? 'Worker 起動前'} {entry.detail}</p>}
             {entry?.samples.map(({ at, stage, values }, index) => (
               <p key={index}>{date(at)} · {stage}{values && <> <code className="break-all">{JSON.stringify(values)}</code></>}</p>
