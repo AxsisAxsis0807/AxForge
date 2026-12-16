@@ -7,21 +7,18 @@ import {
   TextStreamer,
   env,
 } from '@huggingface/transformers'
-import ortModule from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
-import ortBinary from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
-import { openExternalWeights } from './externalWeights'
+import { externalWeightPaths, openExternalWeights } from './externalWeights'
 import { cachedFile, modelFilePrefix } from './storage'
-import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type LoadStage, type Manifest, type Update } from './protocol'
+import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type LoadStage, type Manifest, type Update, type WasmRuntime, type WeightProgress } from './protocol'
+
+import { trackWeights, type WeightReader } from './weightProgress'
 
 const device = 'webgpu'
-const wasm = env.backends.onnx.wasm
-if (wasm) {
-  wasm.numThreads = 1
-  wasm.proxy = false
-  wasm.wasmPaths = {
-    mjs: new URL(ortModule, self.location.href).href,
-    wasm: new URL(ortBinary, self.location.href).href,
-  }
+export const wasm = env.backends.onnx.wasm
+
+export function reuseInitializedWasm() {
+  // The JSPI probe has already instantiated this runtime using the same-origin URLs.
+  env.useWasmCache = false
 }
 // The SDK's local-only option requires allowLocalModels. Its resource lookup
 // uses the OPFS cache and receives a local 404 if a file is missing.
@@ -31,6 +28,7 @@ env.allowRemoteModels = false
 env.useBrowserCache = false
 env.useCustomCache = true
 let tokenizerRevision: string | undefined
+let observeWholeFile: { revision: string; paths: Set<string>; read: WeightReader } | undefined
 env.customCache = {
   async match(key) {
     if (!key.startsWith(modelFilePrefix)) return undefined
@@ -40,7 +38,18 @@ env.customCache = {
     const pinned = revision === 'main' && path === 'tokenizer_config.json' ? tokenizerRevision : revision
     if (!pinned || pinned === 'main') return undefined
     const file = await cachedFile(pinned, path)
-    return file ? new Response(file, { headers: { 'Content-Length': String(file.size) } }) : undefined
+    if (!file) return undefined
+    const response = new Response(file, { headers: { 'Content-Length': String(file.size) } })
+    const observer = observeWholeFile
+    if (observer?.revision === pinned && observer.paths.has(path)) {
+      const readBody = response.arrayBuffer.bind(response)
+      response.arrayBuffer = async () => {
+        const buffer = await readBody()
+        observer.read(path, 0, buffer.byteLength, buffer.byteLength, true, buffer.byteLength)
+        return buffer
+      }
+    }
+    return response
   },
   async put() {
     // Only the explicit download action writes model files.
@@ -57,10 +66,16 @@ async function modelConfig(revision: string) {
   return config
 }
 
+const noConstantFolding = { 'optimization.disable_specified_optimizers': 'ConstantFolding' }
+
+async function textModelFiles(config: Awaited<ReturnType<typeof modelConfig>>) {
+  const files = await ModelRegistry.get_model_files(modelId, { config, dtype, device })
+  return files.filter((file) => !/vision_encoder|image_encoder/.test(file))
+}
+
 export async function planFiles(revision: string, available: Map<string, number | undefined>) {
   const config = await modelConfig(revision)
-  const graphFiles = await ModelRegistry.get_model_files(modelId, { config, dtype, device })
-  const files = graphFiles.filter((file) => !/vision_encoder|image_encoder/.test(file))
+  const files = await textModelFiles(config)
   if (!files.some((file) => /^onnx\/.*_q4f16\.onnx$/.test(file))) {
     throw new Error('Transformers.js で q4f16 のテキストグラフを特定できませんでした。')
   }
@@ -71,7 +86,7 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name: LoadStage) => void, lost: (detail: string) => void) {
+export async function loadModel(manifest: Manifest, mode: LoadMode, backend: WasmRuntime['backend'], stage: (name: LoadStage) => void, lost: (detail: string) => void, reportWeights?: (progress: WeightProgress) => void) {
   const { revision } = manifest
   const options = localOptions(revision)
   stage('config')
@@ -106,23 +121,52 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name
     },
   })
   webgpu.device = gpuDevice
-  void gpuDevice.lost.then((info) => lost(info.message || info.reason))
-  if (mode === 'opfs') stage('external')
-  const weights = mode === 'opfs' ? await openExternalWeights(manifest) : undefined
-  stage('onnx')
+  void gpuDevice.lost.then((info) => {
+    if (info.reason !== 'destroyed') lost(info.message || info.reason)
+  })
   try {
-    const model = await AutoModelForCausalLM.from_pretrained(modelId, {
-      ...options, config, dtype, device,
-      ...(weights ? {
-        use_external_data_format: false,
-        session_options: { externalData: weights.externalData },
-      } : mode === 'no-folding' ? {
-        session_options: { extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' } },
-      } : {}),
-    })
-    return { tokenizer, model }
-  } finally {
-    weights?.close()
+    const ultra = mode === 'ultra-low-memory'
+    const useRanges = ultra || mode === 'opfs'
+    if (useRanges) stage('external')
+    let paths = externalWeightPaths(Object.keys(manifest.files))
+    if (ultra) {
+      const files = await textModelFiles(config)
+      const graphs = files.filter((path) => path.endsWith('.onnx'))
+      if (!graphs.some((path) => /^onnx\/.*_q4f16\.onnx$/.test(path))) {
+        throw new Error('超低メモリで使用する q4f16 テキストグラフを特定できません。')
+      }
+      const missingGraph = graphs.find((path) => !Object.hasOwn(manifest.files, path))
+      if (missingGraph) throw new Error(`${missingGraph}: テキストグラフがマニフェストにありません。`)
+      paths = files.filter((path) => {
+        const shard = /^(.*\.onnx)_data(?:_\d+)?$/.exec(path)
+        return shard && graphs.includes(shard[1])
+      })
+    }
+    const source = ultra && backend === 'JSPI' ? 'blob' : 'sync'
+    const total = paths.reduce((sum, path) => sum + (manifest.files[path] ?? 0), 0)
+    const tracker = reportWeights ? trackWeights(useRanges ? source : 'whole', total, reportWeights) : undefined
+    const weights = useRanges ? await openExternalWeights(manifest, source, paths, tracker?.read) : undefined
+    try {
+      stage('onnx')
+      tracker?.flush()
+      if (!useRanges && tracker) observeWholeFile = { revision, paths: new Set(paths), read: tracker.read }
+      const extra = ultra || mode === 'no-folding' ? noConstantFolding : undefined
+      const model = await AutoModelForCausalLM.from_pretrained(modelId, {
+        ...options, config, dtype, device,
+        ...(weights && { use_external_data_format: false }),
+        ...((weights || extra) && {
+          session_options: { externalData: weights?.externalData, extra },
+        }),
+      })
+      return { tokenizer, model, gpuDevice }
+    } finally {
+      observeWholeFile = undefined
+      tracker?.flush()
+      weights?.close()
+    }
+  } catch (error) {
+    gpuDevice.destroy()
+    throw error
   }
 }
 

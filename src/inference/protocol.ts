@@ -1,7 +1,8 @@
 export const buildId = import.meta.env.VITE_BUILD_ID || 'local-dev'
 export const modelId = 'onnx-community/Qwen3.5-4B-ONNX-OPT'
 export const dtype = 'q4f16'
-export const engine = 'Transformers.js 4.3.2 / ONNX Runtime Web 1.31.0-dev.20260914-8d85527a0'
+export const ortVersion = '1.31.0-dev.20260914-8d85527a0'
+export const engine = `Transformers.js 4.3.2 / ONNX Runtime Web ${ortVersion}`
 export const promptLimit = 128
 export const generationLimit = 64
 
@@ -18,9 +19,22 @@ export type Gpu = {
 }
 export type Manifest = { revision: string; license?: string; files: Record<string, number> }
 export type Metrics = { firstTokenMs?: number; tokens: number; tokensPerSecond?: number }
-export type LoadMode = 'standard' | 'opfs' | 'no-folding'
+export type LoadMode = 'standard' | 'opfs' | 'no-folding' | 'ultra-low-memory'
+export type WasmRuntime = { backend: 'JSPI' | 'Asyncify'; fallback?: string }
+export type WeightProgress = {
+  method: 'whole' | 'sync' | 'blob'
+  total: number
+  cumulative: number
+  unique?: number
+  ranges: number
+  unit?: number
+  path?: string
+  maxBuffer?: number
+  at?: number
+}
 export type Command =
-  | { action: 'inspect' | 'download' | 'cancelDownload' | 'stop' | 'release' | 'clear' }
+  | { action: 'inspect'; requestJspi: boolean }
+  | { action: 'download' | 'cancelDownload' | 'stop' | 'release' | 'clear' }
   | { action: 'load'; mode: LoadMode }
   | { action: 'generate'; prompt: string }
 export type Request = { id: string; command: Command } | { ping: true }
@@ -39,7 +53,7 @@ export const stages = {
   tokenizer: ['トークナイザー初期化', 90_000],
   adapter: ['WebGPU アダプター取得', 45_000],
   device: ['GPU デバイス初期化', 60_000],
-  external: ['OPFS 外部重みハンドル取得', 90_000],
+  external: ['OPFS 外部重みの準備', 90_000],
   onnx: ['WASM・ONNX グラフ・外部重み・セッション初期化（SDK 内部）', 900_000],
   cacheRelease: ['キャッシュロック解放確認', 15_000],
   complete: ['モデル読み込み完了', 0],
@@ -58,6 +72,8 @@ export type Update =
   | { type: 'gpu'; gpu: Gpu }
   | { type: 'cache'; manifest: Manifest | null }
   | { type: 'progress'; file: string; received: number; total?: number }
+  | { type: 'weights'; id: string; progress: WeightProgress }
+  | { type: 'runtime'; runtime: WasmRuntime }
   | { type: 'loaded'; milliseconds: number }
   | { type: 'restart' }
   | { type: 'stage'; id: string; stage: LoadStage; at: number }

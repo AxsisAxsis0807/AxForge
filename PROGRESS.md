@@ -173,3 +173,101 @@ Chromium で起動、マニフェスト欠損、モデルファイル欠損、OP
 ## Phase 1 第3回・追加修正（3.2/10）
 
 開始 main: `5ca06abaa77729b119485fa57c4f07f05be2a679`。初期化画面に実際の完了工程数 / モード別の総工程数から算出した割合、経過時間、現在工程、OPFS ファイル検査件数、Worker 最終応答からの経過、工程更新なしの注意を追加。ONNX 内部は計測不能と明示し、不定進捗バーを使用。100% は成功応答後のみ。ダウンロード割合は既知の総容量に対する取得量から算出。操作ボタンを詳細診断より先に配置し、詳細診断は開閉できる（既定は開いた状態）。Safari の前面維持と画面ロック・タブ切り替えに関する注意を追記。Worker、モデル、OPFS、タイムアウト、依存関係の変更なし。実機・ビルドは未検証。
+
+# Phase 1（3.3/10）Part 1/3 — 低メモリ初期化の調査・基盤
+
+開始時点の最新 main は `8280773637b4f83be899ad8e5defd8e200ade9c9`。作業ブランチは `feat/ultra-low-memory-inference`。iPhone 16e / Safari の標準モードは第12工程でページが終了した。キャッシュ検査、トークナイザー、WebGPU 初期化は通過したとみられる。終了直前の RAM、WASM ヒープ、GPU 割り当ては未計測で、原因は未確定。
+
+## 公式ソースと固定配布版の照合
+
+- ORT PR #29477 は `010a8f0792cd6a22ee240bb6ef9d56ea492d0f68` でマージ済み。固定ソース `8d85527a0` の `wasm-core-impl.ts` は、JSPI ビルドで `externalData[].data instanceof Blob` をそのままマウントする。C++ 側の `ORT_WASM_JSPI` 経路で非同期に範囲を読み込む。非 JSPI 版の `loadFile` は Blob 全体を展開するため、同じ型を渡しても省メモリ経路にはならない。 [公式 PR](https://github.com/microsoft/onnxruntime/pull/29477) · [固定 JS 実装](https://github.com/microsoft/onnxruntime/blob/8d85527a0/js/web/lib/wasm/wasm-core-impl.ts) · [固定 C++ 実装](https://github.com/microsoft/onnxruntime/blob/8d85527a0/onnxruntime/core/framework/external_data_loader.cc)
+- `package-lock.json` から取得した npm 版 `1.31.0-dev.20260914-8d85527a0` に `onnxruntime-web/jspi` がある。外部 WASM 用 export 条件下で、Asyncify は `ort.webgpu.min.mjs` と `ort-wasm-simd-threaded.asyncify.{mjs,wasm}`、JSPI は `ort.jspi.min.mjs` と `ort-wasm-simd-threaded.jspi.{mjs,wasm}` を組み合わせる。両者の配布バイナリはそれぞれ約 26.86 MB と 16.81 MB。ブラウザで実行時バージョンと出力を確認した。配布バイナリのサイズ差から初期化ピーク RAM は推定できない。 [固定ビルド定義](https://github.com/microsoft/onnxruntime/blob/8d85527a0/js/web/script/build.ts) · [npm 配布版](https://www.npmjs.com/package/onnxruntime-web/v/1.31.0-dev.20260914-8d85527a0)
+- JSPI は `WebAssembly.Suspending` と `WebAssembly.promising` を通じて、WASM 呼び出し中の非同期 I/O で処理を中断・再開できる。MDN BCD では `Suspending` は Chromium 137、Firefox 153、Safari 27 から対応とされ、iOS Safari は Safari に準拠する。端末名から判断せず、実際の Dedicated Worker 内で両 API と小型モデルを検査する。 [JSPI 仕様](https://webassembly.github.io/js-promise-integration/js-api/) · [ブラウザ互換データ](https://github.com/mdn/browser-compat-data/blob/main/webassembly/api/Suspending.json)
+- Transformers.js 4.3.2 の Web 配布物は `onnxruntime-web/webgpu` を外部 import する。SDK のグローバル注入経路は `supportedDevices` の初期化を迂回するため、明示的な `device: 'webgpu'` と組み合わせると拒否される。Vite の対象 import だけを差し替え、選択済みの ORT の `env`、`InferenceSession`、`Tensor` を SDK に渡す。WebGPU デバイスの選択、セッション設定、GPU 上の KV 出力設定には SDK の通常経路を使う。 `getModelDataFiles` は手動の `session_options.externalData` から文字列以外の値をそのまま通すため、JSPI への OPFS File 引き渡しは Part 2 の候補になる。 [Transformers.js 4.3.2](https://github.com/huggingface/transformers.js/tree/4.3.2)
+
+## 初期化時のメモリ経路
+
+| 処理 | 割り当てと寿命 |
+| --- | --- |
+| 標準の外部重み取得 | AxForge は OPFS の File を `Response` で返す。SDK の `getModelDataFiles` は複数シャードを並行取得し `Promise.all` で保持する。進捗コールバックなしでは `getModelFile` が `response.arrayBuffer()` を呼んで各ファイルの全体を確保し、`new Uint8Array(buffer)` は同じ領域のビューを作る。進捗ありのストリーム経路は既知サイズの配列へコピーし、サイズ見積もりを超えると拡張時にもコピーする。 |
+| ORT の入力とマウント | `loadFile(Uint8Array)` は通常同じビューを返す。グラフは別途 `copyFromExternalBuffer` で WASM ヒープへコピーされ、解析・最適化・セッション構築と重なる。マウント中の全シャードは JS 側から参照される。 |
+| CPU 初期化子 | `DeserializeTensorProto` が配置先を決め、WebAssembly 外部データローダーが必要範囲を CPU 側の WASM `HEAPU8` にコピーする。CPU に割り当てられた重みはセッション状態に保持される。標準では同じ重みの元シャードも初期化中は JS 側に残る。 |
+| GPU 初期化子 | WebGPU 配置の外部初期化子は専用ローダーを使用できる。`webgpuUploadExternalBuffer` は初期化子の範囲を 16 バイト境界に合わせた mapped staging GPUBuffer にコピーし、`copyBufferToBuffer` で最終バッファへ転送する。staging は submit 後に destroy されるが、物理的な解放時点は GPU・ブラウザに依存する。専用ローダー外の経路では CPU 一時テンソルから GPU に転送する場合がある。実モデルの CPU/GPU 配置は未確認。 |
+| OPFS 範囲読み込み | 既存の実験モードは Worker の `FileSystemSyncAccessHandle.read(view, { at })` と再利用バッファで、最大要求範囲までの JS バッファに抑える。疑似 `Uint8Array.subarray` に依存し、ORT による即時コピーを前提とする。公式 JSPI の Blob 経路は `File.slice(offset, end).stream()` を使い、最大要求範囲の scratch と BYOB 用 1 MiB バッファを再利用する。BYOB 非対応では既定リーダーのチャンクが加わり、読み取りが重なる場合には別 scratch が確保され得る。どちらも範囲から CPU/GPU へのコピーを伴う。固定 WASM の呼び出し側には 4 GiB の範囲上限がある。 |
+| Constant Folding | 固定ソースは CPU カーネルで定数を計算する。入力初期化子、演算出力、別領域へコピーされるエイリアス出力、グラフに追加される初期化子が重なり得る。固定版の既定は 1 ノードの出力あたり 1 GiB の上限で、出力の総量や演算中の一時領域は別。無効時の最適化・数値出力・推論時メモリへの影響は実グラフで比較する。 |
+| 解放 | `createSession` の `finally` が WASM グラフ入力とセッションオプションの領域を free し、マウントと Blob scratch の参照を外す。残った JS ビューは参照が消えた後に GC の対象になる。WASM 線形メモリの高水位が直ちに OS へ返るとは限らない。セッションは配置先の初期化子とランタイム状態を保持し、通常の解放でセッションを閉じ、Worker を終了する。 |
+
+出典 [SDK の固定モデルローダー](https://github.com/huggingface/transformers.js/blob/4.3.2/packages/transformers/src/utils/model-loader.js) · [SDK のファイル展開](https://github.com/huggingface/transformers.js/blob/4.3.2/packages/transformers/src/utils/hub.js) · [ORT セッション生成](https://github.com/microsoft/onnxruntime/blob/8d85527a0/js/web/lib/wasm/wasm-core-impl.ts) · [CPU/GPU 初期化子の配置](https://github.com/microsoft/onnxruntime/blob/8d85527a0/onnxruntime/core/framework/session_state_utils.cc) · [GPU 転送実装](https://github.com/microsoft/onnxruntime/blob/8d85527a0/onnxruntime/wasm/post-webgpu.js) · [Constant Folding 実装](https://github.com/microsoft/onnxruntime/blob/8d85527a0/onnxruntime/core/optimizer/constant_folding.cc) · [OPFS 範囲読み込み仕様](https://fs.spec.whatwg.org/#api-filesystemsyncaccesshandle-read)
+
+## Part 1 の実装と検証
+
+- 診断の WASM ランタイムは Asyncify が既定。実験 JSPI を選ぶと新しい Worker を起動し、両 API の存在と、Blob 外部重みの非ゼロオフセットを使う小型 Add のセッション生成・推論・期待値を確認する。機能不足または小型モデル検査の失敗時は Asyncify を選ぶ。4B モデルのセッション生成を開始した後は自動再試行しない。診断に Worker が実際に選んだバックエンドとフォールバック理由を表示し、初期化ログにも保存する。両版とも CPU 上の WASM は 1 スレッド、ORT の proxy は無効。
+- JSPI 検査成功時は同じ ORT をモデル初期化に再利用し、SDK からの WASM ファイルの追加プリロードを省く。標準モードで 4B の外部重みは引き続き一括展開される。両 WASM を Pages 成果物に含め、実行時に選んだ組み合わせを取得する。
+- Pages と同じ `/AxForge/` 配下の静的サーブ、COOP/COEP ヘッダーなし、Chromium 156 の Dedicated Worker で、JSPI、Asyncify、`Suspending` 非対応を模擬した Asyncify へのフォールバックで検証。小型 Add の外部初期化子は `weights.bin` のオフセット 4 に float32 の 2、入力は 3、出力は全経路で 5。JSPI の組み込み検査は WASM EP。その後、同じ配布ランタイムの WebGPU EP（ソフトウェア GPU）でもセッション生成と推論を実行。SDK が選んだ ORT と検証した ORT の WASM 設定が同一オブジェクトであることを確認した。Pages 相当のビルドと Vite 開発サーバーで OPFS の File と GPU 出力を使い、JSPI の初期化失敗を模擬した場合を含めて出力 5 を確認した。
+- 型チェック、Pages 向けビルド、`git diff --check` が成功。Pages 向け MJS・WASM は npm 配布物とバイト一致を確認。既存の Vite チャンクサイズ警告あり。
+- iPhone 16e / Safari での JSPI、4B の初期化・推論、実ピーク RAM/GPU メモリ、公開 Pages へのこの変更の配信は未検証。Pages ワークフローは main のみを配信する。
+
+## Part 2 の実装計画
+
+1. Qwen3.5 4B の既存マニフェストと同じリビジョンから、ONNX の外部データ `location`・`offset`・`length` を照合する。テキストグラフの参照だけを対象とし、パス、同名衝突、範囲、ファイルサイズ、最大テンソル範囲を記録する。OPFS ファイルの読み出しには既存キャッシュロックを使う。
+2. JSPI が検査に合格した場合に限り、検証済みの OPFS File を `externalData: [{ path, data: File }]` として SDK に渡す低メモリ設定を追加する。`use_external_data_format: false` で SDK の自動一括読み込みを止める。JSPI 非対応時は既存の OPFS 範囲読み込みで検証し、同じ低メモリ設定から標準の一括展開へは暗黙に切り替えない。小型 ONNX の複数外部範囲と CPU/GPU 両方の配置で、境界、欠損、出力一致、失敗時の解放を検証する。
+3. 同じ 4B キャッシュと短い固定プロンプトで、標準、既存 OPFS、公式 Blob の各経路を新しい Worker で比較する。Constant Folding の有効/無効は独立変数にする。段階別時間、参照サイズ、最大範囲、初回・再ロード、初回トークン、生成結果、Worker/GPU device loss を記録する。利用できる環境では ORT のログや外部計測も併用し、ブラウザから直接取得できない RAM/GPU メモリは推定値と実測を分ける。
+4. JS 全体展開の排除後も終了する場合は、WASM グラフコピー、CPU 初期化子の保持、folding、GPU staging とキュー滞留を個別に計測する。必要な場合に限り、固定 ORT をベースに scratch の上限や転送の分割・直列化を比較する。変更した場合はセッション生成、短文推論、連続生成、解放後の再読み込みで回帰を確認する。
+
+# Phase 1（3.3/10）Part 2/3 — 超低メモリモード
+
+[Draft PR #6](https://github.com/AxsisAxsis0807/AxForge/pull/6) のブランチ `feat/ultra-low-memory-inference` を継続した。開始時のローカル・リモート先頭は Part 1 の `4aa9f1fa5e7aaeab6c459381c8a15a391628030e`。
+
+- 診断の初期化設定に「超低メモリ（Ultra Low Memory Mode）」を追加。固定 Qwen3.5 4B / q4f16、WebGPU、同じリビジョンの OPFS ファイルを使用する。既定の標準モード、OPFS 範囲読み込み、Constant Folding 無効を個別に選べる。
+- 超低メモリは Worker で検査済みの JSPI を優先し、既存 OPFS の File を `session_options.externalData` として ORT に渡す。JSPI 非対応・小型検査失敗時は、固定版 Asyncify の同期 OPFS 範囲読み込みを利用する。両方で SDK の外部データ自動展開を停止し、`optimization.disable_specified_optimizers=ConstantFolding` を指定する。一括展開への切り替えや、キャッシュの自動修復・削除・再取得は発生しない。
+- SDK が同じ配布設定から列挙するテキスト用 ONNX と対応シャードのみを選び、マニフェスト上のサイズと OPFS のサイズ、マウント名の重複を検査する。必要な埋め込み・デコーダーのセッションは SDK に任せる。シャードの File 取得または同期ハンドル取得は順次。個々の `location`・`offset`・`length` は ORT が ONNX を読み取って解決し、要求時にファイルの境界を検査する。アプリ側で ONNX を別途展開・解析しないため、実 4B の最大要求範囲と配置の計測は後工程に残る。
+- 公式 JSPI は要求された範囲を `File.slice` から読み、テンソル単位の scratch と可能なら 1 MiB の BYOB チャンクを再利用する。同期経路でも、同時に保持する読み取り作業領域は最大要求範囲までの共有バッファ。固定 ORT の `loadFile` は `Uint8Array` を素通しし、CPU では `HEAPU8.set`、GPU では mapped staging buffer へのコピーが `subarray` の直後に同期実行される。公式 Blob は公開 API、疑似 `Uint8Array` は固定版の実装に依存する互換経路。同時に複数の非同期読み手へ共有バッファを貸す設計は採用していない。 [固定 ORT の外部データローダー](https://github.com/microsoft/onnxruntime/blob/8d85527a0/onnxruntime/core/framework/external_data_loader.cc) · [固定 ORT の WebGPU 転送](https://github.com/microsoft/onnxruntime/blob/8d85527a0/onnxruntime/wasm/post-webgpu.js)
+- 同期ハンドルはセッション生成の完了またはエラーまで保持し、途中失敗で開いたものを含めて閉じる。成功・失敗ともに File と一時バッファへの参照を落とす。ORT はセッション生成中のマウントと scratch を `finally` で解除する。モデルの明示解放や初期化失敗時にはアプリが作った GPU デバイスも破棄する。Worker が強制終了した場合の解放はブラウザに委ね、WASM 線形メモリの縮小や GC の即時実行には依存しない。 [固定 ORT のセッション生成・解放](https://github.com/microsoft/onnxruntime/blob/8d85527a0/js/web/lib/wasm/wasm-core-impl.ts)
+- 8/16/32/64 MiB の固定分割は比較対象外。公開 API が受け取る単位はファイルであり、転送コールバックは範囲全体の連続したテンソルを要求する。大きいテンソルは範囲全体を読み取り、固定 WASM の 4 GiB 境界とデバイスのバッファ上限に従う。SDK 内部のグラフ読み込みは並行し得るが、Web 版のセッション生成は SDK が直列化する。GPU キューへの送信、staging 解放の実時刻、非同期 Blob 読み取りが重なった場合の追加 scratch は ORT・ブラウザの管理下にある。
+- Constant Folding の抑制後も、他の最適化や初期化子の CPU/GPU 配置・転送で同じ範囲が複数回要求され得る。小型モデルでは標準・範囲読み込み単独・Constant Folding 無効単独・併用で出力が一致した。全グラフ最適化の無効化は適用せず、実 4B で初期化時間・ピーク CPU/GPU メモリ・出力・速度を比較する。初期化工程の既存の前面待機時間上限は維持する。
+
+## Part 2 の検証
+
+- Chromium 156 の Dedicated Worker、Pages 相当の `/AxForge/` ビルドで、Transformers.js の通常のモデル読み込み経路を通した。テスト用に Qwen の埋め込み・デコーダーに FP32 の小型 ONNX を置き、ソフトウェア WebGPU で実セッションを作成した。ソフトウェア GPU は `shader-f16` 非対応のため、テスト側のアダプターで FP16 の事前検査のみを置き換えた。この検証によって q4f16 の実機対応は判断できない。
+- 外部データは 256 KiB と 384 KiB の 2 ファイル。3 つの非ゼロオフセットから各 4 バイトを読んで、入力 3 と重み 2・4・8 の和が連続 2 回とも 17 になることを確認。標準と Constant Folding 無効単独ではファイル全体の `Response.arrayBuffer()` が計 640 KiB。超低メモリの JSPI は OPFS File の範囲切り出し、Asyncify は 1 個の共有 scratch で 4 バイトの要求を処理し、両経路でファイル全体の展開は 0 回だった。これは読み取りの計測であり、ピーク RAM や GPU メモリの測定値ではない。
+- 両超低メモリ経路で、セッション生成時に Constant Folding 抑制の設定が渡ること、範囲外と欠損を拒否すること、失敗後および推論開始前に同期ハンドルの残数が 0 であることを確認。連続推論中に外部重みの追加読み取りは観測されなかった。別のフィクスチャでは 8 MiB + 4 バイトの単一テンソルを非ゼロオフセットから両経路で切断せずに読み込み、計算結果の先頭・末尾が連続 2 回とも 11 になることを確認。実機での遅延読み込みの有無は未確認。
+- 型チェック、Pages 用ビルド、Chromium の初期化回帰テスト（超低メモリ切り替え・非対応時の診断・キャッシュ保持を含む）、`git diff --check` が成功。iPhone 16e / Safari の実キャッシュと 4B 推論、GPU 割り当て、初期化時ピーク、公開 Pages は未検証。JSPI の検査自体が起動後に失敗した場合、失敗したランタイムのメモリの回収時点はブラウザに依存する。
+
+# Phase 1（3.3/10）Part 3/3 — 診断・長時間初期化・総合検証
+
+[Draft PR #6](https://github.com/AxsisAxsis0807/AxForge/pull/6) と同じブランチを継続。開始コミットは Part 2 の `43fb95c911756d31427d5f62ea3c8e8a509188e3`。監査待ち。
+
+## 診断と待機の変更
+
+- 変更前は ONNX 初期化全体が単一の工程で、Worker 応答と工程時刻を表示し、前面 15 分で終了していた。変更後も既存の工程ベース進捗を表示し、重みの読み込み方式、実際の JSPI/Asyncify、対象ファイル総容量、累積バイト数、ファイルごとの範囲和集合による重複除外容量、完了したファイルまたは範囲の件数、最後に観測した単位、観測できた最大一時バッファ、Constant Folding、経過時間、最終更新を追加した。重みの総容量は対象シャードの全容量で、ONNX がその全域を使うとは限らない。
+- `src/inference/weightProgress.ts` は、標準と Folding 無効単独では SDK の `Response.arrayBuffer()` が実際に返した外部重み、同期 OPFS では完了した読み取りと再利用バッファ、Blob では固定 ORT が要求した `File.slice().stream()` のネイティブリーダーから実際に受け取ったバイトを数える。Blob の BYOB 互換を維持し、読み取りデータの複製を追加しない。統計用の断片区間が 8,192 件を超えた場合は重複除外量を計測不能にし、累積量を維持する。
+- 実装の区分は、公式が ORT PR #29477 の JSPI Blob 読み込みと Constant Folding の抑制設定、独自が固定版 Asyncify 向け同期 OPFS 読み込み、SDK へのランタイム接続、重み読み取り計測、進捗・永続ログ。JSPI は Worker 内で両 API と小型モデルを検査し、同じリリースの JSPI 専用 JavaScript・MJS・WASM を組み合わせる。超低メモリの単位は ORT が要求する連続したテンソル範囲。GPU までの実転送量、WASM/GPU 配置、ORT 内部の Blob scratch の最大サイズ、推論準備全体の進捗率・残時間はアプリから取得できない。
+- ONNX 工程に 15 / 30 / 60 分の前面待機を選択できる。既定は標準・従来実験で 15 分、超低メモリで 30 分。実読取量が増えるたびに待機を計り直し、Worker の pong は生存確認だけに使う。前面 30 秒で進捗を観測できなければ警告を表示する。バックグラウンド・長い停止区間は前面待機時間に加算しない。上限に達した場合は Worker を終了し環境確認へ戻る。モデルロードの自動再試行はない。ユーザーは待機中でも手動中断できる。
+- `initializationLog.ts` の既存の端末内キーを維持し、試行時のモード、実バックエンド、最後の到達・完了工程、直近の重み測定値、最大観測バッファ、記録時刻、正常完了の有無を復元する。進捗は Worker から最短約 1 秒間隔で送り、端末に保存するのは原則 5 秒間隔。最初の読み取り、工程遷移、終了、ページ離脱・非表示では追加で保存する。強制終了直前の未保存分が失われる場合がある。完了記録がない試行の終了理由は不明。
+
+## 回帰検証と制約
+
+- 本番ビルド `/AxForge/`、型チェック、`git diff --check` を確認。Chromium の初期化回帰テストで旧マニフェスト・旧 OPFS 名、読み込み中断、Worker 再起動、排他ロック解放、タイムアウト、前面/背景時間、異常終了を模擬した再読み込み後のログ復元、トークナイザー初期化、進捗警告と実読取イベントによる解除を確認。モバイル 390 × 844 px と VisualViewport の変動・倍率変更も Chromium で模擬した。
+- Cloud の Hugging Face 接続は HTTP 403 で、iPhone 上の 2.63 GiB キャッシュには接続できない。実 Qwen3.5 4B の初期化・生成、端末 RAM、WASM 線形メモリ、GPU メモリのピーク、実機での Jetsam の有無は未計測。Playwright WebKit の配布先も HTTP 403。iPhone 16e / Safari の画面と挙動、公開 GitHub Pages へのこの変更の反映は未検証。Draft PR の状態で、main には反映していない。
+- モデルデータの通信を禁止した小型フィクスチャで OPFS 経路を確認した。アプリの静的 JS/MJS/WASM は同一オリジンで供給した。アプリ本体を含む完全オフラインの新規起動は検証対象外。
+
+## 小型モデルの A–D 比較
+
+Chromium 156、Dedicated Worker、ソフトウェア WebGPU、Pages 相当の `/AxForge/` で、同じ 2 シャード（計 655,360 B）を使い各 1 回測定した。Qwen 型のテスト用設定で FP32 の埋め込み・デコーダー ONNX を作成。ソフトウェア GPU の FP16 事前検査だけをテスト用に補い、通常の画面と Worker からトークナイザー、モデル初期化、64 トークンのストリーミング生成、解放を実行した。同一の `hello` に対し、全経路で期待値の `answer` 64 トークンを得た。初期化時間は画面の計測値で、端末間やモード間の性能差をこの単発値から判断しない。
+
+| モード | 初期化 | 初回トークン | 生成 tok/s | 累積 / 重複除外 | 完了単位数 | 最大観測一時バッファ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A 標準 / Asyncify | 成功 811 ms | 104 ms | 87.51 | 655,360 / 655,360 B | 2 ファイル | 393,216 B |
+| B OPFS 範囲 / Asyncify | 成功 879 ms | 100 ms | 85.90 | 48 / 24 B | 6 範囲 | 16 B |
+| C Constant Folding 無効 / Asyncify | 成功 1,080 ms | 189 ms | 76.36 | 655,360 / 655,360 B | 2 ファイル | 393,216 B |
+| D 超低メモリ / JSPI | 成功 772 ms | 116 ms | 106.91 | 48 / 24 B | 6 範囲 | 計測不能 |
+| D 超低メモリ / Asyncify フォールバック | 成功 1,105 ms | 146 ms | 43.09 | 48 / 24 B | 6 範囲 | 16 B |
+
+A/C の最大値は観測できた単一のシャード応答バッファ、B と D の同期経路は OPFS の再利用 scratch。全体展開は A/C の 2 ファイル計 655,360 B に対し D の両経路で 0 回。5 ケースすべてで JS ヒープ、WASM メモリ、GPU メモリのピークは未計測。Dedicated Worker で Chromium の `performance.memory` は利用できず、固定 SDK の公開 API で WASM/GPU 割り当ては取得できなかった。これらの単一バッファ・読取値は端末 RAM の削減量を示さない。別の Add モデルで 8,388,612 B の一範囲、A–D の数値一致、欠損・範囲外の拒否も再確認した。範囲の重なり、ファイル間の独立性、計測上限も個別チェックを通過した。
+
+## iPhone 16e での再検証
+
+1. 監査後、同じオリジンで新ビルドを開き、診断のビルド ID と Worker ビルド ID、キャッシュの配布リビジョンと容量を記録する。キャッシュの削除やダウンロードは行わない。先に「前回の初期化記録」をコピーする。
+2. Safari を前面に保ち、「超低メモリ」を選ぶ。待機は 30 分を基準に必要に応じて 60 分に変更する。「モデルを読み込む」を押し、実バックエンド、読み込み方式、最終進捗時刻、累積と重複除外量、最大観測バッファ、工程を記録する。進捗が確認できず中断する場合は「モデル読み込みを中断」を使う。
+3. 初期化に成功したら同一の短いプロンプトで生成し、結果、初期化時間、最初の生成トークンまでの時間、生成速度を診断からコピーする。モデルを解放し、同じキャッシュのまま標準、OPFS 範囲読み込み、Constant Folding 無効と比較する。
+4. ページが強制終了した場合は、次の初期化を始める前に同じ URL を開いて前回の診断をコピーする。端末の解析ログを取得できる場合は時刻を突き合わせる。ブラウザの進捗記録だけでメモリ不足や Jetsam と判定しない。
