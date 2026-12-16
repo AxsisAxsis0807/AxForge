@@ -101,3 +101,10 @@ Worker、q4f16 ファイル構成の事前確認、OPFS キャッシュ、WebGPU
 - `.github/workflows/pages.yml` は main の push または手動実行で Node.js 24 / npm ci / Vite build（base `/AxForge/`）を実行し、dist のみ公式 Pages アクションで配信する。ONNXRUNTIME_NODE_INSTALL=skip を設定し、配信ジョブのみ Pages 書き込み権限を付与。
 - 既存の UI・推論コードは変更していない。README に初回の Pages Source 設定、実行手順、公開予定 URL を追加。
 - Pages の有効化、CI のビルド・配信結果、公開 URL の HTTP 応答、Safari 実機動作は未検証。実行結果が確認できるまで成功扱いしない。
+
+# Phase 1 第3回（3/10）
+
+開始 `63deb613e650d1c2f56482d73bc739a3c525a2b7`（main、PR #2 マージ）。作業ブランチ `feat/inference-optimization`。報告の実機キャッシュは 2.63 GiB、モデル SHA は `bb072268d0912bdc5cf4f41c8c6f53a03fd68624`。
+
+Transformers.js 4.3.2 の `loadTokenizer` は `get_tokenizer_files(modelId)` を呼ぶ。内部の `get_file_metadata(modelId, 'tokenizer_config.json', {})` にリビジョンが渡らず、既定の main を検索する。AxForge の OPFS は SHA で保存し、SDK のネットワーク読み取りは無効化されているため、ファイル一覧が空になり、分割代入後の `tokenizerConfig.tokenizer_class` で例外になる。トークナイザー初期化に限ってこのメタデータ照会を同じ SHA に解決し、実データ読み込みは従来どおり SHA 固定。Cloud からの配布元アクセスは HTTP 403。
+初期化工程を表示し、既存ディレクトリ・ファイル名・マニフェスト形式を維持した。修復は既存マニフェストの SHA とサイズを使い、欠損・サイズ不一致・JSON 構文破損のファイルを対象にする。旧リビジョンの自動削除を廃止。

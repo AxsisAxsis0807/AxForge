@@ -29,11 +29,16 @@ env.fetch = async () => new Response(null, { status: 404 })
 env.allowRemoteModels = false
 env.useBrowserCache = false
 env.useCustomCache = true
+let tokenizerRevision: string | undefined
 env.customCache = {
   async match(key) {
     if (!key.startsWith(modelFilePrefix)) return undefined
     const [revision, ...segments] = key.slice(modelFilePrefix.length).split('/')
-    const file = await cachedFile(revision, segments.join('/'))
+    const path = segments.join('/')
+    // Transformers.js 4.3.2 probes tokenizer_config.json without passing revision.
+    const pinned = revision === 'main' && path === 'tokenizer_config.json' ? tokenizerRevision : revision
+    if (!pinned || pinned === 'main') return undefined
+    const file = await cachedFile(pinned, path)
     return file ? new Response(file, { headers: { 'Content-Length': String(file.size) } }) : undefined
   },
   async put() {
@@ -65,15 +70,28 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadModel(manifest: Manifest) {
+export async function loadModel(manifest: Manifest, stage: (name: string) => void) {
   const { revision } = manifest
   const options = localOptions(revision)
+  stage('モデル設定')
   const config = await modelConfig(revision)
-  const tokenizer = await AutoTokenizer.from_pretrained(modelId, options)
+  stage('トークナイザー')
+  for (const path of ['tokenizer_config.json', 'tokenizer.json']) {
+    if (!(await cachedFile(revision, path))?.size) throw new Error(`${path} がありません。キャッシュを検査・修復してください。`)
+  }
+
+  tokenizerRevision = revision
+  let tokenizer
+  try {
+    tokenizer = await AutoTokenizer.from_pretrained(modelId, options)
+  } finally {
+    tokenizerRevision = undefined
+  }
   if (!tokenizer.chat_template) {
     tokenizer.chat_template = await (await cachedFile(revision, 'chat_template.jinja'))?.text() ?? null
   }
   if (!tokenizer.chat_template) throw new Error('配布版にチャットテンプレートがありません。')
+  stage('ONNX グラフ / WebGPU セッション')
   const model = await AutoModelForCausalLM.from_pretrained(modelId, { ...options, config, dtype, device })
   return { tokenizer, model }
 }

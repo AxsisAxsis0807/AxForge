@@ -30,6 +30,7 @@ export default function Diagnostics() {
   const worker = useRef<Worker | null>(null)
   const [epoch, setEpoch] = useState(0)
   const [phase, setPhase] = useState<Phase>('checking')
+  const [stage, setStage] = useState('')
   const [gpu, setGpu] = useState<Gpu>()
   const [manifest, setManifest] = useState<Manifest | null>(null)
   const [progress, setProgress] = useState<Extract<Update, { type: 'progress' }>>()
@@ -53,6 +54,7 @@ export default function Diagnostics() {
     instance.onmessage = ({ data }: MessageEvent<Update>) => {
       switch (data.type) {
         case 'status': setPhase(data.phase); break
+        case 'stage': setStage(data.stage); break
         case 'gpu': setGpu(data.gpu); break
         case 'cache': setManifest(data.manifest); break
         case 'progress': setProgress(data); break
@@ -107,6 +109,7 @@ export default function Diagnostics() {
     ['量子化', `${dtype}（4-bit 重み / FP16）`],
     ['推論エンジン', engine],
     ['状態', labels[phase]],
+    ['初期化工程', stage || '未開始'],
     ['WebGPU', gpu ? gpu.detail : '確認中'],
     ['shader-f16', gpu?.shaderF16 === undefined ? '未取得' : gpu.shaderF16 ? '対応' : '非対応'],
     ['GPU バッファ上限', bytes(gpu?.maxBufferSize)],
@@ -151,12 +154,13 @@ export default function Diagnostics() {
         </div>
       )}
       <div className="diagnostic-actions">
-        <button disabled={!supported || phase !== 'idle' || Boolean(manifest)} onClick={() => {
+        <button disabled={!supported || phase !== 'idle'} onClick={() => {
           setProgress(undefined)
           send({ action: 'download' }, 'downloading')
-        }}>モデルをダウンロード</button>
+        }}>{manifest ? 'キャッシュを検査・修復' : 'モデルをダウンロード / 修復'}</button>
         {phase === 'downloading' && <button onClick={() => send({ action: 'cancelDownload' })}>取得を中断</button>}
         <button disabled={!supported || !manifest || phase !== 'idle'} onClick={() => {
+          setStage('キャッシュ検査')
           setInitializeMs(undefined)
           send({ action: 'load' }, 'loading')
         }}>モデルを読み込む</button>

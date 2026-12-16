@@ -27,6 +27,7 @@ export type Update =
   | { type: 'progress'; file: string; received: number; total?: number }
   | { type: 'loaded'; milliseconds: number }
   | { type: 'restart' }
+  | { type: 'stage'; stage: string }
   | { type: 'text'; text: string }
   | { type: 'metrics'; metrics: Metrics }
   | { type: 'error'; error: string }
