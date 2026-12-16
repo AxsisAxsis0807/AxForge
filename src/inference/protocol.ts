@@ -15,7 +15,7 @@ export type Gpu = {
   storageQuota?: number
   storageUsage?: number
 }
-export type Manifest = { revision: string; files: Record<string, number> }
+export type Manifest = { revision: string; license?: string; files: Record<string, number> }
 export type Metrics = { firstTokenMs?: number; tokens: number; tokensPerSecond?: number }
 export type Command =
   | { action: 'inspect' | 'download' | 'cancelDownload' | 'load' | 'stop' | 'release' | 'clear' }
@@ -26,6 +26,7 @@ export type Update =
   | { type: 'cache'; manifest: Manifest | null }
   | { type: 'progress'; file: string; received: number; total?: number }
   | { type: 'loaded'; milliseconds: number }
+  | { type: 'restart' }
   | { type: 'text'; text: string }
   | { type: 'metrics'; metrics: Metrics }
   | { type: 'error'; error: string }

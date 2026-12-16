@@ -57,6 +57,12 @@ export default function Diagnostics() {
         case 'cache': setManifest(data.manifest); break
         case 'progress': setProgress(data); break
         case 'loaded': setInitializeMs(data.milliseconds); break
+        case 'restart':
+          instance.terminate()
+          worker.current = null
+          setPhase('checking')
+          setEpoch((value) => value + 1)
+          break
         case 'text': setOutput((previous) => previous + data.text); break
         case 'metrics': setMetrics(data.metrics); break
         case 'error': setError(data.error); break
@@ -108,6 +114,7 @@ export default function Diagnostics() {
     ['シェーダーステージあたりのストレージバッファ上限', gpu?.maxStorageBuffersPerShaderStage ?? '未取得'],
     ['キャッシュ容量（実測）', manifest ? bytes(Object.values(manifest.files).reduce((sum, size) => sum + size, 0)) : '取得未完了'],
     ['配布リビジョン', manifest?.revision ?? '取得未完了'],
+    ['配布元のモデルライセンス表記', manifest?.license ?? '未取得'],
     ['オリジンのストレージ使用量（概算）', bytes(gpu?.storageUsage)],
     ['オリジンのストレージ上限（概算）', bytes(gpu?.storageQuota)],
     ['RAM / GPU メモリ使用量', 'ブラウザから取得不可'],
@@ -130,7 +137,7 @@ export default function Diagnostics() {
   const supported = gpu?.status === 'available'
   return (
     <div className="diagnostics-content">
-      <p>Qwen3.5 4B をこの端末で検証します。モデル取得には数 GB の通信とストレージが必要です。</p>
+      <p>Qwen3.5 4B をこの端末で検証します。モデル取得には数 GB の通信とストレージが必要です。画面を閉じても実行中の処理は続きます。</p>
       <dl className="diagnostic-values">
         {rows.map(([label, value]) => (
           <div key={label}><dt>{label}</dt><dd>{value}</dd></div>

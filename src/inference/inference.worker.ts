@@ -2,7 +2,7 @@
 /// <reference types="@webgpu/types" />
 
 import { type Command, type Gpu, type Phase, type Update } from './protocol'
-import { clearCache, discoverRevision, downloadFile, readManifest, writeManifest } from './storage'
+import { clearCache, discardOtherRevisions, discoverRevision, downloadFile, readManifest, writeManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const emit = (message: Update) => worker.postMessage(message)
@@ -11,6 +11,7 @@ let loaded: Awaited<ReturnType<Engine['loadModel']>> | undefined
 let generation: ReturnType<Engine['createGeneration']> | undefined
 let controller: AbortController | undefined
 let gpu: Gpu | undefined
+let releaseSessionLock: (() => void) | undefined
 let phase: Phase = 'idle'
 
 function setPhase(next: Phase) {
@@ -56,6 +57,11 @@ async function checkGpu() {
 
 async function updateCache() {
   emit({ type: 'cache', manifest: await readManifest() })
+  const estimate = await navigator.storage?.estimate().catch(() => undefined)
+  if (gpu && estimate) {
+    gpu = { ...gpu, storageQuota: estimate.quota, storageUsage: estimate.usage }
+    emit({ type: 'gpu', gpu })
+  }
 }
 
 async function withCacheLock(task: () => Promise<void>) {
@@ -66,10 +72,21 @@ async function withCacheLock(task: () => Promise<void>) {
   })
 }
 
+function reserveModelSession() {
+  return new Promise<() => void>((resolve, reject) => {
+    void navigator.locks.request('axforge-qwen35-4b-session', { ifAvailable: true }, (lock) => {
+      if (!lock) throw new Error('別のタブでモデルを読み込み済みです。')
+      return new Promise<void>((release) => resolve(release))
+    }).catch(reject)
+  })
+}
+
 async function download(signal: AbortSignal) {
   const existing = await readManifest()
   if (existing) return
-  const { revision, sizes } = await discoverRevision(signal)
+  const { revision, sizes, license } = await discoverRevision(signal)
+  signal.throwIfAborted()
+  await discardOtherRevisions(revision)
   const files: Record<string, number> = {}
   const config = 'config.json'
   files[config] = await downloadFile(revision, config, sizes.get(config), signal, (received, total) => {
@@ -89,7 +106,7 @@ async function download(signal: AbortSignal) {
     completed += files[path]
   }
   signal.throwIfAborted()
-  await writeManifest({ revision, files })
+  await writeManifest({ revision, files, license })
   emit({ type: 'progress', file: '完了', received: completed, total: completed })
 }
 
@@ -110,6 +127,7 @@ async function execute(command: Command) {
       } catch (error) {
         if (!controller.signal.aborted) throw error
       } finally {
+        controller.abort()
         controller = undefined
       }
       await updateCache()
@@ -121,10 +139,17 @@ async function execute(command: Command) {
       await withCacheLock(async () => {
         const manifest = await readManifest()
         if (!manifest) throw new Error('先にモデルをダウンロードしてください。')
+        releaseSessionLock = await reserveModelSession()
         const start = performance.now()
-        const { loadModel } = await import('./engine')
-        loaded = await loadModel(manifest)
-        emit({ type: 'loaded', milliseconds: performance.now() - start })
+        try {
+          const { loadModel } = await import('./engine')
+          loaded = await loadModel(manifest)
+          emit({ type: 'loaded', milliseconds: performance.now() - start })
+        } catch (error) {
+          releaseSessionLock()
+          releaseSessionLock = undefined
+          throw error
+        }
       })
       break
     case 'generate':
@@ -143,7 +168,10 @@ async function execute(command: Command) {
         await loaded?.model.dispose()
       } finally {
         loaded = undefined
+        releaseSessionLock?.()
+        releaseSessionLock = undefined
       }
+      emit({ type: 'restart' })
       break
     case 'clear':
       if (loaded) throw new Error('先にモデルを解放してください。')
@@ -171,6 +199,7 @@ worker.onmessage = async ({ data }: MessageEvent<Command>) => {
     await execute(data)
   } catch (error) {
     emit({ type: 'error', error: error instanceof Error ? error.message : String(error) })
+    if (data.action === 'load' || data.action === 'release') emit({ type: 'restart' })
   } finally {
     setPhase(loaded ? 'ready' : 'idle')
   }

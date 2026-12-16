@@ -9,7 +9,7 @@ import {
 } from '@huggingface/transformers'
 import ortModule from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
 import ortBinary from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
-import { cachedFile, modelUrl } from './storage'
+import { cachedFile, modelFilePrefix } from './storage'
 import { dtype, generationLimit, modelId, promptLimit, type Manifest, type Update } from './protocol'
 
 const device = 'webgpu'
@@ -22,15 +22,17 @@ if (wasm) {
     wasm: new URL(ortBinary, self.location.href).href,
   }
 }
-env.allowLocalModels = false
+// The SDK's local-only option requires allowLocalModels. Its resource lookup
+// uses the OPFS cache and receives a local 404 if a file is missing.
+env.allowLocalModels = true
+env.fetch = async () => new Response(null, { status: 404 })
 env.allowRemoteModels = false
 env.useBrowserCache = false
 env.useCustomCache = true
 env.customCache = {
   async match(key) {
-    const prefix = modelUrl('', '').replace('/resolve//', '/resolve/')
-    if (!key.startsWith(prefix)) return undefined
-    const [revision, ...segments] = key.slice(prefix.length).split('/')
+    if (!key.startsWith(modelFilePrefix)) return undefined
+    const [revision, ...segments] = key.slice(modelFilePrefix.length).split('/')
     const file = await cachedFile(revision, segments.join('/'))
     return file ? new Response(file, { headers: { 'Content-Length': String(file.size) } }) : undefined
   },

@@ -70,3 +70,27 @@ Cloud の Hugging Face モデル・Space は HTTP 403。許可ドメインの追
 
 Worker、q4f16 ファイル構成の事前確認、OPFS キャッシュ、WebGPU 診断、独立した推論検証画面を実装。型チェックとビルドが成功。搭載 RAM と GPU の空き容量は表示せず、ブラウザから取得できるバッファ制限とストレージ概算を表示する。
 初回 npm install はブラウザで使わない onnxruntime-node の追加バイナリ取得が NuGet の EAI_AGAIN で失敗。`ONNXRUNTIME_NODE_INSTALL=skip` でインストール成功。
+
+## 第2回の実装結果
+
+- 対象は `onnx-community/Qwen3.5-4B-ONNX-OPT`。モデルは固定し、`q4f16`（4-bit / FP16）の WebGPU テキスト経路を選択。明示操作後に Hub API からリビジョンを取得し、以後はコミット SHA でファイルを特定する。配布版のライセンス欄は Hub のメタデータ取得後に表示する。
+- 主要ファイルは `src/inference/protocol.ts`（状態と Worker メッセージ）、`inference.worker.ts`（処理の排他・診断・モデルのライフサイクル）、`storage.ts`（ダウンロードと OPFS）、`engine.ts`（Transformers.js 接続）、`Diagnostics.tsx`（検証 UI）。Vite の ES Worker を使用。既存チャットは従来のランタイムを使う。
+- OPFS へファイルごとに逐次書き込み。既知サイズと一致する取得済みファイルは再利用する。ダウンロードの中断、キャッシュ削除、リビジョンが変わった途中キャッシュの整理、同一オリジンでのタブ間の排他に対応。
+- 入力はテンプレート込み 128 トークン、生成は 64 トークン。生成ストリーマーで表示し、停止は SDK の stopping criteria でトークン境界に適用。正常解放時は ONNX セッションを閉じ、Worker を再起動する。
+- GPU のバッファ制限やストレージ概算を表示。RAM と空き GPU メモリは取得できない。TTFT は Worker 内でリクエスト処理を開始してから、ストリーマーが最初のトークンを受け取るまで。生成速度は最初のトークンより後の平均。
+- npm の直接依存は Transformers.js 4.3.2（Apache-2.0）、ONNX Runtime Web 1.31.0-dev.20260914-8d85527a0（MIT、Transformers.js と同一版）、開発用 WebGPU 型 0.1.69（BSD-3-Clause）。ブラウザ向け ONNX WASM ブートストラップは同一オリジンから取得し、推論 EP は WebGPU を指定する。
+- Safari 26 以降の WebGPU 対応を MDN BCD で確認。実際の Worker の利用可否、`shader-f16`、バッファ制限を検査する。ONNX Runtime の WebGPU 演算表には MatMulNBits、GroupQueryAttention、RotaryEmbedding、Conv がある。Qwen3.5 は Gated Delta 系のハイブリッド構成であり、この配布版の ONNX ノード、外部重みの配置、GPU/CPU の配置、演算制約は実ファイルまたは実機で確認が必要。
+- オペレータ資料の WebGPU 対応は配布モデルの互換性を保証しない。lofi-agent で確認した Constant Folding 回避、OPFS からのオンデマンド外部重み読み込み、プロンプトの分割 prefill は対象 4B では未検証のため適用していない。GPU バッファの管理は ONNX Runtime の標準動作で、独自プールやモデル重みの統合は未実装。初期化時のロードピークは未測定で、Transformers.js は外部データを大きいバッファで読む場合がある。WASM 推論への切替は未採用。
+- 出典 [モデル配布元](https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT) · [WebGPU 参照 Space](https://huggingface.co/spaces/webml-community/Qwen3.5-WebGPU) · [Transformers.js](https://github.com/huggingface/transformers.js) · [ONNX WebGPU 演算表](https://github.com/microsoft/onnxruntime/blob/main/js/web/docs/webgpu-operators.md) · [lofi-agent](https://github.com/daveycodez/lofi-agent) · [Safari 互換データ](https://github.com/mdn/browser-compat-data/blob/main/api/GPU.json)
+
+## 第2回の検証と既知の制約
+
+- 型チェック、プロダクションビルド、依存解決を確認。Vite の大きいチャンク警告が残る。推論用 WASM は配信物に約 26.9 MB 含まれ、推論 Worker が必要になった時点で取得される。
+- Chromium 156 で診断 UI、WebGPU Worker のアダプター取得と制限値、`shader-f16` 非対応時の制御、320 px 幅での表示、診断コピー、既存チャットの送信を確認。ソフトウェア GPU では `shader-f16` 非対応。
+- WebGPU と配布元を置き換えた一時ブラウザフィクスチャで、取得中断、HTTP 503 からの再試行、OPFS への保存と再読み込み、キャッシュ削除、未対応構成・不正モデルの拒否と復旧を確認。最初の試行で Transformers.js の local-only オプションとローカルモデル無効化が衝突するエラーを検出し、SDK のキャッシュ経路のみ使用する設定に修正。
+- 実モデルの取得、初期化、日本語・英語・コード生成、ストリーミング、停止、連続生成、解放と再ロードの実行検証、実測の TTFT・tokens/sec・RAM は未実施。Cloud で配布元が HTTP 403 のため配布版の個別ライセンス、ONNX グラフ、q4f16 の正確な配布サイズも未確認。モデルの重みは Git に含まない。
+- iPhone 検証用に Cloud ポート 4173 で静的ビルドを起動。現在のポータルは SSH のみ。所有者が HTTP Previews を追加すると認証付き HTTPS URL を取得できる。一般公開型ホスティングは今回の対象外。手順は README を参照。
+
+## 第3回への引き継ぎ
+
+最初に認証付き HTTPS プレビューを有効にし、iPhone 16e の Safari で README の手順を実行する。モデルの配布リビジョンと診断結果を残す。q4f16 ファイル構成が合わない場合は同じ 4B の配布形式を調査する。初期化がメモリ不足で失敗する場合は、実際に使われる外部重みのサイズを確認し、既存のオンデマンド読み込み・定数畳み込み設定・prefill の適用可否を個別に検証する。作業は同一ブランチと Draft PR #1 に追加する。

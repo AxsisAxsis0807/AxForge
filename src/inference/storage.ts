@@ -5,7 +5,8 @@ const hub = 'https://huggingface.co'
 const manifestName = 'manifest.json'
 const safePath = /^(?:onnx\/)?[\w.-]+$/
 
-export const modelUrl = (revision: string, path: string) => `${hub}/${modelId}/resolve/${revision}/${path}`
+export const modelFilePrefix = `${hub}/${modelId}/resolve/`
+export const modelUrl = (revision: string, path: string) => `${modelFilePrefix}${revision}/${path}`
 
 async function directory(create = false) {
   if (!navigator.storage?.getDirectory) throw new Error('このブラウザでは OPFS を利用できません。')
@@ -56,6 +57,13 @@ export async function clearCache() {
   }
 }
 
+export async function discardOtherRevisions(revision: string) {
+  const folder = await directory(true)
+  for await (const [name] of folder.entries()) {
+    if (/^[a-f0-9]{40}-/.test(name) && !name.startsWith(`${revision}-`)) await folder.removeEntry(name)
+  }
+}
+
 export async function writeManifest(manifest: Manifest) {
   const handle = await (await directory(true)).getFileHandle(manifestName, { create: true })
   const writer = await handle.createSyncAccessHandle()
@@ -72,11 +80,19 @@ export async function writeManifest(manifest: Manifest) {
 export async function discoverRevision(signal: AbortSignal) {
   const response = await fetch(`${hub}/api/models/${modelId}?blobs=true`, { signal, cache: 'no-store' })
   if (!response.ok) throw new Error(`Hugging Face のモデル情報を取得できませんでした (HTTP ${response.status})。`)
-  const data = await response.json() as { sha?: string; siblings?: { rfilename: string; size?: number }[] }
+  const data = await response.json() as {
+    sha?: string
+    cardData?: { license?: unknown }
+    siblings?: { rfilename: string; size?: number }[]
+  }
   if (!data.sha || !/^[a-f0-9]{40}$/.test(data.sha) || !Array.isArray(data.siblings)) {
     throw new Error('配布元のリビジョンまたはファイル一覧を確認できませんでした。')
   }
-  return { revision: data.sha, sizes: new Map(data.siblings.map(({ rfilename, size }) => [rfilename, size])) }
+  return {
+    revision: data.sha,
+    license: typeof data.cardData?.license === 'string' ? data.cardData.license : undefined,
+    sizes: new Map(data.siblings.map(({ rfilename, size }) => [rfilename, size])),
+  }
 }
 
 export async function downloadFile(
@@ -92,7 +108,7 @@ export async function downloadFile(
 
   const response = await fetch(modelUrl(revision, path), { signal, cache: 'no-store' })
   if (!response.ok || !response.body) throw new Error(`${path} の取得に失敗しました (HTTP ${response.status})。`)
-  const total = expected || Number(response.headers.get('Content-Length')) || undefined
+  const total = expected
   const folder = await directory(true)
   const name = filename(revision, path)
   const handle = await folder.getFileHandle(name, { create: true })
