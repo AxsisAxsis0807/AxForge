@@ -1,4 +1,4 @@
-import { stages, type LoadMode, type WasmRuntime } from './protocol'
+import { stages, type LoadMode, type WasmRuntime, type WeightProgress } from './protocol'
 
 export type Stage = keyof typeof stages
 type Step = { stage: Stage; start: number; end?: number }
@@ -8,6 +8,7 @@ export type Attempt = {
   revision?: string
   mode: LoadMode
   runtime?: WasmRuntime
+  weights?: WeightProgress
   steps: Step[]
   lastCompleted?: Stage
   recordedAt: number

@@ -206,7 +206,7 @@ async function execute(command: Command, id: string) {
             if (restarting) return
             emit({ type: 'error', error: `WebGPU デバイス喪失: ${detail}` })
             restart()
-          })
+          }, (progress) => emit({ type: 'weights', id, progress }))
           stage('cacheRelease')
         } catch (error) {
           releaseSessionLock()

@@ -21,6 +21,17 @@ export type Manifest = { revision: string; license?: string; files: Record<strin
 export type Metrics = { firstTokenMs?: number; tokens: number; tokensPerSecond?: number }
 export type LoadMode = 'standard' | 'opfs' | 'no-folding' | 'ultra-low-memory'
 export type WasmRuntime = { backend: 'JSPI' | 'Asyncify'; fallback?: string }
+export type WeightProgress = {
+  method: 'whole' | 'sync' | 'blob'
+  total: number
+  cumulative: number
+  unique?: number
+  ranges: number
+  unit?: number
+  path?: string
+  maxBuffer?: number
+  at?: number
+}
 export type Command =
   | { action: 'inspect'; requestJspi: boolean }
   | { action: 'download' | 'cancelDownload' | 'stop' | 'release' | 'clear' }
@@ -61,6 +72,7 @@ export type Update =
   | { type: 'gpu'; gpu: Gpu }
   | { type: 'cache'; manifest: Manifest | null }
   | { type: 'progress'; file: string; received: number; total?: number }
+  | { type: 'weights'; id: string; progress: WeightProgress }
   | { type: 'runtime'; runtime: WasmRuntime }
   | { type: 'loaded'; milliseconds: number }
   | { type: 'restart' }

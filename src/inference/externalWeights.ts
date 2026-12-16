@@ -1,14 +1,18 @@
 // The sync reader is adapted from tanstack-ai-browser. See THIRD_PARTY_NOTICES.md.
 import { cachedFile, openCachedFile } from './storage'
 import type { Manifest } from './protocol'
+import { observeBlobReads, type WeightReader } from './weightProgress'
 
 type TransferableBuffer = ArrayBuffer & { transfer?: (length: number) => ArrayBuffer }
 type ExternalWeight = { path: string; data: File | Uint8Array<ArrayBuffer> }
 
+export const externalWeightPaths = (paths: string[]) => paths.filter((path) => /\.onnx_data(?:_\d+)?$/.test(path))
+
 export async function openExternalWeights(
   manifest: Manifest,
   source: 'sync' | 'blob' = 'sync',
-  paths = Object.keys(manifest.files).filter((path) => /\.onnx_data(?:_\d+)?$/.test(path)),
+  paths = externalWeightPaths(Object.keys(manifest.files)),
+  observe?: WeightReader,
 ) {
   if (!paths.length) throw new Error('この配布版の外部重みファイルを特定できませんでした。')
   const handles: FileSystemSyncAccessHandle[] = []
@@ -45,6 +49,7 @@ export async function openExternalWeights(
         // The pinned ORT CPU/GPU consumers copy these bytes synchronously before requesting another range.
         const bytes = new Uint8Array(scratch, 0, length)
         if (handle.read(bytes, { at: begin }) !== length) throw new Error(`${path}: 外部重みの読み込みが途切れました。`)
+        observe?.(path, begin, length, length, true, scratch.byteLength)
         return bytes
       }
     }(0)
@@ -61,6 +66,7 @@ export async function openExternalWeights(
       if (source === 'blob') {
         const file = await cachedFile(manifest.revision, path)
         if (!file || file.size !== size) throw new Error(`${path}: キャッシュのファイルがないか、サイズが一致しません。`)
+        if (observe) observeBlobReads(file, path, observe)
         externalData.push({ path: name, data: file })
       } else {
         const handle = await openCachedFile(manifest.revision, path)

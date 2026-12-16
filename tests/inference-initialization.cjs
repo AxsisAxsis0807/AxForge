@@ -298,6 +298,58 @@ async function run(browser) {
     await assertCache(page)
   }, { fixture: loadStall })
 
+  const onnxProgressFixture = `
+    let loadingId;
+    addEventListener('message', (event) => {
+      const {data} = event;
+      if (data.command?.action !== 'load') return;
+      event.stopImmediatePropagation();
+      loadingId = data.id;
+      postMessage({type:'accepted',id:loadingId});
+      postMessage({type:'status',phase:'loading'});
+      postMessage({type:'runtime',runtime:{backend:'Asyncify'}});
+      postMessage({type:'stage',id:loadingId,stage:'onnx',at:Date.now()});
+      self.postWeightFixture(12);
+    }, true);
+    addEventListener('message', (event) => {
+      if (event.data.fixtureBytes) self.postWeightFixture(event.data.fixtureBytes);
+    });
+    self.postWeightFixture = (cumulative) => postMessage({
+      type:'weights',id:loadingId,progress:{
+        method:'sync',total:20,cumulative,unique:8,ranges:2,unit:4,maxBuffer:4,path:'onnx/shard',at:Date.now(),
+      },
+    });
+  `
+
+  await withPage(browser, async ({ page }) => {
+    await page.clock.install()
+    await page.evaluate(() => {
+      const NativeWorker = window.Worker
+      window.Worker = class extends NativeWorker {
+        constructor(...args) { super(...args); window.diagnosticWorkerForTest = this }
+      }
+    })
+    let dialog = await openDiagnostics(page)
+    await load(dialog).click()
+    await dialog.getByText('12 B', { exact: true }).waitFor()
+    await page.clock.runFor(31_000)
+    await dialog.getByText(/前面で 30 秒以上/).waitFor()
+    await dialog.getByRole('combobox', { name: /ONNX の進捗なし待機/ }).selectOption('30')
+    await page.clock.runFor(15 * 60_000)
+    assert.equal(await dialog.getByRole('alert').count(), 0)
+    await page.evaluate(() => window.diagnosticWorkerForTest.postMessage({fixtureBytes:16}))
+    await dialog.getByText('16 B', { exact: true }).waitFor()
+    assert.equal(await dialog.getByText(/前面で 30 秒以上/).count(), 0)
+    await page.clock.runFor(5_100)
+    await page.reload()
+    dialog = await openDiagnostics(page)
+    await dialog.getByText(/完了記録なし（原因不明）/).waitFor()
+    await dialog.getByText('16 B', { exact: true }).waitFor()
+    await dialog.getByText('8 B', { exact: true }).waitFor()
+    await dialog.getByText('4 B', { exact: true }).waitFor()
+    await assertCache(page)
+  }, { fixture: onnxProgressFixture })
+
   for (const test of [
     { key: 'rejected', code: "postMessage({type:'rejected',id:e.data.id,phase:'idle',reason:'fixture rejected'});", error: 'fixture rejected' },
     { key: 'crash', code: "throw new Error('fixture worker crash');", error: 'fixture worker crash' },
