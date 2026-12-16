@@ -9,7 +9,7 @@ import {
 } from '@huggingface/transformers'
 import { openExternalWeights } from './externalWeights'
 import { cachedFile, modelFilePrefix } from './storage'
-import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type LoadStage, type Manifest, type Update } from './protocol'
+import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type LoadStage, type Manifest, type Update, type WasmRuntime } from './protocol'
 
 const device = 'webgpu'
 export const wasm = env.backends.onnx.wasm
@@ -52,10 +52,16 @@ async function modelConfig(revision: string) {
   return config
 }
 
+const noConstantFolding = { 'optimization.disable_specified_optimizers': 'ConstantFolding' }
+
+async function textModelFiles(config: Awaited<ReturnType<typeof modelConfig>>) {
+  const files = await ModelRegistry.get_model_files(modelId, { config, dtype, device })
+  return files.filter((file) => !/vision_encoder|image_encoder/.test(file))
+}
+
 export async function planFiles(revision: string, available: Map<string, number | undefined>) {
   const config = await modelConfig(revision)
-  const graphFiles = await ModelRegistry.get_model_files(modelId, { config, dtype, device })
-  const files = graphFiles.filter((file) => !/vision_encoder|image_encoder/.test(file))
+  const files = await textModelFiles(config)
   if (!files.some((file) => /^onnx\/.*_q4f16\.onnx$/.test(file))) {
     throw new Error('Transformers.js で q4f16 のテキストグラフを特定できませんでした。')
   }
@@ -66,7 +72,7 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name: LoadStage) => void, lost: (detail: string) => void) {
+export async function loadModel(manifest: Manifest, mode: LoadMode, backend: WasmRuntime['backend'], stage: (name: LoadStage) => void, lost: (detail: string) => void) {
   const { revision } = manifest
   const options = localOptions(revision)
   stage('config')
@@ -101,23 +107,46 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name
     },
   })
   webgpu.device = gpuDevice
-  void gpuDevice.lost.then((info) => lost(info.message || info.reason))
-  if (mode === 'opfs') stage('external')
-  const weights = mode === 'opfs' ? await openExternalWeights(manifest) : undefined
-  stage('onnx')
+  void gpuDevice.lost.then((info) => {
+    if (info.reason !== 'destroyed') lost(info.message || info.reason)
+  })
   try {
-    const model = await AutoModelForCausalLM.from_pretrained(modelId, {
-      ...options, config, dtype, device,
-      ...(weights ? {
-        use_external_data_format: false,
-        session_options: { externalData: weights.externalData },
-      } : mode === 'no-folding' ? {
-        session_options: { extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' } },
-      } : {}),
-    })
-    return { tokenizer, model }
-  } finally {
-    weights?.close()
+    const ultra = mode === 'ultra-low-memory'
+    const useRanges = ultra || mode === 'opfs'
+    if (useRanges) stage('external')
+    let paths: string[] | undefined
+    if (ultra) {
+      const files = await textModelFiles(config)
+      const graphs = files.filter((path) => path.endsWith('.onnx'))
+      if (!graphs.some((path) => /^onnx\/.*_q4f16\.onnx$/.test(path))) {
+        throw new Error('超低メモリで使用する q4f16 テキストグラフを特定できません。')
+      }
+      const missingGraph = graphs.find((path) => !Object.hasOwn(manifest.files, path))
+      if (missingGraph) throw new Error(`${missingGraph}: テキストグラフがマニフェストにありません。`)
+      paths = files.filter((path) => {
+        const shard = /^(.*\.onnx)_data(?:_\d+)?$/.exec(path)
+        return shard && graphs.includes(shard[1])
+      })
+    }
+    const source = ultra && backend === 'JSPI' ? 'blob' : 'sync'
+    const weights = useRanges ? await openExternalWeights(manifest, source, paths) : undefined
+    try {
+      stage('onnx')
+      const extra = ultra || mode === 'no-folding' ? noConstantFolding : undefined
+      const model = await AutoModelForCausalLM.from_pretrained(modelId, {
+        ...options, config, dtype, device,
+        ...(weights && { use_external_data_format: false }),
+        ...((weights || extra) && {
+          session_options: { externalData: weights?.externalData, extra },
+        }),
+      })
+      return { tokenizer, model, gpuDevice }
+    } finally {
+      weights?.close()
+    }
+  } catch (error) {
+    gpuDevice.destroy()
+    throw error
   }
 }
 

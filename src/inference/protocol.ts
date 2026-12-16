@@ -19,7 +19,7 @@ export type Gpu = {
 }
 export type Manifest = { revision: string; license?: string; files: Record<string, number> }
 export type Metrics = { firstTokenMs?: number; tokens: number; tokensPerSecond?: number }
-export type LoadMode = 'standard' | 'opfs' | 'no-folding'
+export type LoadMode = 'standard' | 'opfs' | 'no-folding' | 'ultra-low-memory'
 export type WasmRuntime = { backend: 'JSPI' | 'Asyncify'; fallback?: string }
 export type Command =
   | { action: 'inspect'; requestJspi: boolean }
@@ -42,7 +42,7 @@ export const stages = {
   tokenizer: ['トークナイザー初期化', 90_000],
   adapter: ['WebGPU アダプター取得', 45_000],
   device: ['GPU デバイス初期化', 60_000],
-  external: ['OPFS 外部重みハンドル取得', 90_000],
+  external: ['OPFS 外部重みの準備', 90_000],
   onnx: ['WASM・ONNX グラフ・外部重み・セッション初期化（SDK 内部）', 900_000],
   cacheRelease: ['キャッシュロック解放確認', 15_000],
   complete: ['モデル読み込み完了', 0],

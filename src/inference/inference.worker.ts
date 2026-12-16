@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
 
-import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, buildId, stages } from './protocol'
+import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, type WasmRuntime, buildId, stages } from './protocol'
 import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, verifyManifest, writeManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
@@ -16,7 +16,7 @@ let loadStage: LoadStage = 'cacheLock'
 let phase: Phase = 'checking'
 let inspecting = false
 let requestJspi = false
-let engine: Promise<Engine> | undefined
+let engine: Promise<Engine & { runtime: WasmRuntime }> | undefined
 let restarting = false
 
 async function openEngine() {
@@ -27,7 +27,7 @@ async function openEngine() {
     if (engine.wasm !== ort.env.wasm) throw new Error('Transformers.js の WASM ランタイム選択を確認できません。')
     if (runtime.backend === 'JSPI') engine.reuseInitializedWasm()
     emit({ type: 'runtime', runtime })
-    return engine
+    return { ...engine, runtime }
   })()
 }
 
@@ -201,8 +201,8 @@ async function execute(command: Command, id: string) {
         releaseSessionLock = await reserveModelSession()
         try {
           stage('engine')
-          const { loadModel } = await openEngine()
-          loaded = await loadModel(manifest, command.mode, stage, (detail) => {
+          const { loadModel, runtime } = await openEngine()
+          loaded = await loadModel(manifest, command.mode, runtime.backend, stage, (detail) => {
             if (restarting) return
             emit({ type: 'error', error: `WebGPU デバイス喪失: ${detail}` })
             restart()
@@ -232,6 +232,7 @@ async function execute(command: Command, id: string) {
       try {
         await loaded?.model.dispose()
       } finally {
+        loaded?.gpuDevice.destroy()
         loaded = undefined
         releaseSessionLock?.()
         releaseSessionLock = undefined

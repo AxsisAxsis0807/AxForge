@@ -23,6 +23,7 @@ const labels: Record<Phase, string> = {
 
 const loadModes: Record<LoadMode, string> = {
   standard: '標準',
+  'ultra-low-memory': '超低メモリ（Ultra Low Memory Mode）',
   opfs: 'OPFS から範囲読み込み（実験）',
   'no-folding': 'Constant Folding 無効（実験）',
 }
@@ -42,7 +43,7 @@ function time(value?: number) {
 function initializationProgress(attempt: Attempt) {
   const sequence: Stage[] = ['sent', 'accepted', 'cacheLock', 'manifest', 'files', 'sessionLock',
     'engine', 'config', 'tokenizer', 'adapter', 'device']
-  if (attempt.mode === 'opfs') sequence.push('external')
+  if (attempt.mode === 'opfs' || attempt.mode === 'ultra-low-memory') sequence.push('external')
   sequence.push('onnx', 'cacheRelease')
   const completed = attempt.outcome === 'success' ? sequence.length :
     attempt.lastCompleted ? Math.min(sequence.length - 1, Math.max(0, sequence.indexOf(attempt.lastCompleted) + 1)) : 0
@@ -80,6 +81,8 @@ export default function Diagnostics() {
   const [requestJspi, setRequestJspi] = useState(false)
   const [runtime, setRuntime] = useState<WasmRuntime>()
   const [mode, setMode] = useState<LoadMode>('standard')
+  const ultra = mode === 'ultra-low-memory'
+  const preferJspi = ultra || requestJspi
   const [gpu, setGpu] = useState<Gpu>()
   const [manifest, setManifest] = useState<Manifest | null>(null)
   const [progress, setProgress] = useState<Extract<Update, { type: 'progress' }>>()
@@ -291,7 +294,7 @@ export default function Diagnostics() {
 
     const id = crypto.randomUUID()
     active.current = { id, action: 'inspect', accepted: false, stage: 'startup', elapsed: 0 }
-    instance.postMessage({ id, command: { action: 'inspect', requestJspi } } satisfies Request)
+    instance.postMessage({ id, command: { action: 'inspect', requestJspi: preferJspi } } satisfies Request)
     return () => {
       clearInterval(watchdog)
       document.removeEventListener('visibilitychange', visibility)
@@ -300,7 +303,7 @@ export default function Diagnostics() {
       instance.terminate()
       if (worker.current === instance) worker.current = null
     }
-  }, [epoch, requestJspi])
+  }, [epoch, preferJspi])
 
   function send(command: Command) {
     if (!worker.current) {
@@ -466,17 +469,22 @@ export default function Diagnostics() {
         {phase === 'downloading' && <button onClick={() => send({ action: 'cancelDownload' })}>取得を中断</button>}
         <label className="diagnostic-input">
           初期化設定
-          <select value={mode} disabled={(phase !== 'idle' || busy)} onChange={(event) => setMode(event.target.value as LoadMode)}>
+          <select value={mode} disabled={(phase !== 'idle' || busy)} onChange={(event) => {
+            const nextMode = event.target.value as LoadMode
+            if ((nextMode === 'ultra-low-memory' || requestJspi) !== preferJspi) stopWorker('', true)
+            setMode(nextMode)
+          }}>
             {Object.entries(loadModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
         <label className="diagnostic-input">
           WASM ランタイム
-          <select value={requestJspi ? 'jspi' : 'asyncify'} disabled={phase !== 'idle' || busy}
+          <select value={ultra ? 'auto' : requestJspi ? 'jspi' : 'asyncify'} disabled={ultra || phase !== 'idle' || busy}
             onChange={(event) => {
               stopWorker('', true)
               setRequestJspi(event.target.value === 'jspi')
             }}>
+            {ultra && <option value="auto">JSPI 優先（OPFS 範囲読み込みへ切替可）</option>}
             <option value="asyncify">Asyncify（既定）</option>
             <option value="jspi">JSPI（実験）</option>
           </select>

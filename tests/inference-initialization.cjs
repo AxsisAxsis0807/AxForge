@@ -157,6 +157,21 @@ async function run(browser) {
     await assertCache(page)
   })
 
+  await withPage(browser, async ({ page }) => {
+    const dialog = await openDiagnostics(page)
+    const mode = dialog.getByRole('combobox', { name: /初期化設定/ })
+    const runtime = dialog.getByRole('combobox', { name: /WASM ランタイム/ })
+    await mode.selectOption('ultra-low-memory')
+    await load(dialog).click()
+    await alert(dialog, 'fixture reached GPU after tokenizer')
+    await dialog.getByText('この Worker は WebAssembly JSPI 非対応です。', { exact: true }).first().waitFor()
+    assert(await runtime.isDisabled())
+    await mode.selectOption('standard')
+    await runtime.waitFor()
+    assert.equal(await runtime.inputValue(), 'asyncify')
+    await assertCache(page)
+  }, { fixture: `Object.defineProperty(WebAssembly, 'Suspending', { value: undefined });` })
+
   for (const name of ['axforge-qwen35-4b', 'axforge-qwen35-4b-session']) {
     await withPage(browser, async ({ page, context }) => {
       const second = await context.newPage()
