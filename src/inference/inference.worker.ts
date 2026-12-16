@@ -13,7 +13,9 @@ let controller: AbortController | undefined
 let gpu: Gpu | undefined
 let releaseSessionLock: (() => void) | undefined
 let loadStage = ''
-let phase: Phase = 'idle'
+let phase: Phase = 'checking'
+let inspecting = false
+let restarting = false
 
 function setPhase(next: Phase) {
   phase = next
@@ -87,7 +89,8 @@ async function download(signal: AbortSignal) {
   const metadata = existing
     ? { ...existing, sizes: new Map(Object.entries(existing.files)) }
     : await discoverRevision(signal)
-  const { revision, sizes, license } = metadata
+  const { revision, license } = metadata
+  const sizes = new Map<string, number | undefined>(metadata.sizes)
   const files: Record<string, number> = {}
   const config = 'config.json'
   files[config] = await downloadFile(revision, config, sizes.get(config), signal, (received, total) => {
@@ -156,6 +159,10 @@ async function execute(command: Command) {
           loaded = await loadModel(manifest, (stage) => {
             loadStage = stage
             emit({ type: 'stage', stage })
+          }, (detail) => {
+            if (restarting) return
+            emit({ type: 'error', error: `WebGPU デバイス喪失: ${detail}` })
+            restart()
           })
           emit({ type: 'loaded', milliseconds: performance.now() - start })
         } catch (error) {
@@ -184,7 +191,7 @@ async function execute(command: Command) {
         releaseSessionLock?.()
         releaseSessionLock = undefined
       }
-      emit({ type: 'restart' })
+      restart()
       break
     case 'clear':
       if (loaded) throw new Error('先にモデルを解放してください。')
@@ -195,7 +202,13 @@ async function execute(command: Command) {
   }
 }
 
+function restart() {
+  restarting = true
+  emit({ type: 'restart' })
+}
+
 worker.onmessage = async ({ data }: MessageEvent<Command>) => {
+  if (restarting) return
   if (data.action === 'cancelDownload') {
     controller?.abort()
     return
@@ -207,13 +220,16 @@ worker.onmessage = async ({ data }: MessageEvent<Command>) => {
     }
     return
   }
-  if (phase !== 'idle' && phase !== 'ready') return
+  if (data.action === 'inspect') {
+    if (inspecting || phase !== 'checking') return
+    inspecting = true
+  } else if (phase !== 'idle' && phase !== 'ready') return
   try {
     await execute(data)
   } catch (error) {
     emit({ type: 'error', error: (data.action === 'load' ? `${loadStage}: ` : '') + (error instanceof Error ? error.message : String(error)) })
-    if (data.action === 'load' || data.action === 'release') emit({ type: 'restart' })
+    if (data.action === 'load' || data.action === 'release') restart()
   } finally {
-    setPhase(loaded ? 'ready' : 'idle')
+    if (!restarting) setPhase(loaded ? 'ready' : 'idle')
   }
 }

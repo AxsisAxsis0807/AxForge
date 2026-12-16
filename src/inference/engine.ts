@@ -70,7 +70,7 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadModel(manifest: Manifest, stage: (name: string) => void) {
+export async function loadModel(manifest: Manifest, stage: (name: string) => void, lost: (detail: string) => void) {
   const { revision } = manifest
   const options = localOptions(revision)
   stage('モデル設定')
@@ -91,6 +91,20 @@ export async function loadModel(manifest: Manifest, stage: (name: string) => voi
     tokenizer.chat_template = await (await cachedFile(revision, 'chat_template.jinja'))?.text() ?? null
   }
   if (!tokenizer.chat_template) throw new Error('配布版にチャットテンプレートがありません。')
+  const webgpu = env.backends.onnx.webgpu
+  stage('WebGPU デバイス初期化')
+  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
+  if (!webgpu || !adapter?.features.has('shader-f16')) throw new Error('shader-f16 のアダプターを取得できません。')
+  const gpuDevice = await adapter.requestDevice({
+    requiredFeatures: ['shader-f16'],
+    requiredLimits: {
+      maxBufferSize: adapter.limits.maxBufferSize,
+      maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+      maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
+    },
+  })
+  webgpu.device = gpuDevice
+  void gpuDevice.lost.then((info) => lost(info.message || info.reason))
   stage('ONNX グラフ / WebGPU セッション')
   const model = await AutoModelForCausalLM.from_pretrained(modelId, { ...options, config, dtype, device })
   return { tokenizer, model }

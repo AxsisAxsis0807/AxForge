@@ -28,6 +28,7 @@ function time(value?: number) {
 
 export default function Diagnostics() {
   const worker = useRef<Worker | null>(null)
+  const pending = useRef(true)
   const [epoch, setEpoch] = useState(0)
   const [phase, setPhase] = useState<Phase>('checking')
   const [stage, setStage] = useState('')
@@ -52,8 +53,12 @@ export default function Diagnostics() {
     }
     worker.current = instance
     instance.onmessage = ({ data }: MessageEvent<Update>) => {
+      if (worker.current !== instance) return
       switch (data.type) {
-        case 'status': setPhase(data.phase); break
+        case 'status':
+          pending.current = data.phase !== 'idle' && data.phase !== 'ready'
+          setPhase(data.phase)
+          break
         case 'stage': setStage(data.stage); break
         case 'gpu': setGpu(data.gpu); break
         case 'cache': setManifest(data.manifest); break
@@ -62,6 +67,10 @@ export default function Diagnostics() {
         case 'restart':
           instance.terminate()
           worker.current = null
+          pending.current = true
+          setGpu(undefined)
+          setManifest(null)
+          setInitializeMs(undefined)
           setPhase('checking')
           setEpoch((value) => value + 1)
           break
@@ -71,6 +80,9 @@ export default function Diagnostics() {
       }
     }
     instance.onerror = (event) => {
+      if (worker.current !== instance) return
+      setGpu(undefined)
+      setManifest(null)
       setError(event.message || '推論 Worker が異常終了しました。')
       setPhase('idle')
       instance.terminate()
@@ -89,6 +101,8 @@ export default function Diagnostics() {
       return
     }
     if (next) {
+      if (pending.current) return
+      pending.current = true
       setPhase(next)
       setError('')
     }
@@ -98,6 +112,11 @@ export default function Diagnostics() {
   function reset() {
     worker.current?.terminate()
     worker.current = null
+    pending.current = true
+    setGpu(undefined)
+    setManifest(null)
+    setInitializeMs(undefined)
+    setStage('')
     setError('')
     setPhase('checking')
     setProgress(undefined)
