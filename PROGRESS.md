@@ -94,3 +94,10 @@ Worker、q4f16 ファイル構成の事前確認、OPFS キャッシュ、WebGPU
 ## 第3回への引き継ぎ
 
 最初に認証付き HTTPS プレビューを有効にし、iPhone 16e の Safari で README の手順を実行する。モデルの配布リビジョンと診断結果を残す。q4f16 ファイル構成が合わない場合は同じ 4B の配布形式を調査する。初期化がメモリ不足で失敗する場合は、実際に使われる外部重みのサイズを確認し、既存のオンデマンド読み込み・定数畳み込み設定・prefill の適用可否を個別に検証する。作業は同一ブランチと Draft PR #1 に追加する。
+
+## GitHub Pages 配信準備（Phase 1 第2回後）
+
+- PR #1 のマージコミット `3d087abce5cd82903d02bc80febcc7798626ab15` を起点に `chore/github-pages-deploy` で配信設定を追加。
+- `.github/workflows/pages.yml` は main の push または手動実行で Node.js 24 / npm ci / Vite build（base `/AxForge/`）を実行し、dist のみ公式 Pages アクションで配信する。ONNXRUNTIME_NODE_INSTALL=skip を設定し、配信ジョブのみ Pages 書き込み権限を付与。
+- 既存の UI・推論コードは変更していない。README に初回の Pages Source 設定、実行手順、公開予定 URL を追加。
+- Pages の有効化、CI のビルド・配信結果、公開 URL の HTTP 応答、Safari 実機動作は未検証。実行結果が確認できるまで成功扱いしない。
