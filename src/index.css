@@ -190,3 +190,49 @@ dialog::backdrop { background: rgb(0 0 0 / .44); }
   .mobile-menu { display: none; }
   .topbar { padding-inline-start: 1.5rem; }
 }
+
+.diagnostics-launch, .diagnostic-actions button {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  padding: .45rem .65rem;
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  background: var(--surface);
+  font-size: .82rem;
+  font-weight: 600;
+}
+.diagnostics-launch:hover, .diagnostic-actions button:hover:not(:disabled) { background: var(--hover); }
+.diagnostic-actions button:disabled { opacity: .55; }
+.diagnostics-dialog {
+  width: min(45rem, calc(100% - max(1rem, env(safe-area-inset-left)) - max(1rem, env(safe-area-inset-right))));
+  max-height: calc(var(--viewport-height, 100dvh) - max(1rem, env(safe-area-inset-top)) - max(1rem, env(safe-area-inset-bottom)));
+  margin: auto;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.diagnostics-header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: .45rem 1rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.diagnostics-header h2 { font-weight: 700; }
+.diagnostics-content { display: grid; gap: .9rem; padding: 1rem; overflow-wrap: anywhere; }
+.diagnostics-content > p { font-size: .875rem; color: var(--muted); }
+.diagnostic-values { display: grid; gap: .35rem; font-size: .83rem; }
+.diagnostic-values > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: .65rem; border-bottom: 1px solid var(--line); padding: .4rem 0; }
+.diagnostic-values dt { color: var(--muted); }
+.diagnostic-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
+.diagnostic-input { display: grid; gap: .4rem; font-size: .875rem; }
+.diagnostic-input textarea { border: 1px solid var(--line); border-radius: .55rem; padding: .65rem; font-size: 16px; }
+.diagnostic-output, .diagnostic-error { padding: .65rem; background: var(--code); border-radius: .55rem; white-space: pre-wrap; }
+.download-progress { display: grid; gap: .35rem; font-size: .85rem; }
+.download-progress progress { width: 100%; accent-color: var(--accent); }

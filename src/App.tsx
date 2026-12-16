@@ -4,9 +4,11 @@ import {
   ThreadListPrimitive,
 } from '@assistant-ui/react'
 import { Box, Menu, MessageSquare, Plus, Settings, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Thread } from './chat/Thread'
 import { inferenceUnavailable, useChatRuntime } from './chat/runtime'
+
+const Diagnostics = lazy(() => import('./inference/Diagnostics'))
 
 type Theme = 'system' | 'light' | 'dark'
 
@@ -70,6 +72,8 @@ export default function App() {
   const runtime = useChatRuntime()
   const drawer = useRef<HTMLDialogElement>(null)
   const settings = useRef<HTMLDialogElement>(null)
+  const diagnostics = useRef<HTMLDialogElement>(null)
+  const [showDiagnostics, setShowDiagnostics] = useState(false)
   const [theme, setTheme] = useState<Theme>('system')
   useVisualViewport()
 
@@ -102,7 +106,13 @@ export default function App() {
               </button>
               <span className="workspace-title">チャット</span>
             </div>
-            <span className="connection"><span aria-hidden="true" /> 推論未接続</span>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="connection"><span aria-hidden="true" /> 推論未接続</span>
+              <button type="button" className="diagnostics-launch" onClick={() => {
+                setShowDiagnostics(true)
+                diagnostics.current?.showModal()
+              }}>推論検証</button>
+            </div>
           </header>
           <Thread />
         </main>
@@ -132,6 +142,15 @@ export default function App() {
             </select>
           </label>
           <p>{inferenceUnavailable}</p>
+        </dialog>
+        <dialog ref={diagnostics} className="diagnostics-dialog" aria-labelledby="diagnostics-title">
+          <header className="diagnostics-header">
+            <h2 id="diagnostics-title">ローカル推論検証</h2>
+            <form method="dialog">
+              <button className="icon-button" aria-label="推論検証を閉じる"><X size={20} aria-hidden="true" /></button>
+            </form>
+          </header>
+          {showDiagnostics && <Suspense fallback={<p role="status">検証画面を読み込み中…</p>}><Diagnostics /></Suspense>}
         </dialog>
       </div>
     </AssistantRuntimeProvider>
