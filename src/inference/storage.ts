@@ -1,0 +1,147 @@
+import { modelId, type Manifest } from './protocol'
+
+const cacheDirectory = 'axforge-qwen35-4b-onnx-v1'
+const hub = 'https://huggingface.co'
+const manifestName = 'manifest.json'
+const safePath = /^(?:onnx\/)?[\w.-]+$/
+
+export const modelFilePrefix = `${hub}/${modelId}/resolve/`
+export const modelUrl = (revision: string, path: string) => `${modelFilePrefix}${revision}/${path}`
+
+async function directory(create = false) {
+  if (!navigator.storage?.getDirectory) throw new Error('このブラウザでは OPFS を利用できません。')
+  const root = await navigator.storage.getDirectory()
+  return root.getDirectoryHandle(cacheDirectory, { create })
+}
+
+function filename(revision: string, path: string) {
+  if (!/^[a-f0-9]{40}$/.test(revision) || !safePath.test(path)) throw new Error('モデルのファイル名またはリビジョンが不正です。')
+  return `${revision}-${path.replace('/', '~')}`
+}
+
+function isMissing(error: unknown) {
+  return error instanceof DOMException && error.name === 'NotFoundError'
+}
+
+export async function cachedFile(revision: string, path: string) {
+  try {
+    const handle = await (await directory()).getFileHandle(filename(revision, path))
+    return await handle.getFile()
+  } catch (error) {
+    if (isMissing(error)) return undefined
+    throw error
+  }
+}
+
+export async function readManifest(): Promise<Manifest | null> {
+  try {
+    const handle = await (await directory()).getFileHandle(manifestName)
+    const manifest = JSON.parse(await (await handle.getFile()).text()) as Manifest
+    if (!Object.keys(manifest.files).length) return null
+    for (const [path, size] of Object.entries(manifest.files)) {
+      if (!size || (await cachedFile(manifest.revision, path))?.size !== size) return null
+    }
+    return manifest
+  } catch (error) {
+    if (isMissing(error) || error instanceof SyntaxError) return null
+    throw error
+  }
+}
+
+export async function clearCache() {
+  const root = await navigator.storage.getDirectory()
+  try {
+    await root.removeEntry(cacheDirectory, { recursive: true })
+  } catch (error) {
+    if (!isMissing(error)) throw error
+  }
+}
+
+export async function discardOtherRevisions(revision: string) {
+  const folder = await directory(true)
+  for await (const [name] of folder.entries()) {
+    if (/^[a-f0-9]{40}-/.test(name) && !name.startsWith(`${revision}-`)) await folder.removeEntry(name)
+  }
+}
+
+export async function writeManifest(manifest: Manifest) {
+  const handle = await (await directory(true)).getFileHandle(manifestName, { create: true })
+  const writer = await handle.createSyncAccessHandle()
+  try {
+    const data = new TextEncoder().encode(JSON.stringify(manifest))
+    writer.truncate(0)
+    if (writer.write(data, { at: 0 }) !== data.byteLength) throw new Error('キャッシュ情報を書き込めませんでした。')
+    writer.flush()
+  } finally {
+    writer.close()
+  }
+}
+
+export async function discoverRevision(signal: AbortSignal) {
+  const response = await fetch(`${hub}/api/models/${modelId}?blobs=true`, { signal, cache: 'no-store' })
+  if (!response.ok) throw new Error(`Hugging Face のモデル情報を取得できませんでした (HTTP ${response.status})。`)
+  const data = await response.json() as {
+    sha?: string
+    cardData?: { license?: unknown }
+    siblings?: { rfilename: string; size?: number }[]
+  }
+  if (!data.sha || !/^[a-f0-9]{40}$/.test(data.sha) || !Array.isArray(data.siblings)) {
+    throw new Error('配布元のリビジョンまたはファイル一覧を確認できませんでした。')
+  }
+  return {
+    revision: data.sha,
+    license: typeof data.cardData?.license === 'string' ? data.cardData.license : undefined,
+    sizes: new Map(data.siblings.map(({ rfilename, size }) => [rfilename, size])),
+  }
+}
+
+export async function downloadFile(
+  revision: string,
+  path: string,
+  expected: number | undefined,
+  signal: AbortSignal,
+  report: (loaded: number, total?: number) => void,
+) {
+  signal.throwIfAborted()
+  const existing = await cachedFile(revision, path)
+  if (expected && existing?.size === expected) return expected
+
+  const response = await fetch(modelUrl(revision, path), { signal, cache: 'no-store' })
+  if (!response.ok || !response.body) throw new Error(`${path} の取得に失敗しました (HTTP ${response.status})。`)
+  const total = expected
+  const folder = await directory(true)
+  const name = filename(revision, path)
+  const handle = await folder.getFileHandle(name, { create: true })
+  const writer = await handle.createSyncAccessHandle()
+  const reader = response.body.getReader()
+  let loaded = 0
+  let lastReport = 0
+  try {
+    writer.truncate(0)
+    report(0, total)
+    while (true) {
+      signal.throwIfAborted()
+      const chunk = await reader.read()
+      if (chunk.done) break
+      if (writer.write(chunk.value, { at: loaded }) !== chunk.value.byteLength) {
+        throw new Error(`${path} の保存中に書き込みが途切れました。`)
+      }
+      loaded += chunk.value.byteLength
+      if (performance.now() - lastReport > 200) {
+        report(loaded, total)
+        lastReport = performance.now()
+      }
+    }
+    signal.throwIfAborted()
+    if (!loaded || (total && loaded !== total)) throw new Error(`${path} の取得サイズが一致しません。`)
+    writer.flush()
+    report(loaded, total)
+    return loaded
+  } catch (error) {
+    writer.truncate(0)
+    throw error
+  } finally {
+    writer.close()
+    await reader.cancel().catch(() => {})
+  }
+}

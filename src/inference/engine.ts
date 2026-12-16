@@ -1,0 +1,141 @@
+import {
+  AutoConfig,
+  AutoModelForCausalLM,
+  AutoTokenizer,
+  InterruptableStoppingCriteria,
+  ModelRegistry,
+  TextStreamer,
+  env,
+} from '@huggingface/transformers'
+import ortModule from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
+import ortBinary from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
+import { cachedFile, modelFilePrefix } from './storage'
+import { dtype, generationLimit, modelId, promptLimit, type Manifest, type Update } from './protocol'
+
+const device = 'webgpu'
+const wasm = env.backends.onnx.wasm
+if (wasm) {
+  wasm.numThreads = 1
+  wasm.proxy = false
+  wasm.wasmPaths = {
+    mjs: new URL(ortModule, self.location.href).href,
+    wasm: new URL(ortBinary, self.location.href).href,
+  }
+}
+// The SDK's local-only option requires allowLocalModels. Its resource lookup
+// uses the OPFS cache and receives a local 404 if a file is missing.
+env.allowLocalModels = true
+env.fetch = async () => new Response(null, { status: 404 })
+env.allowRemoteModels = false
+env.useBrowserCache = false
+env.useCustomCache = true
+env.customCache = {
+  async match(key) {
+    if (!key.startsWith(modelFilePrefix)) return undefined
+    const [revision, ...segments] = key.slice(modelFilePrefix.length).split('/')
+    const file = await cachedFile(revision, segments.join('/'))
+    return file ? new Response(file, { headers: { 'Content-Length': String(file.size) } }) : undefined
+  },
+  async put() {
+    // Only the explicit download action writes model files.
+  },
+}
+
+const localOptions = (revision: string) => ({ revision, local_files_only: true } as const)
+
+async function modelConfig(revision: string) {
+  const config = await AutoConfig.from_pretrained(modelId, localOptions(revision))
+  if (config.model_type !== 'qwen3_5' && config.model_type !== 'qwen3_5_text') {
+    throw new Error(`Qwen3.5 のテキスト構成を確認できませんでした (${config.model_type})。`)
+  }
+  return config
+}
+
+export async function planFiles(revision: string, available: Map<string, number | undefined>) {
+  const config = await modelConfig(revision)
+  const graphFiles = await ModelRegistry.get_model_files(modelId, { config, dtype, device })
+  const files = graphFiles.filter((file) => !/vision_encoder|image_encoder/.test(file))
+  if (!files.some((file) => /^onnx\/.*_q4f16\.onnx$/.test(file))) {
+    throw new Error('Transformers.js で q4f16 のテキストグラフを特定できませんでした。')
+  }
+  const optional = ['generation_config.json', 'chat_template.jinja']
+  const needed = [...new Set([...files, 'tokenizer.json', 'tokenizer_config.json', ...optional])]
+  const missing = needed.filter((file) => !available.has(file) && !optional.includes(file))
+  if (missing.length) throw new Error(`q4f16 に必要なファイルがこの配布版にありません: ${missing.join(', ')}`)
+  return needed.filter((file) => file !== 'config.json' && available.has(file))
+}
+
+export async function loadModel(manifest: Manifest) {
+  const { revision } = manifest
+  const options = localOptions(revision)
+  const config = await modelConfig(revision)
+  const tokenizer = await AutoTokenizer.from_pretrained(modelId, options)
+  if (!tokenizer.chat_template) {
+    tokenizer.chat_template = await (await cachedFile(revision, 'chat_template.jinja'))?.text() ?? null
+  }
+  if (!tokenizer.chat_template) throw new Error('配布版にチャットテンプレートがありません。')
+  const model = await AutoModelForCausalLM.from_pretrained(modelId, { ...options, config, dtype, device })
+  return { tokenizer, model }
+}
+
+export function createGeneration(
+  { model, tokenizer }: Awaited<ReturnType<typeof loadModel>>,
+  prompt: string,
+  emit: (message: Update) => void,
+) {
+  const stop = new InterruptableStoppingCriteria()
+  return {
+    stop: () => stop.interrupt(),
+    async run() {
+      const start = performance.now()
+      const templateOptions = { tokenize: false, add_generation_prompt: true, enable_thinking: false } as const
+      const formatted = tokenizer.apply_chat_template(
+        [{ role: 'user', content: prompt }],
+        templateOptions,
+      )
+      const input = tokenizer(formatted, { add_special_tokens: false })
+      let tokens = 0
+      let firstAt: number | undefined
+      function publishMetrics() {
+        const elapsed = firstAt === undefined ? 0 : performance.now() - firstAt
+        emit({
+          type: 'metrics',
+          metrics: {
+            firstTokenMs: firstAt === undefined ? undefined : firstAt - start,
+            tokens,
+            tokensPerSecond: tokens > 1 && elapsed > 0 ? (tokens - 1) * 1000 / elapsed : undefined,
+          },
+        })
+      }
+      try {
+        if ((input.input_ids.dims.at(-1) ?? 0) > promptLimit) {
+          throw new Error(`チャット形式に変換した入力が ${promptLimit} トークンを超えました。文章を短くしてください。`)
+        }
+        const streamer = new TextStreamer(tokenizer, {
+          skip_prompt: true,
+          skip_special_tokens: true,
+          callback_function: (text) => emit({ type: 'text', text }),
+          token_callback_function: (ids) => {
+            if (!ids.length) return
+            firstAt ??= performance.now()
+            tokens += ids.length
+            publishMetrics()
+          },
+        })
+        const output = await model.generate({
+          ...input,
+          max_new_tokens: generationLimit,
+          do_sample: false,
+          return_dict_in_generate: false,
+          streamer,
+          stopping_criteria: stop,
+        })
+        if ('dispose' in output && typeof output.dispose === 'function') output.dispose()
+      } finally {
+        input.input_ids.dispose()
+        input.attention_mask?.dispose()
+        input.token_type_ids?.dispose()
+      }
+    },
+  }
+}

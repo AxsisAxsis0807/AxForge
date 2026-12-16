@@ -1,0 +1,96 @@
+# Phase 1 第1回（1/10）
+
+## 作業状況
+
+- 初期開発基盤とチャット UI の実装・検証を完了。
+- 開始コミット `ce807e9f431c03f9d2ae6fa05d7630473597c539`。開始時の追跡ファイルは `README.md` のみ。
+- 作業ブランチ `feat/local-ai-foundation`。比較先は `main`。[Draft PR #1](https://github.com/AxsisAxsis0807/AxForge/pull/1)
+- 開始記録 `4fc6ce8`、Vite 基盤 `6e8b09b`、チャット UI `9c584b6` を順次 Push。
+
+## 実装済み
+
+- 公式 React + TypeScript Vite テンプレートをベースにした静的フロントエンド。
+- assistant-ui のメッセージ、入力、送信、生成中の停止、会話スクロール、履歴と新規チャット。履歴名に最初のユーザー入力を使用し、履歴の有効範囲は現在のページセッション。
+- AI メッセージの Markdown、コードブロック、コードコピー。Markdown レンダラーは最初の AI テキスト表示時に読み込む。
+- 推論未接続を常時表示し、送信時はユーザーの入力のみをセッションに追加する。
+- 開閉式のモバイル履歴、設定ダイアログ、ライト・ダーク・システム連動。セーフエリアと Visual Viewport に対応し、入力欄は 16px で表示する。
+
+## OSS と互換性
+
+| OSS | バージョン | ライセンス | 採用理由 |
+| --- | --- | --- | --- |
+| create-vite | 9.4.1 | MIT | React + TypeScript の公式ひな形 |
+| React / React DOM | 19.3.1 | MIT | UI とブラウザ描画 |
+| Vite / @vitejs/plugin-react | 8.4.4 / 6.3.1 | MIT | 静的ビルドと開発環境 |
+| TypeScript | 7.0.2 | Apache-2.0 | アプリとビルド設定の型チェック |
+| @assistant-ui/react | 0.15.40 | MIT | 公式チャットコンポーネントとブラウザ内ランタイム |
+| @assistant-ui/react-markdown | 0.14.27 | MIT | AI テキストの Markdown とコードの描画 |
+| Tailwind CSS / @tailwindcss/vite | 4.3.5 | MIT | レイアウト用ユーティリティとビルド時の CSS 生成 |
+| lucide-react | 1.92.0 | ISC | 操作ボタンと製品のアイコン |
+| @types/node / @types/react / @types/react-dom | 26.6.12 / 19.3.4 / 19.3.0 | MIT | 設定と JSX の型定義 |
+
+- npm の peer dependencies を確認。assistant-ui は React 18/19、Markdown は assistant-ui 0.15 系と互換。React プラグインは Vite 8、Tailwind プラグインは Vite 8 をサポート。Vite と React プラグインの Node.js 要件は Node.js 20.19 以降の 20 系、または 22.12 以降。
+- Vite のビルド既定値と Tailwind CSS v4 は Safari 16.4 以降を対象とする。assistant-ui と Lucide は今回使う Web API と依存関係を確認した。iPhone Safari 実機の項目は下記参照。
+- 公式資料 [Vite ビルド互換性](https://vite.dev/guide/build.html) · [Tailwind ブラウザ要件](https://tailwindcss.com/docs/compatibility) · [assistant-ui ソース](https://github.com/assistant-ui/assistant-ui)
+- 追加の UI キット、Markdown パーサー、推論・永続化・サーバー用の直接依存は導入していない。
+
+## 変更ファイル
+
+- `.gitignore`、`index.html`、`package.json`、`package-lock.json`、`vite.config.ts`、`tsconfig.json`、`tsconfig.app.json`、`tsconfig.node.json`
+- `src/main.tsx`、`src/App.tsx`、`src/index.css`、`src/chat/Thread.tsx`、`src/chat/Markdown.tsx`、`src/chat/runtime.ts`
+- `README.md`、`PROGRESS.md`、`THIRD_PARTY_NOTICES.md`
+
+## 検証結果
+
+- Node.js 24.22.3 / npm 11.19.1 で `npm ci`、`npm run typecheck`、`npm run build` が成功。`npm ls` で直接依存と React / React DOM の単一バージョンを確認。
+- Chromium 156 のプロダクションプレビューで表示、送信ボタンと Enter、AI 応答なし、履歴、新規チャット、サイドバー、テーマ切り替え、会話スクロール、再読み込み時の履歴リセットを確認。コンソールエラー 0 件。
+- 320×568、390×844、390×420、844×390、768×1024、1440×900 で画面幅と入力操作部の収まりを確認。390×420 は表示領域縮小の模擬テスト。
+- Chromium の一時フィクスチャで AI メッセージの Markdown、コードブロック、クリップボードの内容、停止時の AbortSignal を確認。フィクスチャは配信物に含めていない。
+
+## 既知の問題と未検証
+
+- 初回 JavaScript は約 821 kB（gzip 約 246 kB）。Vite の 500 kB チャンク警告が出る。Markdown は別チャンクで約 125 kB（gzip 約 38 kB）。
+- Clipboard API はセキュアコンテキストが必要。失敗時は画面で手動コピーを案内する。
+- iPhone 16e の実機 Safari、実際のソフトウェアキーボード、ノッチやホームインジケーターのセーフエリア、iOS 上のコピー、実機 RAM 使用量は未検証。
+
+## 未実装と次工程への引き継ぎ
+
+- Qwen3.5 4B、ローカル推論エンジン、モデル取得、RAM・推論速度の最適化、履歴の永続化、GitHub 連携、ファイル編集、PDF、アプリ内 UI プレビュー、ツール呼び出し、自律実行・自己修正、複数専門エージェントは後工程。
+- 推論の接続点は `src/chat/runtime.ts` の `ChatModelAdapter`。実アダプター接続時は `src/chat/Thread.tsx` の未接続用の送信処理を公式 Composer の送信処理に切り替える。履歴保存時は assistant-ui のランタイムアダプターを検討する。
+- 次の指示に従い、同じ作業ブランチと Draft PR に追加する。iPhone 実機が利用できる場合は未検証項目を確認する。
+
+# Phase 1 第2回（2/10）
+
+開始コミット `94ca3ab1f775d042b0581b8a178afa446a96056f`。Draft PR #1 の先頭と一致。チャットは従来のランタイムで維持し、独立した検証画面を追加する。
+
+Transformers.js 4.3.2（Apache-2.0）は Qwen3.5 の causal LM とテキスト専用セッションを提供し、Web 版は ONNX Runtime Web 1.31.0-dev.20260914-8d85527a0（MIT）を使用する。
+lofi-agent（現 tanstack-ai-browser、MIT）の Safari 向け OPFS、外部重みの逐次読込、prefill の実装を調査。参考実装が挙げる Qwen3.5 の実績は主に別サイズであり、今回の 4B の実機実績には含めない。
+
+Cloud の Hugging Face モデル・Space は HTTP 403。許可ドメインの追加も公開環境設定により拒否された。モデル配布物と Space の直接確認、実モデルテストは現時点で未実施。次にランタイムと検証画面を実装する。
+
+Worker、q4f16 ファイル構成の事前確認、OPFS キャッシュ、WebGPU 診断、独立した推論検証画面を実装。型チェックとビルドが成功。搭載 RAM と GPU の空き容量は表示せず、ブラウザから取得できるバッファ制限とストレージ概算を表示する。
+初回 npm install はブラウザで使わない onnxruntime-node の追加バイナリ取得が NuGet の EAI_AGAIN で失敗。`ONNXRUNTIME_NODE_INSTALL=skip` でインストール成功。
+
+## 第2回の実装結果
+
+- 対象は `onnx-community/Qwen3.5-4B-ONNX-OPT`。モデルは固定し、`q4f16`（4-bit / FP16）の WebGPU テキスト経路を選択。明示操作後に Hub API からリビジョンを取得し、以後はコミット SHA でファイルを特定する。配布版のライセンス欄は Hub のメタデータ取得後に表示する。
+- 主要ファイルは `src/inference/protocol.ts`（状態と Worker メッセージ）、`inference.worker.ts`（処理の排他・診断・モデルのライフサイクル）、`storage.ts`（ダウンロードと OPFS）、`engine.ts`（Transformers.js 接続）、`Diagnostics.tsx`（検証 UI）。Vite の ES Worker を使用。既存チャットは従来のランタイムを使う。
+- OPFS へファイルごとに逐次書き込み。既知サイズと一致する取得済みファイルは再利用する。ダウンロードの中断、キャッシュ削除、リビジョンが変わった途中キャッシュの整理、同一オリジンでのタブ間の排他に対応。
+- 入力はテンプレート込み 128 トークン、生成は 64 トークン。生成ストリーマーで表示し、停止は SDK の stopping criteria でトークン境界に適用。正常解放時は ONNX セッションを閉じ、Worker を再起動する。
+- GPU のバッファ制限やストレージ概算を表示。RAM と空き GPU メモリは取得できない。TTFT は Worker 内でリクエスト処理を開始してから、ストリーマーが最初のトークンを受け取るまで。生成速度は最初のトークンより後の平均。
+- npm の直接依存は Transformers.js 4.3.2（Apache-2.0）、ONNX Runtime Web 1.31.0-dev.20260914-8d85527a0（MIT、Transformers.js と同一版）、開発用 WebGPU 型 0.1.69（BSD-3-Clause）。ブラウザ向け ONNX WASM ブートストラップは同一オリジンから取得し、推論 EP は WebGPU を指定する。
+- Safari 26 以降の WebGPU 対応を MDN BCD で確認。実際の Worker の利用可否、`shader-f16`、バッファ制限を検査する。ONNX Runtime の WebGPU 演算表には MatMulNBits、GroupQueryAttention、RotaryEmbedding、Conv がある。Qwen3.5 は Gated Delta 系のハイブリッド構成であり、この配布版の ONNX ノード、外部重みの配置、GPU/CPU の配置、演算制約は実ファイルまたは実機で確認が必要。
+- オペレータ資料の WebGPU 対応は配布モデルの互換性を保証しない。lofi-agent で確認した Constant Folding 回避、OPFS からのオンデマンド外部重み読み込み、プロンプトの分割 prefill は対象 4B では未検証のため適用していない。GPU バッファの管理は ONNX Runtime の標準動作で、独自プールやモデル重みの統合は未実装。初期化時のロードピークは未測定で、Transformers.js は外部データを大きいバッファで読む場合がある。WASM 推論への切替は未採用。
+- 出典 [モデル配布元](https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT) · [WebGPU 参照 Space](https://huggingface.co/spaces/webml-community/Qwen3.5-WebGPU) · [Transformers.js](https://github.com/huggingface/transformers.js) · [ONNX WebGPU 演算表](https://github.com/microsoft/onnxruntime/blob/main/js/web/docs/webgpu-operators.md) · [lofi-agent](https://github.com/daveycodez/lofi-agent) · [Safari 互換データ](https://github.com/mdn/browser-compat-data/blob/main/api/GPU.json)
+
+## 第2回の検証と既知の制約
+
+- 型チェック、プロダクションビルド、依存解決を確認。Vite の大きいチャンク警告が残る。推論用 WASM は配信物に約 26.9 MB 含まれ、推論 Worker が必要になった時点で取得される。
+- Chromium 156 で診断 UI、WebGPU Worker のアダプター取得と制限値、`shader-f16` 非対応時の制御、320 px 幅での表示、診断コピー、既存チャットの送信を確認。ソフトウェア GPU では `shader-f16` 非対応。
+- WebGPU と配布元を置き換えた一時ブラウザフィクスチャで、取得中断、HTTP 503 からの再試行、OPFS への保存と再読み込み、キャッシュ削除、未対応構成・不正モデルの拒否と復旧を確認。最初の試行で Transformers.js の local-only オプションとローカルモデル無効化が衝突するエラーを検出し、SDK のキャッシュ経路のみ使用する設定に修正。
+- 実モデルの取得、初期化、日本語・英語・コード生成、ストリーミング、停止、連続生成、解放と再ロードの実行検証、実測の TTFT・tokens/sec・RAM は未実施。Cloud で配布元が HTTP 403 のため配布版の個別ライセンス、ONNX グラフ、q4f16 の正確な配布サイズも未確認。モデルの重みは Git に含まない。
+- iPhone 検証用に Cloud ポート 4173 で静的ビルドを起動。現在のポータルは SSH のみ。所有者が HTTP Previews を追加すると認証付き HTTPS URL を取得できる。一般公開型ホスティングは今回の対象外。手順は README を参照。
+
+## 第3回への引き継ぎ
+
+最初に認証付き HTTPS プレビューを有効にし、iPhone 16e の Safari で README の手順を実行する。モデルの配布リビジョンと診断結果を残す。q4f16 ファイル構成が合わない場合は同じ 4B の配布形式を調査する。初期化がメモリ不足で失敗する場合は、実際に使われる外部重みのサイズを確認し、既存のオンデマンド読み込み・定数畳み込み設定・prefill の適用可否を個別に検証する。作業は同一ブランチと Draft PR #1 に追加する。
