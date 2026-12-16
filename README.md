@@ -46,3 +46,11 @@ npm run preview -- --host 0.0.0.0 --port 4173 --strictPort
 5. 生成停止と連続生成を確認し、**モデルを解放** した後に同じキャッシュから再読み込みします。**診断結果をコピー** で GPU 制限、計測結果、エラーを共有できます。
 
 取得・初期化・生成の間は Safari を前面に保ってください。モデルはブラウザの OPFS に保存され、Safari のサイトデータ管理やストレージ制約によって消去されることがあります。推論の入力と生成は端末内で処理します。
+
+## GitHub Pages（iPhone 実機検証）
+
+初回のみ、リポジトリの [Settings → Pages](https://github.com/AxsisAxsis0807/AxForge/settings/pages) で Build and deployment の Source を **GitHub Actions** に設定してください。設定後、[Actions](https://github.com/AxsisAxsis0807/AxForge/actions) の `Deploy AxForge to GitHub Pages` を main で実行します。以降は main への push で自動ビルド・配信されます。
+
+予定 URL: https://axsisaxsis0807.github.io/AxForge/
+
+ワークフローは Node.js 24、`ONNXRUNTIME_NODE_INSTALL=skip`、`npm ci`、`npm run build -- --base=/AxForge/` を使用し、dist のみ配信します。ローカル開発の設定は変更しません。Pages は公開サイトです。認証情報・モデル重み・端末内のチャット履歴を配信物に含めないでください。Pages へのデプロイと iPhone 実機推論の成功は別に確認してください。
