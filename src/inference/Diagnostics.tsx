@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { Copy } from 'lucide-react'
-import { dtype, engine, generationLimit, modelId, promptLimit, type Command, type Gpu,
-  type LoadMode, type Manifest, type Metrics, type Phase, type Update } from './protocol'
+import { buildId as build, dtype, engine, generationLimit, modelId, promptLimit, stages, type Command, type Gpu,
+  type LoadMode, type Manifest, type Metrics, type Phase, type Request, type Update } from './protocol'
+
+import { advance, closeAttempt, persistAttempt, previousAttempt, type Attempt, type Stage } from './initializationLog'
+
+type Active = { id: string; action: Command['action']; accepted: boolean; stage: Stage; elapsed: number }
+const date = (timestamp?: number) => timestamp ? new Date(timestamp).toISOString() : '未記録'
+const lockLabels = { waiting: '取得待ち', held: '保持中', busy: '競合', released: '解放済み' }
 
 const labels: Record<Phase, string> = {
   checking: '環境確認中',
@@ -34,11 +40,28 @@ function time(value?: number) {
 
 export default function Diagnostics() {
   const worker = useRef<Worker | null>(null)
-  const pending = useRef(true)
+  const active = useRef<Active | null>(null)
+  const interrupts = useRef(new Set<string>())
+  const actualPhase = useRef<Phase>('checking')
+  const currentAttempt = useRef<Attempt | undefined>(undefined)
+  const [previous] = useState(previousAttempt)
+  const [attempt, setAttempt] = useState<Attempt>()
+  const [journalAvailable, setJournalAvailable] = useState(true)
+  const attemptError = useRef('')
+  const [request, setRequest] = useState('')
+  const [lastResponse, setLastResponse] = useState<number>()
+  const [foreground, setForeground] = useState(!document.hidden)
+  const [locks, setLocks] = useState<Partial<Record<'cache' | 'session', string>>>({})
+  const [file, setFile] = useState<Extract<Update, { type: 'file' }>>()
+  const [fileTimes, setFileTimes] = useState<Record<string, number>>({})
+  const [clock, setClock] = useState(Date.now)
+  const [busy, setBusy] = useState(true)
+  const [workerBuild, setWorkerBuild] = useState('')
+  const [runningWorker, setRunningWorker] = useState(false)
   const [epoch, setEpoch] = useState(0)
+  const [workerStage, setWorkerStage] = useState<Stage>('startup')
   const [phase, setPhase] = useState<Phase>('checking')
   const [mode, setMode] = useState<LoadMode>('standard')
-  const [stage, setStage] = useState('')
   const [gpu, setGpu] = useState<Gpu>()
   const [manifest, setManifest] = useState<Manifest | null>(null)
   const [progress, setProgress] = useState<Extract<Update, { type: 'progress' }>>()
@@ -49,85 +72,247 @@ export default function Diagnostics() {
   const [prompt, setPrompt] = useState('')
   const [copyStatus, setCopyStatus] = useState('')
 
+  function record(value: Attempt) {
+    currentAttempt.current = value
+    setAttempt(value)
+    setJournalAvailable(persistAttempt(value))
+  }
+
+  function endAttempt(outcome: NonNullable<Attempt['outcome']>) {
+    const value = currentAttempt.current
+    if (value && !value.outcome) record(closeAttempt(value, outcome, Date.now(), attemptError.current || undefined))
+  }
+
+  function clearActive() {
+    active.current = null
+    setBusy(false)
+  }
+
+  function stopWorker(reason: string, retry: boolean, outcome: 'failed' | 'cancelled' = 'failed') {
+    if (active.current?.action === 'load') {
+      if (reason) attemptError.current = reason
+      endAttempt(outcome)
+    }
+    clearActive()
+    interrupts.current.clear()
+    worker.current?.terminate()
+    worker.current = null
+    actualPhase.current = retry ? 'checking' : 'idle'
+    setPhase(actualPhase.current)
+    setBusy(retry)
+    setRunningWorker(false)
+    setGpu(undefined)
+    setManifest(null)
+    setWorkerStage('startup')
+    setLocks((value) => {
+      const previous = (state?: string) =>
+        state && !state.startsWith('前回 Worker: ') ? `前回 Worker: ${state}` : state
+      return { cache: previous(value.cache), session: previous(value.session) }
+    })
+    setInitializeMs(undefined)
+    if (reason) setError(reason)
+    if (retry) setEpoch((value) => value + 1)
+  }
+
   useEffect(() => {
     let instance: Worker
     try {
       instance = new Worker(new URL('./inference.worker.ts', import.meta.url), { type: 'module' })
     } catch (cause) {
-      setError(`推論 Worker を起動できませんでした: ${String(cause)}`)
-      setPhase('idle')
+      stopWorker(`推論 Worker の起動: ${String(cause)}`, false)
       return
     }
     worker.current = instance
+    setRunningWorker(true)
+    setLastResponse(undefined)
+    setWorkerBuild('')
+    let lastMessage = 0
+    let previousTick = performance.now()
+    let pingAt = 0
+
+    function resetBudget(stage: Stage) {
+      if (!active.current) return
+      active.current.stage = stage
+      active.current.elapsed = 0
+      previousTick = performance.now()
+    }
+
     instance.onmessage = ({ data }: MessageEvent<Update>) => {
       if (worker.current !== instance) return
+      lastMessage = Date.now()
+      setLastResponse(lastMessage)
+      const action = active.current
       switch (data.type) {
+        case 'hello':
+          setWorkerBuild(data.build)
+          if (data.build !== build) stopWorker(`BuildMismatch: UI ${build} / Worker ${data.build}`, false)
+          break
+        case 'pong': pingAt = 0; break
+        case 'accepted':
+          if (action?.id !== data.id) break
+          action.accepted = true
+          if (action.action !== 'inspect') setRequest(`受理 · ${data.id}`)
+          if (action.action === 'load' && currentAttempt.current) {
+            resetBudget('accepted')
+            record(advance(currentAttempt.current, 'accepted', lastMessage))
+          } else if (action.action === 'inspect') resetBudget('startup')
+          break
+        case 'rejected':
+          if (action?.id !== data.id) {
+            if (interrupts.current.delete(data.id)) setError(data.reason)
+            break
+          }
+          if (action.action === 'load') {
+            attemptError.current = data.reason
+            endAttempt('failed')
+          }
+          setRequest(`拒否 · ${data.id} · ${data.reason}`)
+          setPhase(data.phase)
+          actualPhase.current = data.phase
+          setError(data.reason)
+          clearActive()
+          break
+        case 'finished':
+          if (action?.id !== data.id) {
+            interrupts.current.delete(data.id)
+            break
+          }
+          if (action.action === 'load') endAttempt(data.success ? 'success' : 'failed')
+          if (action.action !== 'inspect') setRequest(`${data.success ? '完了' : '失敗'} · ${data.id}`)
+          clearActive()
+          break
         case 'status':
-          pending.current = data.phase !== 'idle' && data.phase !== 'ready'
+          actualPhase.current = data.phase
           setPhase(data.phase)
           break
-        case 'stage': setStage(data.stage); break
+        case 'stage':
+          if (action?.id !== data.id) break
+          resetBudget(data.stage)
+          setWorkerStage(data.stage)
+          if (action.action === 'load' && currentAttempt.current) {
+            record(advance(currentAttempt.current, data.stage, data.at))
+          }
+          break
+        case 'file':
+          if (action?.id !== data.id) break
+          resetBudget('files')
+          setFile(data)
+          if (data.milliseconds !== undefined) {
+            const milliseconds = data.milliseconds
+            setFileTimes((times) => ({ ...times, [data.path]: milliseconds }))
+          }
+          break
+        case 'lock': setLocks((value) => ({ ...value, [data.name]: lockLabels[data.state] })); break
         case 'gpu': setGpu(data.gpu); break
         case 'cache': setManifest(data.manifest); break
         case 'progress': setProgress(data); break
         case 'loaded': setInitializeMs(data.milliseconds); break
-        case 'restart':
-          instance.terminate()
-          worker.current = null
-          pending.current = true
-          setGpu(undefined)
-          setManifest(null)
-          setInitializeMs(undefined)
-          setPhase('checking')
-          setEpoch((value) => value + 1)
-          break
+        case 'restart': stopWorker('', true); break
         case 'text': setOutput((previous) => previous + data.text); break
         case 'metrics': setMetrics(data.metrics); break
-        case 'error': setError(data.error); break
+        case 'error':
+          if (action?.action === 'load') attemptError.current = data.error
+          setError(data.error)
+          break
       }
     }
     instance.onerror = (event) => {
       if (worker.current !== instance) return
-      setGpu(undefined)
-      setManifest(null)
-      setError(event.message || '推論 Worker が異常終了しました。')
-      setPhase('idle')
+      const step = active.current?.stage ?? 'startup'
+      stopWorker(`${stages[step][0]}: WorkerError: ${event.message || 'Worker が終了しました。'}`, active.current?.action === 'load')
+    }
+    instance.onmessageerror = () => {
+      if (worker.current === instance) stopWorker('DataCloneError: Worker の応答を読み取れません。', active.current?.action === 'load')
+    }
+    function visibility() {
+      previousTick = performance.now()
+      setForeground(!document.hidden)
+    }
+    function pagehide(event: PageTransitionEvent) {
+      if (!event.persisted || worker.current !== instance) return
+      // A BFCache snapshot cannot safely retain a loaded model's Web Lock.
       instance.terminate()
       worker.current = null
     }
-    instance.postMessage({ action: 'inspect' } satisfies Command)
+    function pageshow(event: PageTransitionEvent) {
+      if (event.persisted && !worker.current) stopWorker('ページ復帰: 推論 Worker を再起動しました。', true, 'cancelled')
+    }
+    document.addEventListener('visibilitychange', visibility)
+    window.addEventListener('pagehide', pagehide)
+    window.addEventListener('pageshow', pageshow)
+    const watchdog = window.setInterval(() => {
+      if (worker.current !== instance) return
+      const now = performance.now()
+      const delta = now - previousTick
+      previousTick = now
+      if (document.hidden) return
+      if (active.current || Date.now() - lastMessage > 15_000) setClock(Date.now())
+      if (now - pingAt > 5_000 && Date.now() - lastMessage > 5_000) {
+        pingAt = now
+        instance.postMessage({ ping: true } satisfies Request)
+      }
+      const action = active.current
+      if (!action) return
+      // A sleeping or throttled page does not accrue foreground wait time.
+      if (delta <= 4_000) action.elapsed += delta
+      const limit = !action.accepted ? 10_000
+        : action.action === 'load' || action.action === 'inspect' ? stages[action.stage][1] : 0
+      if (limit && action.elapsed >= limit) {
+        const name = action.accepted ? stages[action.stage][0] : action.action === 'inspect' ? 'Worker 起動' : 'Worker 受理確認'
+        setRequest(`タイムアウト · ${action.id}`)
+        stopWorker(`${name}: TimeoutError（前面待機 ${Math.round(action.elapsed / 1000)} 秒）`, action.action !== 'inspect')
+      }
+    }, 1_000)
+
+    const id = crypto.randomUUID()
+    active.current = { id, action: 'inspect', accepted: false, stage: 'startup', elapsed: 0 }
+    instance.postMessage({ id, command: { action: 'inspect' } } satisfies Request)
     return () => {
+      clearInterval(watchdog)
+      document.removeEventListener('visibilitychange', visibility)
+      window.removeEventListener('pagehide', pagehide)
+      window.removeEventListener('pageshow', pageshow)
       instance.terminate()
-      worker.current = null
+      if (worker.current === instance) worker.current = null
     }
   }, [epoch])
 
-  function send(command: Command, next?: Phase) {
+  function send(command: Command) {
     if (!worker.current) {
       setError('推論 Worker を再起動してください。')
       return
     }
-    if (next) {
-      if (pending.current) return
-      pending.current = true
-      setPhase(next)
+    const id = crypto.randomUUID()
+    const interrupt = command.action === 'stop' || command.action === 'cancelDownload'
+    if (!interrupt) {
+      if (active.current || (actualPhase.current !== 'idle' && actualPhase.current !== 'ready')) return
+      const stage = command.action === 'load' ? 'sent' : 'startup'
+      active.current = { id, action: command.action, accepted: false, stage, elapsed: 0 }
+      setBusy(true)
       setError('')
+      setRequest(`受理待ち · ${id}`)
+      if (command.action === 'load') {
+        const now = Date.now()
+        setInitializeMs(undefined)
+        attemptError.current = ''
+        setLocks({})
+        setFile(undefined)
+        setFileTimes({})
+        record({
+          id, build, revision: manifest?.revision, mode: command.mode,
+          steps: [{ stage: 'sent', start: now }], recordedAt: now,
+        })
+      }
+    } else {
+      interrupts.current.add(id)
     }
-    worker.current.postMessage(command)
+    worker.current.postMessage({ id, command } satisfies Request)
   }
 
   function reset() {
-    worker.current?.terminate()
-    worker.current = null
-    pending.current = true
-    setGpu(undefined)
-    setManifest(null)
-    setInitializeMs(undefined)
-    setStage('')
     setError('')
-    setPhase('checking')
     setProgress(undefined)
-    setEpoch((current) => current + 1)
+    stopWorker('', true, 'cancelled')
   }
 
   const rows = [
@@ -136,13 +321,35 @@ export default function Diagnostics() {
     ['推論エンジン', engine],
     ['状態', labels[phase]],
     ['初期化設定', loadModes[mode]],
-    ['初期化工程', stage || '未開始'],
+    ['ビルド', build],
+    ['Worker ビルド', workerBuild || '未確認'],
+    ['読み込み試行 ID', attempt?.id ?? '未開始'],
+    ['要求状況', request || '未送信'],
+    ['初期化工程', attempt ? stages[attempt.steps.at(-1)!.stage][0] : '未開始'],
+    ['試行の配布リビジョン', attempt?.revision ?? '未確認'],
+    ['試行の初期化設定', attempt ? loadModes[attempt.mode] : '未開始'],
+    ['最後に完了した工程', attempt?.lastCompleted ? stages[attempt.lastCompleted][0] : 'なし'],
+    ['試行結果', attempt?.outcome ?? '未確定'],
+    ['初期化エラー', attempt?.error ?? 'なし'],
+    ['Worker 工程', stages[workerStage][0]],
+    ['全体の経過時間', attempt ? time(Math.max(0, (attempt.outcome ? attempt.recordedAt : clock) - attempt.steps[0].start)) : '未計測'],
+    ['Worker 生存確認', !runningWorker ? '停止' : !foreground ? 'バックグラウンド・監視休止' :
+      !lastResponse || clock - lastResponse > 15_000 ? '応答待ち' : '応答あり'],
+    ['Worker 最終応答', date(lastResponse)],
+    ['キャッシュロック', locks.cache ?? '未確認'],
+    ['モデルセッションロック', locks.session ?? '未確認'],
+    ['OPFS 検査中 / 最終ファイル', file?.path ?? '未開始'],
+    ['OPFS 検査済み', file ? `${file.checked} / ${file.total}` : '未開始'],
+    ['前回の未完了初期化', previous && !previous.outcome ?
+      `${previous.build} / ${previous.id} / ${previous.revision ?? '不明'} / ${previous.mode} / 到達 ${stages[previous.steps.at(-1)!.stage][0]} / 完了 ${previous.lastCompleted ? stages[previous.lastCompleted][0] : 'なし'} / ${date(previous.recordedAt)}`
+      : 'なし'],
+    ['診断ログ保存', journalAvailable ? '端末内' : '保存できません'],
     ['WebGPU', gpu ? gpu.detail : '確認中'],
     ['shader-f16', gpu?.shaderF16 === undefined ? '未取得' : gpu.shaderF16 ? '対応' : '非対応'],
     ['GPU バッファ上限', bytes(gpu?.maxBufferSize)],
     ['GPU ストレージバッファ割り当て上限', bytes(gpu?.maxStorageBufferBindingSize)],
     ['シェーダーステージあたりのストレージバッファ上限', gpu?.maxStorageBuffersPerShaderStage ?? '未取得'],
-    ['キャッシュ容量（実測）', manifest ? bytes(Object.values(manifest.files).reduce((sum, size) => sum + size, 0)) : '取得未完了'],
+    ['キャッシュ容量（マニフェスト）', manifest ? bytes(Object.values(manifest.files).reduce((sum, size) => sum + size, 0)) : '取得未完了'],
     ['配布リビジョン', manifest?.revision ?? '取得未完了'],
     ['配布元のモデルライセンス表記', manifest?.license ?? '未取得'],
     ['オリジンのストレージ使用量（概算）', bytes(gpu?.storageUsage)],
@@ -155,9 +362,16 @@ export default function Diagnostics() {
     ['エラー', error || 'なし'],
   ] as const
 
+  const timeline = attempt?.steps.map(({ stage, start, end }) =>
+    `${stages[stage][0]} · 開始 ${date(start)} · 終了 ${date(end)} · ${time(Math.max(0, (end ?? clock) - start))}`) ?? []
+
   async function copy() {
     try {
-      await navigator.clipboard.writeText(rows.map(([label, value]) => `${label}\t${value}`).join('\n'))
+      await navigator.clipboard.writeText([
+        ...rows.map(([label, value]) => `${label}\t${value}`),
+        ...timeline,
+        ...Object.entries(fileTimes).map(([path, ms]) => `OPFS ${path}\t${time(ms)}`),
+      ].join('\n'))
       setCopyStatus('診断結果をコピーしました。')
     } catch {
       setCopyStatus('コピーできませんでした。診断結果を選択してコピーしてください。')
@@ -173,6 +387,11 @@ export default function Diagnostics() {
           <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
         ))}
       </dl>
+      {timeline.length > 0 && <details>
+        <summary>初期化工程の記録</summary>
+        <ul>{timeline.map((line) => <li key={line}>{line}</li>)}</ul>
+        <p>SDK 内では WASM、ONNX グラフ、標準モードの外部重み、セッション確立を個別に計測できません。</p>
+      </details>}
       {error && <p role="alert" className="diagnostic-error">{error}</p>}
       {progress && (
         <div className="download-progress">
@@ -181,26 +400,28 @@ export default function Diagnostics() {
         </div>
       )}
       <div className="diagnostic-actions">
-        <button disabled={!supported || phase !== 'idle'} onClick={() => {
+        <button disabled={!supported || (phase !== 'idle' || busy)} onClick={() => {
           setProgress(undefined)
-          send({ action: 'download' }, 'downloading')
+          send({ action: 'download' })
         }}>{manifest ? 'キャッシュを検査・修復' : 'モデルをダウンロード / 修復'}</button>
         {phase === 'downloading' && <button onClick={() => send({ action: 'cancelDownload' })}>取得を中断</button>}
         <label className="diagnostic-input">
           初期化設定
-          <select value={mode} disabled={phase !== 'idle'} onChange={(event) => setMode(event.target.value as LoadMode)}>
+          <select value={mode} disabled={(phase !== 'idle' || busy)} onChange={(event) => setMode(event.target.value as LoadMode)}>
             {Object.entries(loadModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
-        <button disabled={!supported || !manifest || phase !== 'idle'} onClick={() => {
-          setStage('キャッシュ検査')
-          setInitializeMs(undefined)
-          send({ action: 'load', mode }, 'loading')
-        }}>モデルを読み込む</button>
-        <button disabled={phase !== 'ready'} onClick={() => send({ action: 'release' }, 'releasing')}>モデルを解放</button>
-        <button disabled={phase !== 'idle'} onClick={() => {
+        <button disabled={!supported || !manifest || phase !== 'idle' || busy}
+          onClick={() => send({ action: 'load', mode })}>モデルを読み込む</button>
+        {(phase === 'loading' || (busy && attempt && !attempt.outcome)) &&
+          <button onClick={() => {
+            setRequest('読み込みを中断')
+            stopWorker('モデル読み込みを中断しました。', true, 'cancelled')
+          }}>モデル読み込みを中断</button>}
+        <button disabled={(phase !== 'ready' || busy)} onClick={() => send({ action: 'release' })}>モデルを解放</button>
+        <button disabled={(phase !== 'idle' || busy)} onClick={() => {
           setProgress(undefined)
-          send({ action: 'clear' }, 'clearing')
+          send({ action: 'clear' })
         }}>キャッシュを削除</button>
         <button disabled={phase === 'downloading' || phase === 'clearing'} onClick={reset}>推論 Worker を再起動</button>
       </div>
@@ -209,10 +430,10 @@ export default function Diagnostics() {
         <textarea value={prompt} rows={3} maxLength={2048} onChange={(event) => setPrompt(event.target.value)} />
       </label>
       <div className="diagnostic-actions">
-        <button disabled={phase !== 'ready' || !prompt.trim()} onClick={() => {
+        <button disabled={phase !== 'ready' || busy || !prompt.trim()} onClick={() => {
           setOutput('')
           setMetrics(undefined)
-          send({ action: 'generate', prompt: prompt.trim() }, 'generating')
+          send({ action: 'generate', prompt: prompt.trim() })
         }}>推論を開始</button>
         <button disabled={phase !== 'generating'} onClick={() => send({ action: 'stop' })}>推論を停止</button>
         <button onClick={copy}><Copy size={16} aria-hidden="true" /> 診断結果をコピー</button>

@@ -38,20 +38,38 @@ export async function cachedFile(revision: string, path: string) {
   }
 }
 
-export async function readManifest(verifyFiles = true): Promise<Manifest | null> {
+export async function readManifest(): Promise<Manifest | null> {
   try {
     const handle = await (await directory()).getFileHandle(manifestName)
     const manifest = JSON.parse(await (await handle.getFile()).text()) as Manifest
     if (!manifest?.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files) ||
         !Object.keys(manifest.files).length) return null
     if (!/^[a-f0-9]{40}$/.test(manifest.revision)) return null
-    for (const [path, size] of verifyFiles ? Object.entries(manifest.files) : []) {
-      if (!size || (await cachedFile(manifest.revision, path))?.size !== size) return null
-    }
     return manifest
   } catch (error) {
     if (isMissing(error) || error instanceof SyntaxError) return null
     throw error
+  }
+}
+
+export async function verifyManifest(
+  manifest: Manifest,
+  progress: (path: string, checked: number, total: number, milliseconds?: number) => void,
+) {
+  const folder = await directory()
+  const entries = Object.entries(manifest.files)
+  let checked = 0
+  for (const [path, size] of entries) {
+    progress(path, checked, entries.length)
+    const started = performance.now()
+    const handle = await folder.getFileHandle(filename(manifest.revision, path)).catch((error) => {
+      if (isMissing(error)) throw new Error(`${path}: ファイルがありません。キャッシュを検査・修復してください。`, { cause: error })
+      throw error
+    })
+    if (!Number.isSafeInteger(size) || size <= 0 || (await handle.getFile()).size !== size) {
+      throw new Error(`${path}: キャッシュのファイルサイズが一致しません。キャッシュを検査・修復してください。`)
+    }
+    progress(path, ++checked, entries.length, performance.now() - started)
   }
 }
 
