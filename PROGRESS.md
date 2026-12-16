@@ -128,3 +128,5 @@ Transformers.js 4.3.2 の `loadTokenizer` は `get_tokenizer_files(modelId)` を
 # Phase 1 第3回・追加修正（3.1/10）
 
 開始 main: `79cb55aa66ed0938ca493e8691b8e9efe4dd50c3`。作業ブランチ `fix/inference-initialization-stall`。報告は iPhone 16e / Safari・既存 2.63 GiB・標準設定。「キャッシュ検査」は UI が送信前に設定し、Worker が拒否を通知しないこと、および複数の await が同じ表示の下にあることを確認。実機の停止地点は未確定。キャッシュを保持したまま要求応答と工程監視を追加する。
+
+Draft PR [#4](https://github.com/AxsisAxsis0807/AxForge/pull/4)。要求 ID と受理・拒否・完了応答を追加し、UI の読み込み表示を Worker の状態に合わせた。ロック、OPFS（ファイル別）、インポート、SDK 初期化を別工程として記録。起動時はマニフェストのみを表示し、排他ロック内で読み込む直前に全ファイルのサイズを検査する。同一ファイルを検査目的で RAM に展開しない。UI の前面時間で工程別に監視し、タイムアウト時は Worker 自体を終了する。試行の要約は端末内に保存する。

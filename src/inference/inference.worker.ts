@@ -1,8 +1,8 @@
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
 
-import { type Command, type Gpu, type Phase, type Update } from './protocol'
-import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, writeManifest } from './storage'
+import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, stages } from './protocol'
+import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, verifyManifest, writeManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const emit = (message: Update) => worker.postMessage(message)
@@ -12,7 +12,7 @@ let generation: ReturnType<Engine['createGeneration']> | undefined
 let controller: AbortController | undefined
 let gpu: Gpu | undefined
 let releaseSessionLock: (() => void) | undefined
-let loadStage = ''
+let loadStage: LoadStage = 'cacheLock'
 let phase: Phase = 'checking'
 let inspecting = false
 let restarting = false
@@ -69,23 +69,33 @@ async function updateCache() {
 
 async function withCacheLock(task: () => Promise<void>) {
   if (!navigator.locks) throw new Error('モデルキャッシュの排他制御に必要な Web Locks を利用できません。')
+  emit({ type: 'lock', name: 'cache', state: 'waiting' })
   await navigator.locks.request('axforge-qwen35-4b', { ifAvailable: true }, async (lock) => {
+    emit({ type: 'lock', name: 'cache', state: lock ? 'held' : 'busy' })
     if (!lock) throw new Error('別のタブでモデルキャッシュを操作しています。')
-    await task()
+    try {
+      await task()
+    } finally {
+      emit({ type: 'lock', name: 'cache', state: 'released' })
+    }
   })
 }
 
 function reserveModelSession() {
+  emit({ type: 'lock', name: 'session', state: 'waiting' })
   return new Promise<() => void>((resolve, reject) => {
     void navigator.locks.request('axforge-qwen35-4b-session', { ifAvailable: true }, (lock) => {
+      emit({ type: 'lock', name: 'session', state: lock ? 'held' : 'busy' })
       if (!lock) throw new Error('別のタブでモデルを読み込み済みです。')
-      return new Promise<void>((release) => resolve(release))
+      return new Promise<void>((release) => resolve(release)).then(() => {
+        emit({ type: 'lock', name: 'session', state: 'released' })
+      })
     }).catch(reject)
   })
 }
 
 async function download(signal: AbortSignal) {
-  const existing = await readManifest(false)
+  const existing = await readManifest()
   const metadata = existing
     ? { ...existing, sizes: new Map(Object.entries(existing.files)) }
     : await discoverRevision(signal, await findCachedRevision())
@@ -122,11 +132,13 @@ async function download(signal: AbortSignal) {
   emit({ type: 'progress', file: '完了', received: completed, total: completed })
 }
 
-async function execute(command: Command) {
+async function execute(command: Command, id: string) {
   switch (command.action) {
     case 'inspect':
       setPhase('checking')
+      emit({ type: 'stage', id, stage: 'probe', at: Date.now() })
       await checkGpu()
+      emit({ type: 'stage', id, stage: 'manifest', at: Date.now() })
       await updateCache()
       break
     case 'download':
@@ -147,23 +159,31 @@ async function execute(command: Command) {
     case 'load':
       if (gpu?.status !== 'available') throw new Error('WebGPU を利用できません。')
       if (loaded) return
-      loadStage = 'キャッシュ検査'
+      const stage = (next: LoadStage) => {
+        loadStage = next
+        emit({ type: 'stage', id, stage: next, at: Date.now() })
+      }
+      const start = performance.now()
       setPhase('loading')
+      stage('cacheLock')
       await withCacheLock(async () => {
+        stage('manifest')
         const manifest = await readManifest()
-        if (!manifest) throw new Error('先にモデルをダウンロードしてください。')
+        if (!manifest) throw new Error('マニフェストがありません。キャッシュを検査・修復してください。')
+        stage('files')
+        await verifyManifest(manifest, (path, checked, total, milliseconds) =>
+          emit({ type: 'file', id, path, checked, total, milliseconds }))
+        stage('sessionLock')
         releaseSessionLock = await reserveModelSession()
-        const start = performance.now()
         try {
+          stage('engine')
           const { loadModel } = await import('./engine')
-          loaded = await loadModel(manifest, command.mode, (stage) => {
-            loadStage = stage
-            emit({ type: 'stage', stage })
-          }, (detail) => {
+          loaded = await loadModel(manifest, command.mode, stage, (detail) => {
             if (restarting) return
             emit({ type: 'error', error: `WebGPU デバイス喪失: ${detail}` })
             restart()
           })
+          stage('complete')
           emit({ type: 'loaded', milliseconds: performance.now() - start })
         } catch (error) {
           releaseSessionLock()
@@ -191,7 +211,6 @@ async function execute(command: Command) {
         releaseSessionLock?.()
         releaseSessionLock = undefined
       }
-      restart()
       break
     case 'clear':
       if (loaded) throw new Error('先にモデルを解放してください。')
@@ -207,29 +226,51 @@ function restart() {
   emit({ type: 'restart' })
 }
 
-worker.onmessage = async ({ data }: MessageEvent<Command>) => {
-  if (restarting) return
-  if (data.action === 'cancelDownload') {
-    controller?.abort()
+worker.onmessage = async ({ data }: MessageEvent<Request>) => {
+  if ('ping' in data) {
+    emit({ type: 'pong' })
     return
   }
-  if (data.action === 'stop') {
-    if (generation && phase === 'generating') {
-      setPhase('stopping')
-      generation.stop()
-    }
+  const { id, command } = data
+  const reject = (reason: string) => emit({ type: 'rejected', id, phase, reason })
+  const accept = () => emit({ type: 'accepted', id })
+  const finish = (success: boolean) => emit({ type: 'finished', id, success })
+  if (restarting) return reject('Worker を再起動しています。')
+  if (command.action === 'cancelDownload') {
+    if (!controller) return reject('取得処理は実行されていません。')
+    accept()
+    controller.abort()
+    finish(true)
     return
   }
-  if (data.action === 'inspect') {
-    if (inspecting || phase !== 'checking') return
+  if (command.action === 'stop') {
+    if (!generation || phase !== 'generating') return reject('生成処理は実行されていません。')
+    accept()
+    setPhase('stopping')
+    generation.stop()
+    finish(true)
+    return
+  }
+  if (command.action === 'inspect') {
+    if (inspecting || phase !== 'checking') return reject('環境確認は既に開始されています。')
     inspecting = true
-  } else if (phase !== 'idle' && phase !== 'ready') return
+  } else if (phase !== 'idle' && phase !== 'ready') {
+    return reject(`処理中です (${phase})。`)
+  } else if (command.action === 'load' && (loaded || gpu?.status !== 'available')) {
+    return reject(loaded ? 'モデルは読み込み済みです。' : 'WebGPU の確認が完了していません。')
+  }
+  accept()
+  let succeeded = false
   try {
-    await execute(data)
+    await execute(command, id)
+    succeeded = true
   } catch (error) {
-    emit({ type: 'error', error: (data.action === 'load' ? `${loadStage}: ` : '') + (error instanceof Error ? error.message : String(error)) })
-    if (data.action === 'load' || data.action === 'release') restart()
+    const step = command.action === 'load' ? `${stages[loadStage][0]}: ` : ''
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+    emit({ type: 'error', error: step + detail })
   } finally {
     if (!restarting) setPhase(loaded ? 'ready' : 'idle')
+    finish(succeeded)
+    if (!restarting && ((!succeeded && command.action === 'load') || command.action === 'release')) restart()
   }
 }

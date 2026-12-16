@@ -11,7 +11,7 @@ import ortModule from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
 import ortBinary from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
 import { openExternalWeights } from './externalWeights'
 import { cachedFile, modelFilePrefix } from './storage'
-import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type Manifest, type Update } from './protocol'
+import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type LoadStage, type Manifest, type Update } from './protocol'
 
 const device = 'webgpu'
 const wasm = env.backends.onnx.wasm
@@ -71,12 +71,12 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name: string) => void, lost: (detail: string) => void) {
+export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name: LoadStage) => void, lost: (detail: string) => void) {
   const { revision } = manifest
   const options = localOptions(revision)
-  stage('モデル設定')
+  stage('config')
   const config = await modelConfig(revision)
-  stage('トークナイザー')
+  stage('tokenizer')
   for (const path of ['tokenizer_config.json', 'tokenizer.json']) {
     if (!(await cachedFile(revision, path))?.size) throw new Error(`${path} がありません。キャッシュを検査・修復してください。`)
   }
@@ -93,9 +93,10 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name
   }
   if (!tokenizer.chat_template) throw new Error('配布版にチャットテンプレートがありません。')
   const webgpu = env.backends.onnx.webgpu
-  stage('WebGPU デバイス初期化')
+  stage('adapter')
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
   if (!webgpu || !adapter?.features.has('shader-f16')) throw new Error('shader-f16 のアダプターを取得できません。')
+  stage('device')
   const gpuDevice = await adapter.requestDevice({
     requiredFeatures: ['shader-f16'],
     requiredLimits: {
@@ -106,8 +107,9 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name
   })
   webgpu.device = gpuDevice
   void gpuDevice.lost.then((info) => lost(info.message || info.reason))
-  stage('ONNX グラフ / WebGPU セッション')
+  if (mode === 'opfs') stage('external')
   const weights = mode === 'opfs' ? await openExternalWeights(manifest) : undefined
+  stage('onnx')
   try {
     const model = await AutoModelForCausalLM.from_pretrained(modelId, {
       ...options, config, dtype, device,
