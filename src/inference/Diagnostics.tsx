@@ -38,6 +38,22 @@ function time(value?: number) {
   return value === undefined ? '未計測' : `${value.toFixed(0)} ms`
 }
 
+// This percentage counts confirmed completed steps, not estimated elapsed work.
+function initializationProgress(attempt: Attempt) {
+  const sequence: Stage[] = ['sent', 'accepted', 'cacheLock', 'manifest', 'files', 'sessionLock',
+    'engine', 'config', 'tokenizer', 'adapter', 'device']
+  if (attempt.mode === 'opfs') sequence.push('external')
+  sequence.push('onnx', 'cacheRelease')
+  const completed = attempt.outcome === 'success' ? sequence.length :
+    attempt.lastCompleted ? Math.min(sequence.length - 1, Math.max(0, sequence.indexOf(attempt.lastCompleted) + 1)) : 0
+  return { completed, total: sequence.length, percent: Math.floor(completed / sequence.length * 100) }
+}
+
+function duration(milliseconds: number) {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000))
+  return `${Math.floor(seconds / 60)}分${String(seconds % 60).padStart(2, '0')}秒`
+}
+
 export default function Diagnostics() {
   const worker = useRef<Worker | null>(null)
   const active = useRef<Active | null>(null)
@@ -315,6 +331,13 @@ export default function Diagnostics() {
     stopWorker('', true, 'cancelled')
   }
 
+  const loadProgress = attempt ? initializationProgress(attempt) : undefined
+  const currentStep = attempt?.steps.at(-1)
+  const attemptElapsed = attempt ? Math.max(0, (attempt.outcome ? attempt.recordedAt : clock) - attempt.steps[0].start) : 0
+  const stageElapsed = currentStep ? Math.max(0, (currentStep.end ?? clock) - currentStep.start) : 0
+  const downloadPercent = progress?.total && progress.total > 0
+    ? Math.min(100, Math.max(0, Math.floor(progress.received / progress.total * 100))) : undefined
+
   const rows = [
     ['モデル', modelId],
     ['量子化', `${dtype}（4-bit 重み / FP16）`],
@@ -326,6 +349,7 @@ export default function Diagnostics() {
     ['読み込み試行 ID', attempt?.id ?? '未開始'],
     ['要求状況', request || '未送信'],
     ['初期化工程', attempt ? stages[attempt.steps.at(-1)!.stage][0] : '未開始'],
+    ['初期化工程の完了率', loadProgress ? `${loadProgress.percent}%（${loadProgress.completed}/${loadProgress.total} 工程、時間・容量の割合ではない）` : '未開始'],
     ['試行の配布リビジョン', attempt?.revision ?? '未確認'],
     ['試行の初期化設定', attempt ? loadModes[attempt.mode] : '未開始'],
     ['最後に完了した工程', attempt?.lastCompleted ? stages[attempt.lastCompleted][0] : 'なし'],
@@ -381,20 +405,42 @@ export default function Diagnostics() {
   const supported = gpu?.status === 'available'
   return (
     <div className="diagnostics-content">
-      <p>Qwen3.5 4B をこの端末で検証します。モデル取得には数 GB の通信とストレージが必要です。画面を閉じても実行中の処理は続きます。</p>
-      <dl className="diagnostic-values">
-        {rows.map(([label, value]) => (
-          <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
-        ))}
-      </dl>
-      {timeline.length > 0 && <details>
-        <summary>初期化工程の記録</summary>
-        <ul>{timeline.map((line) => <li key={line}>{line}</li>)}</ul>
-        <p>SDK 内では WASM、ONNX グラフ、標準モードの外部重み、セッション確立を個別に計測できません。</p>
-      </details>}
+      <p>Qwen3.5 4B をこの端末で検証します。Safari を前面に保ち、端末をロックしないでください。検証ダイアログを閉じても処理は続きますが、タブ切り替えやアプリ移動で停止する場合があります。</p>
+      {attempt && loadProgress && currentStep && (
+        <section className="download-progress rounded-xl border p-3" style={{ borderColor: 'var(--line)' }} aria-label="モデル初期化進捗">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <strong className="text-2xl tabular-nums">{loadProgress.percent}%</strong>
+            <span>{loadProgress.completed} / {loadProgress.total} 工程完了</span>
+          </div>
+          <progress aria-label="初期化工程の完了率" max={loadProgress.total} value={loadProgress.completed} />
+          <span>工程数ベース（残り時間やモデル容量の割合ではありません）</span>
+          <strong>{attempt.outcome === 'success' ? '初期化完了' : attempt.outcome === 'failed' ? '初期化失敗' : attempt.outcome === 'cancelled' ? '初期化中断' : '現在の工程'}</strong>
+          <span>{stages[currentStep.stage][0]}</span>
+          <span>全体経過 {duration(attemptElapsed)} · 工程経過 {duration(stageElapsed)}</span>
+          {!attempt.outcome && currentStep.stage === 'files' && file && (
+            <>
+              <span>ファイル検査: {file.checked} / {file.total} 件</span>
+              <progress aria-label="OPFS ファイル検査進捗" max={file.total || 1} value={file.checked} />
+              <span>対象: {file.path}</span>
+            </>
+          )}
+          {!attempt.outcome && currentStep.stage === 'onnx' && (
+            <>
+              <progress aria-label="ONNX 初期化の内部進捗は計測不能" />
+              <span>SDK 内部の進捗率・残り時間は計測不能です。バーの動きは進行を保証しません。</span>
+            </>
+          )}
+          {!attempt.outcome && !foreground && <span>バックグラウンド中は処理が中断される場合があります。</span>}
+          {!attempt.outcome && foreground && stageElapsed >= 30_000 && (
+            <span>30秒以上工程の更新がありません。処理中か停止中かは未確定です。</span>
+          )}
+          {!attempt.outcome && lastResponse !== undefined && <span>Worker 最終応答から {duration(clock - lastResponse)}</span>}
+        </section>
+      )}
       {error && <p role="alert" className="diagnostic-error">{error}</p>}
       {progress && (
         <div className="download-progress">
+          <strong>モデル取得: {downloadPercent === undefined ? '総容量未取得' : `${downloadPercent}%`}</strong>
           <span>{progress.file} · {bytes(progress.received)}{progress.total ? ` / ${bytes(progress.total)}` : ''}</span>
           {phase === 'downloading' && <progress aria-label="モデル取得進捗" max={progress.total || 1} value={progress.total ? progress.received : undefined} />}
         </div>
@@ -439,6 +485,19 @@ export default function Diagnostics() {
         <button onClick={copy}><Copy size={16} aria-hidden="true" /> 診断結果をコピー</button>
       </div>
       {copyStatus && <p role="status">{copyStatus}</p>}
+      <details open>
+        <summary>詳細診断情報（タップで開閉）</summary>
+        <dl className="diagnostic-values">
+          {rows.map(([label, value]) => (
+            <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+          ))}
+        </dl>
+        {timeline.length > 0 && <details>
+          <summary>初期化工程の記録</summary>
+          <ul>{timeline.map((line) => <li key={line}>{line}</li>)}</ul>
+          <p>SDK 内では WASM、ONNX グラフ、標準モードの外部重み、セッション確立を個別に計測できません。</p>
+        </details>}
+      </details>
       {output && <section aria-label="生成結果" className="diagnostic-output">{output}</section>}
     </div>
   )
