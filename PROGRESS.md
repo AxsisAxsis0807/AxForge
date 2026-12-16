@@ -15,3 +15,5 @@ React / React DOM 19.3.1（MIT、UI）、Vite 8.4.4 と React プラグイン（
 変更ファイルは `.gitignore`、`index.html`、`package*.json`、`tsconfig*.json`、`vite.config.ts`、`src/`、`PROGRESS.md`。
 依存関係のインストールと基盤のプロダクションビルドを実行済み。次にチャット UI を追加。
 Draft PR は [#1](https://github.com/AxsisAxsis0807/AxForge/pull/1)。
+
+assistant-ui の minimal テンプレートを参照し、チャット・履歴・テーマ設定を追加。推論未接続時はユーザーメッセージだけを記録する。Chromium の初回確認では主要操作が通過し、favicon の 404 を検出して対処した。修正後の再検証と Markdown の単体表示確認を次に実施する。
