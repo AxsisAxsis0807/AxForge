@@ -9,3 +9,9 @@
 - テスト・未検証：アプリ未作成のためすべて未実施。
 - 既知の問題：通常のシェル実行ではネットワークプロキシに到達できず、Git と npm の通信には承認付きコマンドを使用。
 - 次の作業：Draft PR を作成し、公式 Vite テンプレートを導入する。
+
+公式 `create-vite@9.4.1` の React + TypeScript テンプレートから Vite 基盤を追加。
+React / React DOM 19.3.1（MIT、UI）、Vite 8.4.4 と React プラグイン（MIT、配信・ビルド）、TypeScript 7.0.2（Apache-2.0、型チェック）を採用。
+変更ファイルは `.gitignore`、`index.html`、`package*.json`、`tsconfig*.json`、`vite.config.ts`、`src/`、`PROGRESS.md`。
+依存関係のインストールと基盤のプロダクションビルドを実行済み。次にチャット UI を追加。
+Draft PR は [#1](https://github.com/AxsisAxsis0807/AxForge/pull/1)。
