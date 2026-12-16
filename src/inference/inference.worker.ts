@@ -156,7 +156,7 @@ async function execute(command: Command) {
         const start = performance.now()
         try {
           const { loadModel } = await import('./engine')
-          loaded = await loadModel(manifest, (stage) => {
+          loaded = await loadModel(manifest, command.mode, (stage) => {
             loadStage = stage
             emit({ type: 'stage', stage })
           }, (detail) => {

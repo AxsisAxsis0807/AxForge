@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Copy } from 'lucide-react'
 import { dtype, engine, generationLimit, modelId, promptLimit, type Command, type Gpu,
-  type Manifest, type Metrics, type Phase, type Update } from './protocol'
+  type LoadMode, type Manifest, type Metrics, type Phase, type Update } from './protocol'
 
 const labels: Record<Phase, string> = {
   checking: '環境確認中',
@@ -13,6 +13,12 @@ const labels: Record<Phase, string> = {
   stopping: '停止処理中',
   releasing: '解放中',
   clearing: 'キャッシュ削除中',
+}
+
+const loadModes: Record<LoadMode, string> = {
+  standard: '標準',
+  opfs: 'OPFS から範囲読み込み（実験）',
+  'no-folding': 'Constant Folding 無効（実験）',
 }
 
 function bytes(value?: number) {
@@ -31,6 +37,7 @@ export default function Diagnostics() {
   const pending = useRef(true)
   const [epoch, setEpoch] = useState(0)
   const [phase, setPhase] = useState<Phase>('checking')
+  const [mode, setMode] = useState<LoadMode>('standard')
   const [stage, setStage] = useState('')
   const [gpu, setGpu] = useState<Gpu>()
   const [manifest, setManifest] = useState<Manifest | null>(null)
@@ -128,6 +135,7 @@ export default function Diagnostics() {
     ['量子化', `${dtype}（4-bit 重み / FP16）`],
     ['推論エンジン', engine],
     ['状態', labels[phase]],
+    ['初期化設定', loadModes[mode]],
     ['初期化工程', stage || '未開始'],
     ['WebGPU', gpu ? gpu.detail : '確認中'],
     ['shader-f16', gpu?.shaderF16 === undefined ? '未取得' : gpu.shaderF16 ? '対応' : '非対応'],
@@ -178,10 +186,16 @@ export default function Diagnostics() {
           send({ action: 'download' }, 'downloading')
         }}>{manifest ? 'キャッシュを検査・修復' : 'モデルをダウンロード / 修復'}</button>
         {phase === 'downloading' && <button onClick={() => send({ action: 'cancelDownload' })}>取得を中断</button>}
+        <label className="diagnostic-input">
+          初期化設定
+          <select value={mode} disabled={phase !== 'idle'} onChange={(event) => setMode(event.target.value as LoadMode)}>
+            {Object.entries(loadModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
         <button disabled={!supported || !manifest || phase !== 'idle'} onClick={() => {
           setStage('キャッシュ検査')
           setInitializeMs(undefined)
-          send({ action: 'load' }, 'loading')
+          send({ action: 'load', mode }, 'loading')
         }}>モデルを読み込む</button>
         <button disabled={phase !== 'ready'} onClick={() => send({ action: 'release' }, 'releasing')}>モデルを解放</button>
         <button disabled={phase !== 'idle'} onClick={() => {

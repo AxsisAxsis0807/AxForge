@@ -23,6 +23,11 @@ function isMissing(error: unknown) {
   return error instanceof DOMException && error.name === 'NotFoundError'
 }
 
+export async function openCachedFile(revision: string, path: string) {
+  const handle = await (await directory()).getFileHandle(filename(revision, path))
+  return handle.createSyncAccessHandle()
+}
+
 export async function cachedFile(revision: string, path: string) {
   try {
     const handle = await (await directory()).getFileHandle(filename(revision, path))

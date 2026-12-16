@@ -9,8 +9,9 @@ import {
 } from '@huggingface/transformers'
 import ortModule from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
 import ortBinary from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
+import { openExternalWeights } from './externalWeights'
 import { cachedFile, modelFilePrefix } from './storage'
-import { dtype, generationLimit, modelId, promptLimit, type Manifest, type Update } from './protocol'
+import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type Manifest, type Update } from './protocol'
 
 const device = 'webgpu'
 const wasm = env.backends.onnx.wasm
@@ -70,7 +71,7 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadModel(manifest: Manifest, stage: (name: string) => void, lost: (detail: string) => void) {
+export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name: string) => void, lost: (detail: string) => void) {
   const { revision } = manifest
   const options = localOptions(revision)
   stage('モデル設定')
@@ -106,8 +107,21 @@ export async function loadModel(manifest: Manifest, stage: (name: string) => voi
   webgpu.device = gpuDevice
   void gpuDevice.lost.then((info) => lost(info.message || info.reason))
   stage('ONNX グラフ / WebGPU セッション')
-  const model = await AutoModelForCausalLM.from_pretrained(modelId, { ...options, config, dtype, device })
-  return { tokenizer, model }
+  const weights = mode === 'opfs' ? await openExternalWeights(manifest) : undefined
+  try {
+    const model = await AutoModelForCausalLM.from_pretrained(modelId, {
+      ...options, config, dtype, device,
+      ...(weights ? {
+        use_external_data_format: false,
+        session_options: { externalData: weights.externalData },
+      } : mode === 'no-folding' ? {
+        session_options: { extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' } },
+      } : {}),
+    })
+    return { tokenizer, model }
+  } finally {
+    weights?.close()
+  }
 }
 
 export function createGeneration(
