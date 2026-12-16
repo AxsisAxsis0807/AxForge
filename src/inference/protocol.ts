@@ -17,8 +17,10 @@ export type Gpu = {
 }
 export type Manifest = { revision: string; license?: string; files: Record<string, number> }
 export type Metrics = { firstTokenMs?: number; tokens: number; tokensPerSecond?: number }
+export type LoadMode = 'standard' | 'opfs' | 'no-folding'
 export type Command =
-  | { action: 'inspect' | 'download' | 'cancelDownload' | 'load' | 'stop' | 'release' | 'clear' }
+  | { action: 'inspect' | 'download' | 'cancelDownload' | 'stop' | 'release' | 'clear' }
+  | { action: 'load'; mode: LoadMode }
   | { action: 'generate'; prompt: string }
 export type Update =
   | { type: 'status'; phase: Phase }
@@ -27,6 +29,7 @@ export type Update =
   | { type: 'progress'; file: string; received: number; total?: number }
   | { type: 'loaded'; milliseconds: number }
   | { type: 'restart' }
+  | { type: 'stage'; stage: string }
   | { type: 'text'; text: string }
   | { type: 'metrics'; metrics: Metrics }
   | { type: 'error'; error: string }

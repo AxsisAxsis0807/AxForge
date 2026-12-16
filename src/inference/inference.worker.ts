@@ -2,7 +2,7 @@
 /// <reference types="@webgpu/types" />
 
 import { type Command, type Gpu, type Phase, type Update } from './protocol'
-import { clearCache, discardOtherRevisions, discoverRevision, downloadFile, readManifest, writeManifest } from './storage'
+import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, writeManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const emit = (message: Update) => worker.postMessage(message)
@@ -12,7 +12,10 @@ let generation: ReturnType<Engine['createGeneration']> | undefined
 let controller: AbortController | undefined
 let gpu: Gpu | undefined
 let releaseSessionLock: (() => void) | undefined
-let phase: Phase = 'idle'
+let loadStage = ''
+let phase: Phase = 'checking'
+let inspecting = false
+let restarting = false
 
 function setPhase(next: Phase) {
   phase = next
@@ -82,18 +85,27 @@ function reserveModelSession() {
 }
 
 async function download(signal: AbortSignal) {
-  const existing = await readManifest()
-  if (existing) return
-  const { revision, sizes, license } = await discoverRevision(signal)
-  signal.throwIfAborted()
-  await discardOtherRevisions(revision)
+  const existing = await readManifest(false)
+  const metadata = existing
+    ? { ...existing, sizes: new Map(Object.entries(existing.files)) }
+    : await discoverRevision(signal, await findCachedRevision())
+  const { revision, license } = metadata
+  const sizes = new Map<string, number | undefined>(metadata.sizes)
   const files: Record<string, number> = {}
   const config = 'config.json'
   files[config] = await downloadFile(revision, config, sizes.get(config), signal, (received, total) => {
     emit({ type: 'progress', file: config, received, total })
   })
   const { planFiles } = await import('./engine')
-  const paths = await planFiles(revision, sizes)
+  let paths: string[]
+  try {
+    paths = await planFiles(revision, sizes)
+  } catch (error) {
+    if (!existing) throw error
+    const pinned = await discoverRevision(signal, revision)
+    for (const [path, size] of pinned.sizes) if (!sizes.has(path)) sizes.set(path, size)
+    paths = await planFiles(revision, sizes)
+  }
   const expected = paths.map((path) => sizes.get(path))
   const total = expected.every((size) => typeof size === 'number')
     ? expected.reduce<number>((sum, size) => sum + (size ?? 0), files[config])
@@ -135,6 +147,7 @@ async function execute(command: Command) {
     case 'load':
       if (gpu?.status !== 'available') throw new Error('WebGPU を利用できません。')
       if (loaded) return
+      loadStage = 'キャッシュ検査'
       setPhase('loading')
       await withCacheLock(async () => {
         const manifest = await readManifest()
@@ -143,7 +156,14 @@ async function execute(command: Command) {
         const start = performance.now()
         try {
           const { loadModel } = await import('./engine')
-          loaded = await loadModel(manifest)
+          loaded = await loadModel(manifest, command.mode, (stage) => {
+            loadStage = stage
+            emit({ type: 'stage', stage })
+          }, (detail) => {
+            if (restarting) return
+            emit({ type: 'error', error: `WebGPU デバイス喪失: ${detail}` })
+            restart()
+          })
           emit({ type: 'loaded', milliseconds: performance.now() - start })
         } catch (error) {
           releaseSessionLock()
@@ -171,7 +191,7 @@ async function execute(command: Command) {
         releaseSessionLock?.()
         releaseSessionLock = undefined
       }
-      emit({ type: 'restart' })
+      restart()
       break
     case 'clear':
       if (loaded) throw new Error('先にモデルを解放してください。')
@@ -182,7 +202,13 @@ async function execute(command: Command) {
   }
 }
 
+function restart() {
+  restarting = true
+  emit({ type: 'restart' })
+}
+
 worker.onmessage = async ({ data }: MessageEvent<Command>) => {
+  if (restarting) return
   if (data.action === 'cancelDownload') {
     controller?.abort()
     return
@@ -194,13 +220,16 @@ worker.onmessage = async ({ data }: MessageEvent<Command>) => {
     }
     return
   }
-  if (phase !== 'idle' && phase !== 'ready') return
+  if (data.action === 'inspect') {
+    if (inspecting || phase !== 'checking') return
+    inspecting = true
+  } else if (phase !== 'idle' && phase !== 'ready') return
   try {
     await execute(data)
   } catch (error) {
-    emit({ type: 'error', error: error instanceof Error ? error.message : String(error) })
-    if (data.action === 'load' || data.action === 'release') emit({ type: 'restart' })
+    emit({ type: 'error', error: (data.action === 'load' ? `${loadStage}: ` : '') + (error instanceof Error ? error.message : String(error)) })
+    if (data.action === 'load' || data.action === 'release') restart()
   } finally {
-    setPhase(loaded ? 'ready' : 'idle')
+    if (!restarting) setPhase(loaded ? 'ready' : 'idle')
   }
 }

@@ -23,6 +23,11 @@ function isMissing(error: unknown) {
   return error instanceof DOMException && error.name === 'NotFoundError'
 }
 
+export async function openCachedFile(revision: string, path: string) {
+  const handle = await (await directory()).getFileHandle(filename(revision, path))
+  return handle.createSyncAccessHandle()
+}
+
 export async function cachedFile(revision: string, path: string) {
   try {
     const handle = await (await directory()).getFileHandle(filename(revision, path))
@@ -33,12 +38,14 @@ export async function cachedFile(revision: string, path: string) {
   }
 }
 
-export async function readManifest(): Promise<Manifest | null> {
+export async function readManifest(verifyFiles = true): Promise<Manifest | null> {
   try {
     const handle = await (await directory()).getFileHandle(manifestName)
     const manifest = JSON.parse(await (await handle.getFile()).text()) as Manifest
-    if (!Object.keys(manifest.files).length) return null
-    for (const [path, size] of Object.entries(manifest.files)) {
+    if (!manifest?.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files) ||
+        !Object.keys(manifest.files).length) return null
+    if (!/^[a-f0-9]{40}$/.test(manifest.revision)) return null
+    for (const [path, size] of verifyFiles ? Object.entries(manifest.files) : []) {
       if (!size || (await cachedFile(manifest.revision, path))?.size !== size) return null
     }
     return manifest
@@ -48,19 +55,27 @@ export async function readManifest(): Promise<Manifest | null> {
   }
 }
 
+export async function findCachedRevision() {
+  const revisions = new Set<string>()
+  try {
+    const folder = await directory()
+    for await (const [name] of folder.entries()) {
+      const match = /^([a-f0-9]{40})-/.exec(name)
+      if (match) revisions.add(match[1])
+    }
+  } catch (error) {
+    if (!isMissing(error)) throw error
+  }
+  if (revisions.size > 1) throw new Error('複数のキャッシュリビジョンがあり、修復対象を特定できません。既存ファイルは保持されています。')
+  return revisions.values().next().value
+}
+
 export async function clearCache() {
   const root = await navigator.storage.getDirectory()
   try {
     await root.removeEntry(cacheDirectory, { recursive: true })
   } catch (error) {
     if (!isMissing(error)) throw error
-  }
-}
-
-export async function discardOtherRevisions(revision: string) {
-  const folder = await directory(true)
-  for await (const [name] of folder.entries()) {
-    if (/^[a-f0-9]{40}-/.test(name) && !name.startsWith(`${revision}-`)) await folder.removeEntry(name)
   }
 }
 
@@ -77,15 +92,15 @@ export async function writeManifest(manifest: Manifest) {
   }
 }
 
-export async function discoverRevision(signal: AbortSignal) {
-  const response = await fetch(`${hub}/api/models/${modelId}?blobs=true`, { signal, cache: 'no-store' })
+export async function discoverRevision(signal: AbortSignal, revision?: string) {
+  const response = await fetch(`${hub}/api/models/${modelId}${revision ? `/revision/${revision}` : ''}?blobs=true`, { signal, cache: 'no-store' })
   if (!response.ok) throw new Error(`Hugging Face のモデル情報を取得できませんでした (HTTP ${response.status})。`)
   const data = await response.json() as {
     sha?: string
     cardData?: { license?: unknown }
     siblings?: { rfilename: string; size?: number }[]
   }
-  if (!data.sha || !/^[a-f0-9]{40}$/.test(data.sha) || !Array.isArray(data.siblings)) {
+  if ((revision && data.sha !== revision) || !data.sha || !/^[a-f0-9]{40}$/.test(data.sha) || !Array.isArray(data.siblings)) {
     throw new Error('配布元のリビジョンまたはファイル一覧を確認できませんでした。')
   }
   return {
@@ -104,7 +119,18 @@ export async function downloadFile(
 ) {
   signal.throwIfAborted()
   const existing = await cachedFile(revision, path)
-  if (expected && existing?.size === expected) return expected
+  if (existing?.size && expected === undefined) {
+    throw new Error(`${path}: 配布サイズを確認できないため、取得済みファイルを保持しました。`)
+  }
+  if (expected && existing?.size === expected) {
+    if (!path.endsWith('.json')) return expected
+    try {
+      const value = JSON.parse(await existing.text())
+      if (value && typeof value === 'object' && !Array.isArray(value)) return expected
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+    }
+  }
 
   const response = await fetch(modelUrl(revision, path), { signal, cache: 'no-store' })
   if (!response.ok || !response.body) throw new Error(`${path} の取得に失敗しました (HTTP ${response.status})。`)

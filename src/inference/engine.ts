@@ -9,8 +9,9 @@ import {
 } from '@huggingface/transformers'
 import ortModule from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
 import ortBinary from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
+import { openExternalWeights } from './externalWeights'
 import { cachedFile, modelFilePrefix } from './storage'
-import { dtype, generationLimit, modelId, promptLimit, type Manifest, type Update } from './protocol'
+import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type Manifest, type Update } from './protocol'
 
 const device = 'webgpu'
 const wasm = env.backends.onnx.wasm
@@ -29,11 +30,16 @@ env.fetch = async () => new Response(null, { status: 404 })
 env.allowRemoteModels = false
 env.useBrowserCache = false
 env.useCustomCache = true
+let tokenizerRevision: string | undefined
 env.customCache = {
   async match(key) {
     if (!key.startsWith(modelFilePrefix)) return undefined
     const [revision, ...segments] = key.slice(modelFilePrefix.length).split('/')
-    const file = await cachedFile(revision, segments.join('/'))
+    const path = segments.join('/')
+    // Transformers.js 4.3.2 probes tokenizer_config.json without passing revision.
+    const pinned = revision === 'main' && path === 'tokenizer_config.json' ? tokenizerRevision : revision
+    if (!pinned || pinned === 'main') return undefined
+    const file = await cachedFile(pinned, path)
     return file ? new Response(file, { headers: { 'Content-Length': String(file.size) } }) : undefined
   },
   async put() {
@@ -65,17 +71,57 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadModel(manifest: Manifest) {
+export async function loadModel(manifest: Manifest, mode: LoadMode, stage: (name: string) => void, lost: (detail: string) => void) {
   const { revision } = manifest
   const options = localOptions(revision)
+  stage('モデル設定')
   const config = await modelConfig(revision)
-  const tokenizer = await AutoTokenizer.from_pretrained(modelId, options)
+  stage('トークナイザー')
+  for (const path of ['tokenizer_config.json', 'tokenizer.json']) {
+    if (!(await cachedFile(revision, path))?.size) throw new Error(`${path} がありません。キャッシュを検査・修復してください。`)
+  }
+
+  tokenizerRevision = revision
+  let tokenizer
+  try {
+    tokenizer = await AutoTokenizer.from_pretrained(modelId, options)
+  } finally {
+    tokenizerRevision = undefined
+  }
   if (!tokenizer.chat_template) {
     tokenizer.chat_template = await (await cachedFile(revision, 'chat_template.jinja'))?.text() ?? null
   }
   if (!tokenizer.chat_template) throw new Error('配布版にチャットテンプレートがありません。')
-  const model = await AutoModelForCausalLM.from_pretrained(modelId, { ...options, config, dtype, device })
-  return { tokenizer, model }
+  const webgpu = env.backends.onnx.webgpu
+  stage('WebGPU デバイス初期化')
+  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
+  if (!webgpu || !adapter?.features.has('shader-f16')) throw new Error('shader-f16 のアダプターを取得できません。')
+  const gpuDevice = await adapter.requestDevice({
+    requiredFeatures: ['shader-f16'],
+    requiredLimits: {
+      maxBufferSize: adapter.limits.maxBufferSize,
+      maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+      maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
+    },
+  })
+  webgpu.device = gpuDevice
+  void gpuDevice.lost.then((info) => lost(info.message || info.reason))
+  stage('ONNX グラフ / WebGPU セッション')
+  const weights = mode === 'opfs' ? await openExternalWeights(manifest) : undefined
+  try {
+    const model = await AutoModelForCausalLM.from_pretrained(modelId, {
+      ...options, config, dtype, device,
+      ...(weights ? {
+        use_external_data_format: false,
+        session_options: { externalData: weights.externalData },
+      } : mode === 'no-folding' ? {
+        session_options: { extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' } },
+      } : {}),
+    })
+    return { tokenizer, model }
+  } finally {
+    weights?.close()
+  }
 }
 
 export function createGeneration(
