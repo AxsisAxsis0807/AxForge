@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { Copy } from 'lucide-react'
-import { dtype, engine, generationLimit, modelId, promptLimit, stages, type Command, type Gpu,
+import { buildId as build, dtype, engine, generationLimit, modelId, promptLimit, stages, type Command, type Gpu,
   type LoadMode, type Manifest, type Metrics, type Phase, type Request, type Update } from './protocol'
 
-import { advance, build, closeAttempt, persistAttempt, previousAttempt, type Attempt, type Stage } from './initializationLog'
+import { advance, closeAttempt, persistAttempt, previousAttempt, type Attempt, type Stage } from './initializationLog'
 
 type Active = { id: string; action: Command['action']; accepted: boolean; stage: Stage; elapsed: number }
 const date = (timestamp?: number) => timestamp ? new Date(timestamp).toISOString() : '未記録'
@@ -41,6 +41,7 @@ function time(value?: number) {
 export default function Diagnostics() {
   const worker = useRef<Worker | null>(null)
   const active = useRef<Active | null>(null)
+  const interrupts = useRef(new Set<string>())
   const actualPhase = useRef<Phase>('checking')
   const currentAttempt = useRef<Attempt | undefined>(undefined)
   const [previous] = useState(previousAttempt)
@@ -55,6 +56,7 @@ export default function Diagnostics() {
   const [fileTimes, setFileTimes] = useState<Record<string, number>>({})
   const [clock, setClock] = useState(Date.now)
   const [busy, setBusy] = useState(true)
+  const [workerBuild, setWorkerBuild] = useState('')
   const [runningWorker, setRunningWorker] = useState(false)
   const [epoch, setEpoch] = useState(0)
   const [workerStage, setWorkerStage] = useState<Stage>('startup')
@@ -88,10 +90,11 @@ export default function Diagnostics() {
 
   function stopWorker(reason: string, retry: boolean, outcome: 'failed' | 'cancelled' = 'failed') {
     if (active.current?.action === 'load') {
-      attemptError.current = reason
+      if (reason) attemptError.current = reason
       endAttempt(outcome)
     }
     clearActive()
+    interrupts.current.clear()
     worker.current?.terminate()
     worker.current = null
     actualPhase.current = retry ? 'checking' : 'idle'
@@ -101,6 +104,11 @@ export default function Diagnostics() {
     setGpu(undefined)
     setManifest(null)
     setWorkerStage('startup')
+    setLocks((value) => {
+      const previous = (state?: string) =>
+        state && !state.startsWith('前回 Worker: ') ? `前回 Worker: ${state}` : state
+      return { cache: previous(value.cache), session: previous(value.session) }
+    })
     setInitializeMs(undefined)
     if (reason) setError(reason)
     if (retry) setEpoch((value) => value + 1)
@@ -117,6 +125,7 @@ export default function Diagnostics() {
     worker.current = instance
     setRunningWorker(true)
     setLastResponse(undefined)
+    setWorkerBuild('')
     let lastMessage = 0
     let previousTick = performance.now()
     let pingAt = 0
@@ -134,6 +143,10 @@ export default function Diagnostics() {
       setLastResponse(lastMessage)
       const action = active.current
       switch (data.type) {
+        case 'hello':
+          setWorkerBuild(data.build)
+          if (data.build !== build) stopWorker(`BuildMismatch: UI ${build} / Worker ${data.build}`, false)
+          break
         case 'pong': pingAt = 0; break
         case 'accepted':
           if (action?.id !== data.id) break
@@ -146,7 +159,7 @@ export default function Diagnostics() {
           break
         case 'rejected':
           if (action?.id !== data.id) {
-            setError(data.reason)
+            if (interrupts.current.delete(data.id)) setError(data.reason)
             break
           }
           if (action.action === 'load') {
@@ -160,7 +173,10 @@ export default function Diagnostics() {
           clearActive()
           break
         case 'finished':
-          if (action?.id !== data.id) break
+          if (action?.id !== data.id) {
+            interrupts.current.delete(data.id)
+            break
+          }
           if (action.action === 'load') endAttempt(data.success ? 'success' : 'failed')
           if (action.action !== 'inspect') setRequest(`${data.success ? '完了' : '失敗'} · ${data.id}`)
           clearActive()
@@ -212,7 +228,18 @@ export default function Diagnostics() {
       previousTick = performance.now()
       setForeground(!document.hidden)
     }
+    function pagehide(event: PageTransitionEvent) {
+      if (!event.persisted || worker.current !== instance) return
+      // A BFCache snapshot cannot safely retain a loaded model's Web Lock.
+      instance.terminate()
+      worker.current = null
+    }
+    function pageshow(event: PageTransitionEvent) {
+      if (event.persisted && !worker.current) stopWorker('ページ復帰: 推論 Worker を再起動しました。', true, 'cancelled')
+    }
     document.addEventListener('visibilitychange', visibility)
+    window.addEventListener('pagehide', pagehide)
+    window.addEventListener('pageshow', pageshow)
     const watchdog = window.setInterval(() => {
       if (worker.current !== instance) return
       const now = performance.now()
@@ -243,6 +270,8 @@ export default function Diagnostics() {
     return () => {
       clearInterval(watchdog)
       document.removeEventListener('visibilitychange', visibility)
+      window.removeEventListener('pagehide', pagehide)
+      window.removeEventListener('pageshow', pageshow)
       instance.terminate()
       if (worker.current === instance) worker.current = null
     }
@@ -274,6 +303,8 @@ export default function Diagnostics() {
           steps: [{ stage: 'sent', start: now }], recordedAt: now,
         })
       }
+    } else {
+      interrupts.current.add(id)
     }
     worker.current.postMessage({ id, command } satisfies Request)
   }
@@ -291,9 +322,13 @@ export default function Diagnostics() {
     ['状態', labels[phase]],
     ['初期化設定', loadModes[mode]],
     ['ビルド', build],
+    ['Worker ビルド', workerBuild || '未確認'],
     ['読み込み試行 ID', attempt?.id ?? '未開始'],
     ['要求状況', request || '未送信'],
     ['初期化工程', attempt ? stages[attempt.steps.at(-1)!.stage][0] : '未開始'],
+    ['試行の配布リビジョン', attempt?.revision ?? '未確認'],
+    ['試行の初期化設定', attempt ? loadModes[attempt.mode] : '未開始'],
+    ['最後に完了した工程', attempt?.lastCompleted ? stages[attempt.lastCompleted][0] : 'なし'],
     ['試行結果', attempt?.outcome ?? '未確定'],
     ['初期化エラー', attempt?.error ?? 'なし'],
     ['Worker 工程', stages[workerStage][0]],

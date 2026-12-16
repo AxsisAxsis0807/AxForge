@@ -1,3 +1,4 @@
+export const buildId = import.meta.env.VITE_BUILD_ID || 'local-dev'
 export const modelId = 'onnx-community/Qwen3.5-4B-ONNX-OPT'
 export const dtype = 'q4f16'
 export const engine = 'Transformers.js 4.3.2 / ONNX Runtime Web 1.31.0-dev.20260914-8d85527a0'
@@ -40,11 +41,13 @@ export const stages = {
   device: ['GPU デバイス初期化', 60_000],
   external: ['OPFS 外部重みハンドル取得', 90_000],
   onnx: ['WASM・ONNX グラフ・外部重み・セッション初期化（SDK 内部）', 900_000],
+  cacheRelease: ['キャッシュロック解放確認', 15_000],
   complete: ['モデル読み込み完了', 0],
 } as const
 export type LoadStage = Exclude<keyof typeof stages, 'startup' | 'sent' | 'accepted'>
 
 export type Update =
+  | { type: 'hello'; build: string }
   | { type: 'pong' }
   | { type: 'accepted'; id: string }
   | { type: 'rejected'; id: string; phase: Phase; reason: string }

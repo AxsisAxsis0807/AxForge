@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
 
-import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, stages } from './protocol'
+import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, buildId, stages } from './protocol'
 import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, verifyManifest, writeManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
@@ -36,15 +36,10 @@ async function inspectGpu(): Promise<Gpu> {
     const sufficient = maxBufferSize >= 256 * 1024 ** 2
       && maxStorageBufferBindingSize >= 128 * 1024 ** 2
       && maxStorageBuffersPerShaderStage >= 8
-    if (shaderF16 && sufficient) {
-      // Exercise device creation and the required feature in the same worker as inference.
-      const device = await adapter.requestDevice({ requiredFeatures: ['shader-f16'] })
-      device.destroy()
-    }
     return {
       status: shaderF16 && sufficient ? 'available' : 'unavailable',
       detail: !shaderF16 ? 'q4f16 に必要な shader-f16 がありません。'
-        : sufficient ? 'shader-f16 の GPU デバイスを作成できました。モデルの互換性と空き RAM は読み込み時に確認します。'
+        : sufficient ? 'アダプターは shader-f16 に対応しています。GPU デバイスはモデル読み込み時に作成します。'
           : 'WebGPU のバッファ制限が基準値を下回っています。',
       shaderF16, maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage, ...storage,
     }
@@ -70,27 +65,41 @@ async function updateCache() {
 async function withCacheLock(task: () => Promise<void>) {
   if (!navigator.locks) throw new Error('モデルキャッシュの排他制御に必要な Web Locks を利用できません。')
   emit({ type: 'lock', name: 'cache', state: 'waiting' })
-  await navigator.locks.request('axforge-qwen35-4b', { ifAvailable: true }, async (lock) => {
-    emit({ type: 'lock', name: 'cache', state: lock ? 'held' : 'busy' })
-    if (!lock) throw new Error('別のタブでモデルキャッシュを操作しています。')
-    try {
+  let acquired = false
+  try {
+    await navigator.locks.request('axforge-qwen35-4b', { ifAvailable: true }, async (lock) => {
+      emit({ type: 'lock', name: 'cache', state: lock ? 'held' : 'busy' })
+      if (!lock) throw new Error('別のタブでモデルキャッシュを操作しています。')
+      acquired = true
       await task()
-    } finally {
-      emit({ type: 'lock', name: 'cache', state: 'released' })
-    }
-  })
+    })
+  } finally {
+    if (acquired) emit({ type: 'lock', name: 'cache', state: 'released' })
+  }
 }
 
 function reserveModelSession() {
   emit({ type: 'lock', name: 'session', state: 'waiting' })
   return new Promise<() => void>((resolve, reject) => {
+    let held = false
     void navigator.locks.request('axforge-qwen35-4b-session', { ifAvailable: true }, (lock) => {
       emit({ type: 'lock', name: 'session', state: lock ? 'held' : 'busy' })
       if (!lock) throw new Error('別のタブでモデルを読み込み済みです。')
-      return new Promise<void>((release) => resolve(release)).then(() => {
-        emit({ type: 'lock', name: 'session', state: 'released' })
-      })
-    }).catch(reject)
+      held = true
+      return new Promise<void>((release) => resolve(() => {
+        held = false
+        release()
+      }))
+    }).then(() => {
+      emit({ type: 'lock', name: 'session', state: 'released' })
+    }).catch((error: unknown) => {
+      if (!held) {
+        reject(error)
+        return
+      }
+      emit({ type: 'error', error: `モデルセッションロックを失いました: ${String(error)}` })
+      restart()
+    })
   })
 }
 
@@ -183,14 +192,15 @@ async function execute(command: Command, id: string) {
             emit({ type: 'error', error: `WebGPU デバイス喪失: ${detail}` })
             restart()
           })
-          stage('complete')
-          emit({ type: 'loaded', milliseconds: performance.now() - start })
+          stage('cacheRelease')
         } catch (error) {
           releaseSessionLock()
           releaseSessionLock = undefined
           throw error
         }
       })
+      stage('complete')
+      emit({ type: 'loaded', milliseconds: performance.now() - start })
       break
     case 'generate':
       if (!loaded) throw new Error('先にモデルを読み込んでください。')
@@ -222,6 +232,7 @@ async function execute(command: Command, id: string) {
 }
 
 function restart() {
+  if (restarting) return
   restarting = true
   emit({ type: 'restart' })
 }
@@ -274,3 +285,5 @@ worker.onmessage = async ({ data }: MessageEvent<Request>) => {
     if (!restarting && ((!succeeded && command.action === 'load') || command.action === 'release')) restart()
   }
 }
+
+emit({ type: 'hello', build: buildId })

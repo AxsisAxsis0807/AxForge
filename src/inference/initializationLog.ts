@@ -15,7 +15,6 @@ export type Attempt = {
 }
 
 const key = 'axforge-initialization-attempt-v1'
-export const build = import.meta.env.VITE_BUILD_ID || 'local-dev'
 
 export function previousAttempt(): Attempt | undefined {
   try {

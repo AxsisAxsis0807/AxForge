@@ -130,3 +130,41 @@ Transformers.js 4.3.2 の `loadTokenizer` は `get_tokenizer_files(modelId)` を
 開始 main: `79cb55aa66ed0938ca493e8691b8e9efe4dd50c3`。作業ブランチ `fix/inference-initialization-stall`。報告は iPhone 16e / Safari・既存 2.63 GiB・標準設定。「キャッシュ検査」は UI が送信前に設定し、Worker が拒否を通知しないこと、および複数の await が同じ表示の下にあることを確認。実機の停止地点は未確定。キャッシュを保持したまま要求応答と工程監視を追加する。
 
 Draft PR [#4](https://github.com/AxsisAxsis0807/AxForge/pull/4)。要求 ID と受理・拒否・完了応答を追加し、UI の読み込み表示を Worker の状態に合わせた。ロック、OPFS（ファイル別）、インポート、SDK 初期化を別工程として記録。起動時はマニフェストのみを表示し、排他ロック内で読み込む直前に全ファイルのサイズを検査する。同一ファイルを検査目的で RAM に展開しない。UI の前面時間で工程別に監視し、タイムアウト時は Worker 自体を終了する。試行の要約は端末内に保存する。
+
+## BUG-01〜17 調査結果
+
+| ID | 判定 | 根拠と対応 |
+| --- | --- | --- |
+| BUG-01 | 修正済み | キャッシュロックの `ifAvailable` 競合を Chromium の別タブで再現。コールバックが返らない注入試験を追加。ロック取得工程と前面15秒の期限を設け、超過時は Worker を終了する。 |
+| BUG-02 | 修正済み | セッションロックの別タブ競合と取得停止を再現試験に追加。取得後はロード済みセッションの寿命まで保持し、ロックの Promise が異常終了した場合は Worker を再起動する。 |
+| BUG-03 | 実機検証待ち | Chromium ではキャッシュロック保持中の Worker 中断後に別タブからロック解放を確認。Web Locks の agent integration と現行 WebKit ソースは context の終了・一時停止で待機と保持を解放する。対象 iOS での遅延・残留は未再現。BFCache に退避するとき Worker を終了する。 |
+| BUG-04 | 実機検証待ち | OPFS メタデータ取得の停止・例外を注入して復旧を検証。実機 OPFS 停止は未再現。検査対象、件数、ファイル別の時間を表示し、1件ごとに前面45秒を監視。 |
+| BUG-05 | 修正済み | Pages 用のビルドで Worker が動的インポートし、トークナイザー終了後の GPU 工程に到達。エンジンチャンクの HTTP 404 で工程名付き失敗を確認し、前面90秒の期限を追加。Safari での評価は未検証。 |
+| BUG-06 | 原因確定 | 旧コードの `else if (phase !== 'idle' && phase !== 'ready') return` 等が要求を無言で破棄する経路を確認。要求IDつき受理・拒否・完了と、受理応答がない場合の復旧を追加。報告端末でこの経路を通ったかは未確定。 |
+| BUG-07 | 原因確定 | 旧 UI の `setPhase(next)` と無言拒否の組み合わせが UI だけ停止する設計だった。Worker の status に追従し、要求待ちは別に保持。古いIDの応答は反映しない。 |
+| BUG-08 | 修正済み | 応答停止、例外終了を注入して失敗を可視化。ping は生存の表示用。UI 独自の工程別監視が期限超過で Worker を終了し、初期確認用に一度だけ再起動する。 |
+| BUG-09 | 修正済み | 以前は起動とロードで全件検査。起動はマニフェストのみ、ロード時にロック内で同じディレクトリを使って全ファイルのサイズを検査する。 |
+| BUG-10 | 問題なし | 検査は `File` のサイズを読むだけで SyncAccessHandle は開かない。既存の取得処理と範囲読み込みは正常・例外時に finally で close する。Worker 強制終了時の Safari 側の解放時間は未計測。 |
+| BUG-11 | 修正済み | Worker 参照と要求IDで応答を照合。再起動・中断・期限超過・BFCache 退避で前の Worker を終了する。 |
+| BUG-12 | 実機検証待ち | WebKit の一時停止経路を確認。非表示時間と大きく間隔が飛んだタイマーの時間を期限に加えない。表示復帰後に前面監視を再開。模擬切り替えを検証。前面の重い SDK セッションは15分まで許容する。 |
+| BUG-13 | 実機検証待ち | 固定 ORT の Worker ビルドが同一オリジンの Asyncify JS/WASM を参照。ローカル配信で URL・MIME を検査。SDK の公開 API で WASM、標準外部重み、ONNX グラフとセッションを分離計測できないため同じ工程に表示する。検証画面で実 Qwen の WASM セッションは未作成。 |
+| BUG-14 | 修正済み | マニフェスト欠損はロードを無効化し、ファイル欠損・異常は対象ファイル付きのエラーを表示。OPFS と修復経路の形式を維持。同サイズの ONNX バイナリ破損は判別できない。 |
+| BUG-15 | 実機検証待ち | Vite のハッシュ付き資産と `/AxForge/` ベースを確認。UI と Worker がビルドIDを交換して混在を検出する。公開 Pages への Cloud の接続は HTTP 403。 |
+| BUG-16 | 問題なし | 旧形式の固定 SHA キャッシュを使い、Hugging Face 通信なしで実 SDK のトークナイザーを通過。対象4Bの実機ファイルは未再検証。 |
+| BUG-17 | 再現不能 | モデル未取得時のページ終了と実モデルのピークを Cloud で再現できない。起動時の試験用 GPU デバイスを省き、アダプター確認のみ行う。GPU デバイス作成と重量級の SDK 動的インポートは明示操作後。既存3モードを維持。 |
+
+Web Locks の参照先は [仕様の agent integration](https://wicg.github.io/web-locks/#agent-integration)、[WebKit WebLockManager](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/Modules/web-locks/WebLockManager.cpp)、[WebKit WebLockRegistry](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/Modules/web-locks/WebLockRegistry.cpp)。対象 iOS の Worker 停止後に恒久残留するという報告に一致する WebKit の既知不具合は確認できていない。現行ソースは特定 iOS ビルドの動作を保証しない。
+
+### 実機での次の確認
+
+PR の内容が Pages に配信された後、Safari 前面の [公開ページ](https://axsisaxsis0807.github.io/AxForge/) で既存キャッシュの SHA と 2.63 GiB を確認し、標準設定で読み込む。停止時は工程と最終応答時刻を含む診断結果をコピーする。中断後も同じキャッシュで読み込みを再試行できる。ページが強制終了した場合は開き直して「前回の未完了初期化」をコピーする。通常のページ終了でも未完了になるため、単独では OOM・Jetsam の根拠にしない。
+
+### テストの再実行
+
+`npm run typecheck`、`npm run build -- --base=/AxForge/`、`git diff --check` が成功。既存の Vite 大容量チャンク警告あり。ローカル Pages ベースの Worker・エンジン・WASM モジュールは HTTP 200 / JavaScript MIME、WASM 本体は HTTP 200 / `application/wasm`。
+
+Playwright が解決可能な環境で `npm run preview -- --base=/AxForge/` を起動し、別ターミナルから `node tests/inference-initialization.cjs` を実行する。システム Chromium を使う際は `CHROMIUM_PATH` を設定できる。WebKit は `TEST_BROWSER=webkit`。Cloud の WebKit インストールは HTTP 403。Chromium の試験は実 OPFS・実 Web Locks と小さなトークナイザーを使用し、故障と GPU は注入した。実モデルの取得・推論成功を示すテストではない。
+
+Chromium で起動、マニフェスト欠損、モデルファイル欠損、OPFS 例外と停止、ロック取得と競合・停止、両ロックの保持中に終了したときの解放、404、応答停止・終了、古い応答の無効化、ビルドID不一致、中断とタイムアウト後の再試行、バックグラウンド監視休止、ページ再起動後の未完了ログ、既存キャッシュの維持、ピン留め済みトークナイザー、模擬 Visual Viewport の復元を確認。
+
+期限は受理10秒、ロック取得・解放15秒、マニフェスト30秒、OPFSの1ファイル45秒、設定・アダプター45秒、Worker 環境確認・GPU デバイス60秒、インポート・トークナイザー・外部ハンドル90秒、SDK 内セッション15分。非表示中の時間は計上しない。期限超過や中断は Worker を終了してから別 Worker で環境確認のみ行い、モデル初期化は再度の明示操作で行う。Worker 起動自体が失敗した場合は手動再起動できる。
