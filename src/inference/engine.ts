@@ -58,7 +58,7 @@ env.customCache = {
 
 const localOptions = (revision: string) => ({ revision, local_files_only: true } as const)
 
-async function modelConfig(revision: string) {
+export async function modelConfig(revision: string) {
   const config = await AutoConfig.from_pretrained(modelId, localOptions(revision))
   if (config.model_type !== 'qwen3_5' && config.model_type !== 'qwen3_5_text') {
     throw new Error(`Qwen3.5 のテキスト構成を確認できませんでした (${config.model_type})。`)
@@ -86,12 +86,7 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadModel(manifest: Manifest, mode: LoadMode, backend: WasmRuntime['backend'], stage: (name: LoadStage) => void, lost: (detail: string) => void, reportWeights?: (progress: WeightProgress) => void) {
-  const { revision } = manifest
-  const options = localOptions(revision)
-  stage('config')
-  const config = await modelConfig(revision)
-  stage('tokenizer')
+export async function loadTokenizer(revision: string) {
   for (const path of ['tokenizer_config.json', 'tokenizer.json']) {
     if (!(await cachedFile(revision, path))?.size) throw new Error(`${path} がありません。キャッシュを検査・修復してください。`)
   }
@@ -99,7 +94,7 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
   tokenizerRevision = revision
   let tokenizer
   try {
-    tokenizer = await AutoTokenizer.from_pretrained(modelId, options)
+    tokenizer = await AutoTokenizer.from_pretrained(modelId, localOptions(revision))
   } finally {
     tokenizerRevision = undefined
   }
@@ -107,6 +102,16 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
     tokenizer.chat_template = await (await cachedFile(revision, 'chat_template.jinja'))?.text() ?? null
   }
   if (!tokenizer.chat_template) throw new Error('配布版にチャットテンプレートがありません。')
+  return tokenizer
+}
+
+export async function loadModel(manifest: Manifest, mode: LoadMode, backend: WasmRuntime['backend'], stage: (name: LoadStage) => void, lost: (detail: string) => void, reportWeights?: (progress: WeightProgress) => void) {
+  const { revision } = manifest
+  const options = localOptions(revision)
+  stage('config')
+  const config = await modelConfig(revision)
+  stage('tokenizer')
+  const tokenizer = await loadTokenizer(revision)
   const webgpu = env.backends.onnx.webgpu
   stage('adapter')
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })

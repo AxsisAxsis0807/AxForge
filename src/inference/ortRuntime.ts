@@ -26,7 +26,7 @@ function configure(runtime: Runtime, mjs: string, wasm: string) {
 
 type JspiWebAssembly = typeof WebAssembly & { Suspending?: unknown; promising?: unknown }
 
-function supportsJspi() {
+export function supportsJspi() {
   const wasm: JspiWebAssembly = WebAssembly
   return typeof wasm.Suspending === 'function' && typeof wasm.promising === 'function'
 }
@@ -35,7 +35,7 @@ async function initialize(requestJspi: boolean): Promise<WasmRuntime> {
   if (requestJspi && supportsJspi()) {
     try {
       const runtime = configure(await import('onnxruntime-web/jspi'), jspiModule, jspiBinary)
-      await verifyJspi(runtime)
+      await verifySmallOnnx(runtime, 'wasm', true)
       install(runtime)
       return { backend: 'JSPI' }
     } catch (error) {
@@ -61,22 +61,33 @@ export function initializeOrt(requestJspi: boolean) {
   return initialization ??= initialize(requestJspi)
 }
 
-async function verifyJspi(runtime: Runtime) {
+export async function probeOnnx(backend: WasmRuntime['backend'], provider: 'wasm' | 'webgpu', stage: (name: string) => void) {
+  const jspi = backend === 'JSPI'
+  const runtime = jspi
+    ? configure(await import('onnxruntime-web/jspi'), jspiModule, jspiBinary)
+    : configure(await import('onnxruntime-web/webgpu'), asyncifyModule, asyncifyBinary)
+  stage('小型 ONNX セッションの作成・実行')
+  return verifySmallOnnx(runtime, provider, jspi)
+}
+
+async function verifySmallOnnx(runtime: Runtime, provider: 'wasm' | 'webgpu', jspi: boolean) {
   // ONNX IR 8 / opset 13. Add(x, w) -> y, with one float32 in each tensor.
   // The external initializer w is 4 bytes at offset 4 of weights.bin.
   const graph = Uint8Array.from(atob('CAg6hAEKDgoBeAoBdxIBeSIDQWRkEhJheGZvcmdlLWpzcGktc21va2UqPAgBEAFCAXdqFwoIbG9jYXRpb24SC3dlaWdodHMuYmluagsKBm9mZnNldBIBNGoLCgZsZW5ndGgSATRwAVoPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCAhAN'), (character) => character.charCodeAt(0))
   const bytes = new ArrayBuffer(8)
   new DataView(bytes).setFloat32(4, 2, true)
   const session = await runtime.InferenceSession.create(graph, {
-    executionProviders: ['wasm'],
-    externalData: [{ path: 'weights.bin', data: new Blob([bytes]) }],
+    executionProviders: [provider],
+    externalData: [{ path: 'weights.bin', data: jspi ? new Blob([bytes]) : new Uint8Array(bytes) }],
   })
   try {
     const input = new runtime.Tensor('float32', [3], [1])
     try {
       const result = await session.run({ x: input })
       try {
-        if (result.y.data[0] !== 5) throw new Error('小型 Add モデルの出力が一致しません。')
+        const output = (await result.y.getData())[0]
+        if (output !== 5) throw new Error('小型 Add モデルの出力が一致しません。')
+        return { output, externalBytes: bytes.byteLength }
       } finally {
         result.y.dispose()
       }

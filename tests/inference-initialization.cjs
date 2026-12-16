@@ -29,8 +29,10 @@ Object.defineProperty(navigator, 'gpu', { value: { requestAdapter: async () => (
 `
 
 const workerPattern = '**/assets/inference.worker-*.js'
+const autoWorkerPattern = '**/assets/autoDiagnostic.worker-*.js'
+const autoJournalKey = 'axforge-auto-diagnostics-v1'
 
-async function withPage(browser, task, { fixture = '', seed = true, intercept } = {}) {
+async function withPage(browser, task, { fixture = '', seed = true, intercept, autoFixture } = {}) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
   try {
     const requests = []
@@ -43,6 +45,12 @@ async function withPage(browser, task, { fixture = '', seed = true, intercept } 
       const snippet = intercept?.() ?? fixture
       await route.fulfill({ response, body: gpuFixture + snippet + '\n' + await response.text() })
     })
+    if (autoFixture) {
+      await context.route(autoWorkerPattern, async (route) => {
+        const response = await route.fetch()
+        await route.fulfill({ response, body: autoFixture + '\n' + await response.text() })
+      })
+    }
     const page = await context.newPage()
     page.setDefaultTimeout(10_000)
     await page.goto(base)
@@ -100,6 +108,121 @@ FileSystemFileHandle.prototype.getFile = function() {
   return originalGetFile.call(this);
 };
 `
+
+async function openAutoDiagnostics(page) {
+  const dialog = await openDiagnostics(page)
+  await dialog.getByRole('button', { name: '自動診断モード', exact: true }).click()
+  return dialog.getByRole('region', { name: '自動診断モード' })
+}
+
+function journal(page) {
+  return page.evaluate((key) => JSON.parse(localStorage.getItem(key)), autoJournalKey)
+}
+
+async function automaticDiagnostics(browser) {
+  const stallFull = `
+    addEventListener('message', (event) => {
+      if (event.data.command?.action !== 'load') return;
+      event.stopImmediatePropagation();
+      const { id } = event.data;
+      postMessage({ type: 'stage', id, at: Date.now(), stage: 'onnx' });
+      postMessage({ type: 'weights', id, progress: {
+        method: 'whole', total: 16, unique: 8, cumulative: 12, ranges: 2, maxBuffer: 4
+      } });
+    });
+  `
+  await withPage(browser, async ({ page, context }) => {
+    // Capture the UI's clipboard output without browser-specific permission grants.
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        writeText: async (text) => { window.copiedDiagnosticReport = text },
+      } })
+    })
+    let panel = await openAutoDiagnostics(page)
+    const full = panel.getByRole('button', { name: '実 4B 初期化（標準）を開始' })
+    assert.equal(await full.isEnabled(), false)
+    await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
+    await panel.getByText('低負荷検査の記録 8 / 8', { exact: true }).waitFor({ timeout: 60_000 })
+    const before = await journal(page)
+    assert.deepEqual(before.entries.map(({ check }) => check),
+      ['webgpu', 'wasm', 'jspi', 'asyncify', 'opfs', 'config', 'tokenizer', 'onnx'])
+    for (const check of ['wasm', 'asyncify', 'opfs', 'config', 'tokenizer']) {
+      const entry = before.entries.find((item) => item.check === check)
+      assert.equal(entry.outcome, 'success', JSON.stringify(entry))
+      assert(entry.samples.length >= 2)
+    }
+    if (process.env.TEST_SOFTWARE_WEBGPU) {
+      for (const check of ['jspi', 'onnx']) {
+        const entry = before.entries.find((item) => item.check === check)
+        assert.equal(entry.outcome, 'success', JSON.stringify(entry))
+        assert.equal(entry.samples.at(-1).values.output, 5)
+      }
+    }
+    assert(before.entries.every((entry) => entry.finishedAt >= entry.startedAt))
+    await full.click()
+    await page.waitForFunction((key) => JSON.parse(localStorage.getItem(key))
+      ?.entries.at(-1)?.samples.some((sample) => sample.values?.cumulative === 12), autoJournalKey)
+    const active = (await journal(page)).entries.at(-1)
+    assert.equal(active.outcome, undefined)
+
+    // A second tab can see live records but cannot run competing diagnostics.
+    const other = await context.newPage()
+    await other.goto(base)
+    const otherPanel = await openAutoDiagnostics(other)
+    await otherPanel.getByText(/別のタブで実行中/).waitFor()
+    assert.equal(await otherPanel.getByRole('button', { name: '低負荷検査を新規実行' }).isEnabled(), false)
+
+    // Discard the running page without using the app's interruption action.
+    await page.close()
+    await other.reload()
+    panel = await openAutoDiagnostics(other)
+    await panel.getByText('実 4B 初期化（標準） · 完了記録なし（原因不明）', { exact: true }).waitFor()
+    assert.equal(await panel.getByRole('button', { name: '実 4B 初期化（標準）を開始' }).isEnabled(), false)
+    assert.equal(await panel.getByRole('button', { name: '実 4B 初期化（超低メモリ）を開始' }).isEnabled(), true)
+    await panel.getByRole('button', { name: '自動診断結果をコピー' }).click()
+    const report = await other.evaluate(() => JSON.parse(window.copiedDiagnosticReport))
+    const recovered = report.entries.at(-1)
+    assert.equal(report.lastStarted, '4b-standard')
+    assert.equal(report.lastFinished, 'onnx')
+    assert.equal(report.ramUsage, '計測不能')
+    assert.equal(recovered.outcome, 'missing')
+    assert.equal(recovered.finishedAt, undefined)
+    assert.deepEqual(recovered.samples, active.samples)
+    assert.equal((await journal(other)).entries.length, 9)
+    await assertCache(other)
+  }, { fixture: stallFull })
+
+  await withPage(browser, async ({ page }) => {
+    const panel = await openAutoDiagnostics(page)
+    await page.clock.install()
+    await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
+    await panel.getByText(/実行中 WebGPU/).waitFor()
+    await page.clock.runFor(91_000)
+    await panel.getByText('WebGPU · タイムアウト', { exact: true }).waitFor()
+    await panel.getByText(/実行中 WASM/).waitFor()
+    await panel.getByRole('button', { name: '自動診断を中断' }).click()
+    await panel.getByText('WASM · 中断', { exact: true }).waitFor()
+    await page.reload()
+    const restored = await openAutoDiagnostics(page)
+    await restored.getByText('低負荷検査の記録 2 / 8', { exact: true }).waitFor()
+    assert.equal((await journal(page)).entries.length, 2)
+    await restored.getByRole('button', { name: '未実行の低負荷検査を再開' }).click()
+    await restored.getByText('低負荷検査の記録 8 / 8', { exact: true }).waitFor()
+    const entries = (await journal(page)).entries
+    assert.deepEqual(entries.map(({ outcome }) => outcome), [
+      'timeout', 'interrupted', 'unmeasurable', 'failed', 'success', 'success', 'success', 'success',
+    ])
+    await assertCache(page)
+  }, { autoFixture: `
+    addEventListener('message', (event) => {
+      event.stopImmediatePropagation();
+      const check = event.data;
+      if (check === 'webgpu' || check === 'wasm') return;
+      const outcome = check === 'jspi' ? 'unmeasurable' : check === 'asyncify' ? 'failed' : 'success';
+      postMessage({ result: { outcome } });
+    });
+  ` })
+}
 
 async function run(browser) {
   await withPage(browser, async ({ page }) => {
@@ -402,10 +525,13 @@ async function main() {
   const useWebKit = process.env.TEST_BROWSER === 'webkit'
   const browser = await (useWebKit ? webkit.launch() : chromium.launch({
     executablePath: process.env.CHROMIUM_PATH,
-    args: ['--no-sandbox'],
+    args: ['--no-sandbox', ...(process.env.TEST_SOFTWARE_WEBGPU ? [
+      '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface',
+    ] : [])],
   }))
   try {
     await run(browser)
+    await automaticDiagnostics(browser)
     console.log(`${useWebKit ? 'WebKit' : 'Chromium'} inference initialization regression passed`)
   } finally {
     await browser.close()

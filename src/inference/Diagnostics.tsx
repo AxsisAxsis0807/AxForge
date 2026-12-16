@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Copy } from 'lucide-react'
+import AutoDiagnostics from './AutoDiagnostics'
 import { buildId as build, dtype, engine, generationLimit, modelId, promptLimit, stages, type Command, type Gpu,
   type LoadMode, type Manifest, type Metrics, type Phase, type Request, type Update, type WasmRuntime, type WeightProgress } from './protocol'
 
@@ -76,6 +77,8 @@ function duration(milliseconds: number) {
 }
 
 export default function Diagnostics() {
+  const [automatic, setAutomatic] = useState(false)
+  const [automaticRunning, setAutomaticRunning] = useState(false)
   const worker = useRef<Worker | null>(null)
   const active = useRef<Active | null>(null)
   const interrupts = useRef(new Set<string>())
@@ -473,9 +476,24 @@ export default function Diagnostics() {
     }
   }
 
+  const modeButton = (
+    <div className="diagnostic-actions">
+      <button aria-pressed={automatic} disabled={automaticRunning || (!automatic && runningWorker && (busy || phase !== 'idle'))}
+        onClick={() => setAutomatic(!automatic)}>{automatic ? '手動検証に戻る' : '自動診断モード'}</button>
+    </div>
+  )
+  if (automatic) {
+    return (
+      <div className="diagnostics-content">
+        {modeButton}
+        <AutoDiagnostics running={automaticRunning} onRunning={setAutomaticRunning} />
+      </div>
+    )
+  }
   const supported = gpu?.status === 'available'
   return (
     <div className="diagnostics-content">
+      {modeButton}
       <p>Qwen3.5 4B をこの端末で検証します。Safari を前面に保ち、端末をロックしないでください。検証ダイアログを閉じても処理は続きますが、タブ切り替えやアプリ移動で停止する場合があります。</p>
       {attempt && loadProgress && currentStep && (
         <section className="download-progress rounded-xl border p-3" style={{ borderColor: 'var(--line)' }} aria-label="モデル初期化進捗">
