@@ -15,7 +15,21 @@ let releaseSessionLock: (() => void) | undefined
 let loadStage: LoadStage = 'cacheLock'
 let phase: Phase = 'checking'
 let inspecting = false
+let requestJspi = false
+let engine: Promise<Engine> | undefined
 let restarting = false
+
+async function openEngine() {
+  return engine ??= (async () => {
+    const ort = await import('./ortRuntime')
+    const runtime = await ort.initializeOrt(requestJspi)
+    const engine = await import('./engine')
+    if (engine.wasm !== ort.env.wasm) throw new Error('Transformers.js の WASM ランタイム選択を確認できません。')
+    if (runtime.backend === 'JSPI') engine.reuseInitializedWasm()
+    emit({ type: 'runtime', runtime })
+    return engine
+  })()
+}
 
 function setPhase(next: Phase) {
   phase = next
@@ -115,7 +129,7 @@ async function download(signal: AbortSignal) {
   files[config] = await downloadFile(revision, config, sizes.get(config), signal, (received, total) => {
     emit({ type: 'progress', file: config, received, total })
   })
-  const { planFiles } = await import('./engine')
+  const { planFiles } = await openEngine()
   let paths: string[]
   try {
     paths = await planFiles(revision, sizes)
@@ -144,6 +158,7 @@ async function download(signal: AbortSignal) {
 async function execute(command: Command, id: string) {
   switch (command.action) {
     case 'inspect':
+      requestJspi = command.requestJspi
       setPhase('checking')
       emit({ type: 'stage', id, stage: 'probe', at: Date.now() })
       await checkGpu()
@@ -186,7 +201,7 @@ async function execute(command: Command, id: string) {
         releaseSessionLock = await reserveModelSession()
         try {
           stage('engine')
-          const { loadModel } = await import('./engine')
+          const { loadModel } = await openEngine()
           loaded = await loadModel(manifest, command.mode, stage, (detail) => {
             if (restarting) return
             emit({ type: 'error', error: `WebGPU デバイス喪失: ${detail}` })
@@ -205,7 +220,7 @@ async function execute(command: Command, id: string) {
     case 'generate':
       if (!loaded) throw new Error('先にモデルを読み込んでください。')
       setPhase('generating')
-      generation = (await import('./engine')).createGeneration(loaded, command.prompt, emit)
+      generation = (await openEngine()).createGeneration(loaded, command.prompt, emit)
       try {
         await generation.run()
       } finally {

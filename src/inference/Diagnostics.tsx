@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Copy } from 'lucide-react'
 import { buildId as build, dtype, engine, generationLimit, modelId, promptLimit, stages, type Command, type Gpu,
-  type LoadMode, type Manifest, type Metrics, type Phase, type Request, type Update } from './protocol'
+  type LoadMode, type Manifest, type Metrics, type Phase, type Request, type Update, type WasmRuntime } from './protocol'
 
 import { advance, closeAttempt, persistAttempt, previousAttempt, type Attempt, type Stage } from './initializationLog'
 
@@ -77,6 +77,8 @@ export default function Diagnostics() {
   const [epoch, setEpoch] = useState(0)
   const [workerStage, setWorkerStage] = useState<Stage>('startup')
   const [phase, setPhase] = useState<Phase>('checking')
+  const [requestJspi, setRequestJspi] = useState(false)
+  const [runtime, setRuntime] = useState<WasmRuntime>()
   const [mode, setMode] = useState<LoadMode>('standard')
   const [gpu, setGpu] = useState<Gpu>()
   const [manifest, setManifest] = useState<Manifest | null>(null)
@@ -126,6 +128,7 @@ export default function Diagnostics() {
       return { cache: previous(value.cache), session: previous(value.session) }
     })
     setInitializeMs(undefined)
+    setRuntime(undefined)
     if (reason) setError(reason)
     if (retry) setEpoch((value) => value + 1)
   }
@@ -222,6 +225,12 @@ export default function Diagnostics() {
         case 'gpu': setGpu(data.gpu); break
         case 'cache': setManifest(data.manifest); break
         case 'progress': setProgress(data); break
+        case 'runtime':
+          setRuntime(data.runtime)
+          if (action?.action === 'load' && currentAttempt.current) {
+            record({ ...currentAttempt.current, runtime: data.runtime, recordedAt: lastMessage })
+          }
+          break
         case 'loaded': setInitializeMs(data.milliseconds); break
         case 'restart': stopWorker('', true); break
         case 'text': setOutput((previous) => previous + data.text); break
@@ -282,7 +291,7 @@ export default function Diagnostics() {
 
     const id = crypto.randomUUID()
     active.current = { id, action: 'inspect', accepted: false, stage: 'startup', elapsed: 0 }
-    instance.postMessage({ id, command: { action: 'inspect' } } satisfies Request)
+    instance.postMessage({ id, command: { action: 'inspect', requestJspi } } satisfies Request)
     return () => {
       clearInterval(watchdog)
       document.removeEventListener('visibilitychange', visibility)
@@ -291,7 +300,7 @@ export default function Diagnostics() {
       instance.terminate()
       if (worker.current === instance) worker.current = null
     }
-  }, [epoch])
+  }, [epoch, requestJspi])
 
   function send(command: Command) {
     if (!worker.current) {
@@ -315,7 +324,7 @@ export default function Diagnostics() {
         setFile(undefined)
         setFileTimes({})
         record({
-          id, build, revision: manifest?.revision, mode: command.mode,
+          id, build, revision: manifest?.revision, mode: command.mode, runtime,
           steps: [{ stage: 'sent', start: now }], recordedAt: now,
         })
       }
@@ -343,6 +352,8 @@ export default function Diagnostics() {
     ['量子化', `${dtype}（4-bit 重み / FP16）`],
     ['推論エンジン', engine],
     ['状態', labels[phase]],
+    ['WASM バックエンド', runtime?.backend ?? '未選択'],
+    ['WASM フォールバック', runtime?.fallback ?? 'なし'],
     ['初期化設定', loadModes[mode]],
     ['ビルド', build],
     ['Worker ビルド', workerBuild || '未確認'],
@@ -351,6 +362,8 @@ export default function Diagnostics() {
     ['初期化工程', attempt ? stages[attempt.steps.at(-1)!.stage][0] : '未開始'],
     ['初期化工程の完了率', loadProgress ? `${loadProgress.percent}%（${loadProgress.completed}/${loadProgress.total} 工程、時間・容量の割合ではない）` : '未開始'],
     ['試行の配布リビジョン', attempt?.revision ?? '未確認'],
+    ['試行の WASM バックエンド', attempt?.runtime?.backend ?? '未記録'],
+    ['試行のフォールバック', attempt?.runtime?.fallback ?? 'なし'],
     ['試行の初期化設定', attempt ? loadModes[attempt.mode] : '未開始'],
     ['最後に完了した工程', attempt?.lastCompleted ? stages[attempt.lastCompleted][0] : 'なし'],
     ['試行結果', attempt?.outcome ?? '未確定'],
@@ -365,7 +378,7 @@ export default function Diagnostics() {
     ['OPFS 検査中 / 最終ファイル', file?.path ?? '未開始'],
     ['OPFS 検査済み', file ? `${file.checked} / ${file.total}` : '未開始'],
     ['前回の未完了初期化', previous && !previous.outcome ?
-      `${previous.build} / ${previous.id} / ${previous.revision ?? '不明'} / ${previous.mode} / 到達 ${stages[previous.steps.at(-1)!.stage][0]} / 完了 ${previous.lastCompleted ? stages[previous.lastCompleted][0] : 'なし'} / ${date(previous.recordedAt)}`
+      `${previous.build} / ${previous.id} / ${previous.revision ?? '不明'} / ${previous.mode} / ${previous.runtime?.backend ?? 'WASM 未記録'} / 到達 ${stages[previous.steps.at(-1)!.stage][0]} / 完了 ${previous.lastCompleted ? stages[previous.lastCompleted][0] : 'なし'} / ${date(previous.recordedAt)}`
       : 'なし'],
     ['診断ログ保存', journalAvailable ? '端末内' : '保存できません'],
     ['WebGPU', gpu ? gpu.detail : '確認中'],
@@ -455,6 +468,17 @@ export default function Diagnostics() {
           初期化設定
           <select value={mode} disabled={(phase !== 'idle' || busy)} onChange={(event) => setMode(event.target.value as LoadMode)}>
             {Object.entries(loadModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
+        <label className="diagnostic-input">
+          WASM ランタイム
+          <select value={requestJspi ? 'jspi' : 'asyncify'} disabled={phase !== 'idle' || busy}
+            onChange={(event) => {
+              stopWorker('', true)
+              setRequestJspi(event.target.value === 'jspi')
+            }}>
+            <option value="asyncify">Asyncify（既定）</option>
+            <option value="jspi">JSPI（実験）</option>
           </select>
         </label>
         <button disabled={!supported || !manifest || phase !== 'idle' || busy}

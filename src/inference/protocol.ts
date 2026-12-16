@@ -1,7 +1,8 @@
 export const buildId = import.meta.env.VITE_BUILD_ID || 'local-dev'
 export const modelId = 'onnx-community/Qwen3.5-4B-ONNX-OPT'
 export const dtype = 'q4f16'
-export const engine = 'Transformers.js 4.3.2 / ONNX Runtime Web 1.31.0-dev.20260914-8d85527a0'
+export const ortVersion = '1.31.0-dev.20260914-8d85527a0'
+export const engine = `Transformers.js 4.3.2 / ONNX Runtime Web ${ortVersion}`
 export const promptLimit = 128
 export const generationLimit = 64
 
@@ -19,8 +20,10 @@ export type Gpu = {
 export type Manifest = { revision: string; license?: string; files: Record<string, number> }
 export type Metrics = { firstTokenMs?: number; tokens: number; tokensPerSecond?: number }
 export type LoadMode = 'standard' | 'opfs' | 'no-folding'
+export type WasmRuntime = { backend: 'JSPI' | 'Asyncify'; fallback?: string }
 export type Command =
-  | { action: 'inspect' | 'download' | 'cancelDownload' | 'stop' | 'release' | 'clear' }
+  | { action: 'inspect'; requestJspi: boolean }
+  | { action: 'download' | 'cancelDownload' | 'stop' | 'release' | 'clear' }
   | { action: 'load'; mode: LoadMode }
   | { action: 'generate'; prompt: string }
 export type Request = { id: string; command: Command } | { ping: true }
@@ -58,6 +61,7 @@ export type Update =
   | { type: 'gpu'; gpu: Gpu }
   | { type: 'cache'; manifest: Manifest | null }
   | { type: 'progress'; file: string; received: number; total?: number }
+  | { type: 'runtime'; runtime: WasmRuntime }
   | { type: 'loaded'; milliseconds: number }
   | { type: 'restart' }
   | { type: 'stage'; id: string; stage: LoadStage; at: number }

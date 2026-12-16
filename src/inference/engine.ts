@@ -7,21 +7,16 @@ import {
   TextStreamer,
   env,
 } from '@huggingface/transformers'
-import ortModule from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
-import ortBinary from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
 import { openExternalWeights } from './externalWeights'
 import { cachedFile, modelFilePrefix } from './storage'
 import { dtype, generationLimit, modelId, promptLimit, type LoadMode, type LoadStage, type Manifest, type Update } from './protocol'
 
 const device = 'webgpu'
-const wasm = env.backends.onnx.wasm
-if (wasm) {
-  wasm.numThreads = 1
-  wasm.proxy = false
-  wasm.wasmPaths = {
-    mjs: new URL(ortModule, self.location.href).href,
-    wasm: new URL(ortBinary, self.location.href).href,
-  }
+export const wasm = env.backends.onnx.wasm
+
+export function reuseInitializedWasm() {
+  // The JSPI probe has already instantiated this runtime using the same-origin URLs.
+  env.useWasmCache = false
 }
 // The SDK's local-only option requires allowLocalModels. Its resource lookup
 // uses the OPFS cache and receives a local 404 if a file is missing.
