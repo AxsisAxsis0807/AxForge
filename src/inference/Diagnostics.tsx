@@ -1,3 +1,4 @@
+import CacheRecoveryPanel from './CacheRecoveryPanel'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Copy } from 'lucide-react'
 import AutoDiagnostics from './AutoDiagnostics'
@@ -357,6 +358,7 @@ export default function Diagnostics() {
   }, [epoch, preferJspi])
 
   function send(command: Command) {
+    if (automaticRunning) return
     if (!worker.current) {
       setError('推論 Worker を再起動してください。')
       return
@@ -550,15 +552,11 @@ export default function Diagnostics() {
           {phase === 'downloading' && <progress aria-label="モデル取得進捗" max={progress.total || 1} value={progress.total ? progress.received : undefined} />}
         </div>
       )}
+      <CacheRecoveryPanel disabled={phase !== 'idle' || busy} onRunning={setAutomaticRunning} onRepaired={setManifest} />
       <div className="diagnostic-actions">
-        <button disabled={!supported || (phase !== 'idle' || busy)} onClick={() => {
-          setProgress(undefined)
-          send({ action: 'download' })
-        }}>{manifest ? 'キャッシュを検査・修復' : 'モデルをダウンロード / 修復'}</button>
-        {phase === 'downloading' && <button onClick={() => send({ action: 'cancelDownload' })}>取得を中断</button>}
         <label className="diagnostic-input">
           初期化設定
-          <select value={mode} disabled={(phase !== 'idle' || busy)} onChange={(event) => {
+          <select value={mode} disabled={phase !== 'idle' || busy || automaticRunning} onChange={(event) => {
             const nextMode = event.target.value as LoadMode
             if ((nextMode === 'ultra-low-memory' || requestJspi) !== preferJspi) stopWorker('', true)
             setMode(nextMode)
@@ -568,7 +566,7 @@ export default function Diagnostics() {
         </label>
         <label className="diagnostic-input">
           WASM ランタイム
-          <select value={ultra ? 'auto' : requestJspi ? 'jspi' : 'asyncify'} disabled={ultra || phase !== 'idle' || busy}
+          <select value={ultra ? 'auto' : requestJspi ? 'jspi' : 'asyncify'} disabled={ultra || phase !== 'idle' || busy || automaticRunning}
             onChange={(event) => {
               stopWorker('', true)
               setRequestJspi(event.target.value === 'jspi')
@@ -588,7 +586,7 @@ export default function Diagnostics() {
             {onnxWaitMinutes.map((minutes) => <option key={minutes} value={minutes}>{minutes} 分</option>)}
           </select>
         </label>
-        <button disabled={!supported || !manifest || phase !== 'idle' || busy}
+        <button disabled={!supported || !manifest || phase !== 'idle' || busy || automaticRunning}
           onClick={() => send({ action: 'load', mode })}>モデルを読み込む</button>
         {(phase === 'loading' || (busy && attempt && !attempt.outcome)) &&
           <button onClick={() => {
@@ -596,11 +594,11 @@ export default function Diagnostics() {
             stopWorker('モデル読み込みを中断しました。', true, 'cancelled')
           }}>モデル読み込みを中断</button>}
         <button disabled={(phase !== 'ready' || busy)} onClick={() => send({ action: 'release' })}>モデルを解放</button>
-        <button disabled={(phase !== 'idle' || busy)} onClick={() => {
+        <button disabled={phase !== 'idle' || busy || automaticRunning} onClick={() => {
           setProgress(undefined)
           send({ action: 'clear' })
         }}>キャッシュを削除</button>
-        <button disabled={phase === 'downloading' || phase === 'clearing'} onClick={reset}>推論 Worker を再起動</button>
+        <button disabled={automaticRunning || phase === 'downloading' || phase === 'clearing'} onClick={reset}>推論 Worker を再起動</button>
       </div>
       <label className="diagnostic-input">
         テスト文章（入力上限 {promptLimit} トークン、生成上限 {generationLimit} トークン）

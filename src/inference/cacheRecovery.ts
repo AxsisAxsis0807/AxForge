@@ -2,7 +2,7 @@ import { cachedFile, cacheFilename, discoverRevision, downloadFile, inventoryCac
 import type { Manifest } from './protocol'
 
 export type CacheEntry = { path: string; saved: number; partial: number; expected?: number; verified: boolean }
-export type CacheInventory = { revision: string; files: CacheEntry[]; manifest: 'unavailable' | 'other' | 'present' }
+export type CacheInventory = { revision: string; files: CacheEntry[]; manifest: 'missing' | 'invalid' | 'other' | 'present' }
 export type CacheTransfer = { path: string; loaded: number; total: number; resumeAt: number; completed: number; required: number }
 export type RecoveryAction = 'local' | 'inspect' | 'repair'
 export type RecoveryUpdate =
@@ -29,7 +29,7 @@ async function inventory(revision: string, paths: string[], sizes?: Map<string, 
     const verified = expected !== undefined && saved === expected && await validFile(await cachedFile(revision, path), path, expected)
     return { path, expected, saved, partial, verified }
   }))
-  return { revision, files, manifest: !manifest ? 'unavailable' : manifest.revision === revision ? 'present' : 'other' }
+  return { revision, files, manifest: !manifest ? (stored.has('manifest.json') ? 'invalid' : 'missing') : manifest.revision === revision ? 'present' : 'other' }
 }
 
 export async function recoverCache(action: RecoveryAction, signal: AbortSignal, report: Report, planFiles?: Planner) {
