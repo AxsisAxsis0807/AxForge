@@ -420,3 +420,7 @@ Commit `47b71d37a5256aa236adb0be87cdf9860f1762f7` adds a user-triggered JSON fil
 ## PR #8 continuation — diagnostic duration comparison
 
 Commit `67774578276be5177ed01eeb3a3b19ba5d8b5a9f` adds a comparison of successful current and previous journal durations when check type, backend and revision match. Displays both elapsed durations, signed difference and build identifiers. Input, device conditions and builds are not controlled; this is not a benchmark. No cache or inference changes. Build and device validation pending. No merge.
+
+## PR #8 continuation — retained state measurement
+
+Commit `08051a93630f0b65cfdc52c93e812168e81ef716` records input token count and requested output count before embedding, and records validated continuation-state tensor count, summed buffer bytes, logits bytes and context length after each token. These are logical buffer sizes, not total process RAM or GPU memory. No extra tensor copies or cache writes are introduced. Build and real-device validation pending; no merge.
