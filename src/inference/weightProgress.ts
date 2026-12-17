@@ -1,3 +1,4 @@
+import type { InitializationTrace } from './initializationTrace'
 import type { WeightProgress } from './protocol'
 
 type Interval = [start: number, end: number]
@@ -62,10 +63,18 @@ export function trackWeights(method: WeightProgress['method'], total: number, re
 
 export type WeightReader = ReturnType<typeof trackWeights>['read']
 
-export function observeBlobReads(file: File, path: string, read: WeightReader) {
+export function observeBlobReads(file: Blob, path: string, read?: WeightReader, trace?: InitializationTrace) {
   const slice = file.slice.bind(file)
   file.slice = (start = 0, end = file.size, type?: string) => {
+    trace?.observeMemory()
+    const finish = trace?.start('tensor-range', 'measured', { path, offset: start, bytes: end - start, source: 'blob-stream' })
     const blob = slice(start, end, type)
+    let completed = false
+    const close = (fields: Record<string, string | number>, failed = false) => {
+      if (completed) return
+      completed = true
+      finish?.(fields, failed)
+    }
     const stream = blob.stream.bind(blob)
     blob.stream = () => {
       const body = stream()
@@ -77,13 +86,19 @@ export function observeBlobReads(file: File, path: string, read: WeightReader) {
         let offset = start
         const original = reader.read.bind(reader)
         Object.defineProperty(reader, 'read', { value: async (...args: unknown[]) => {
-          const result: ReadableStreamReadResult<Uint8Array> = await Reflect.apply(original, undefined, args)
-          const length = result.value?.byteLength ?? 0
-          if (length) {
-            read(path, offset, length, blob.size, offset + length === end)
-            offset += length
+          try {
+            const result: ReadableStreamReadResult<Uint8Array> = await Reflect.apply(original, undefined, args)
+            const length = result.value?.byteLength ?? 0
+            if (length) {
+              read?.(path, offset, length, blob.size, offset + length === end)
+              offset += length
+            }
+            if (offset >= end || result.done) close({ readBytes: offset - start }, offset < end)
+            return result
+          } catch (error) {
+            close({ error: String(error).slice(0, 300) }, true)
+            throw error
           }
-          return result
         } })
         return reader
       }

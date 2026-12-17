@@ -21,7 +21,7 @@ const assets = {
 }
 
 const gpuFixture = `
-Object.defineProperty(navigator, 'gpu', { value: { requestAdapter: async () => ({
+Object.defineProperty(navigator, 'gpu', { configurable: true, value: { requestAdapter: async () => ({
   features: new Set(['shader-f16']),
   limits: { maxBufferSize: 2**30, maxStorageBufferBindingSize: 2**30, maxStorageBuffersPerShaderStage: 44 },
   requestDevice: async () => { throw Error('fixture reached GPU after tokenizer'); }
@@ -29,8 +29,15 @@ Object.defineProperty(navigator, 'gpu', { value: { requestAdapter: async () => (
 `
 
 const workerPattern = '**/assets/inference.worker-*.js'
+const autoWorkerPattern = '**/assets/autoDiagnostic.worker-*.js'
+const autoJournalKey = 'axforge-auto-diagnostics-v1'
+const lowChecks = ['webgpu', 'gpu-limits', 'gpu-allocation', 'wasm', 'jspi', 'asyncify', 'opfs',
+  'tensor-range', 'config', 'tokenizer', 'onnx']
+const smallChecks = ['small-a', 'small-b', 'small-c', 'small-d', 'small-e']
+const compared = '小型モデルの記録 5 / 5'
+const expectedProgress = `低負荷検査の記録 ${lowChecks.length} / ${lowChecks.length}`
 
-async function withPage(browser, task, { fixture = '', seed = true, intercept } = {}) {
+async function withPage(browser, task, { fixture = '', seed = true, intercept, autoFixture, modelAssets = assets } = {}) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
   try {
     const requests = []
@@ -43,6 +50,12 @@ async function withPage(browser, task, { fixture = '', seed = true, intercept } 
       const snippet = intercept?.() ?? fixture
       await route.fulfill({ response, body: gpuFixture + snippet + '\n' + await response.text() })
     })
+    if (autoFixture) {
+      await context.route(autoWorkerPattern, async (route) => {
+        const response = await route.fetch()
+        await route.fulfill({ response, body: (typeof autoFixture === 'function' ? autoFixture() : autoFixture) + '\n' + await response.text() })
+      })
+    }
     const page = await context.newPage()
     page.setDefaultTimeout(10_000)
     await page.goto(base)
@@ -52,20 +65,21 @@ async function withPage(browser, task, { fixture = '', seed = true, intercept } 
         async function write(name, text) {
           const handle = await directory.getFileHandle(name, { create: true })
           const writer = await handle.createWritable()
-          await writer.write(text)
+          await writer.write(typeof text === 'string' ? text : Uint8Array.from(text))
           await writer.close()
         }
         const files = {}
         for (const [path, text] of Object.entries(assets)) {
-          files[path] = new TextEncoder().encode(text).length
+          files[path] = typeof text === 'string' ? new TextEncoder().encode(text).length : text.length
           await write(revision + '-' + path.replace('/', '~'), text)
         }
         await write('manifest.json', JSON.stringify({ revision, files }))
-      }, { assets, cacheName, revision })
+      }, { assets: modelAssets, cacheName, revision })
     }
     await task({ page, context })
     assert.deepEqual(requests, [])
   } finally {
+    await context.unrouteAll({ behavior: 'wait' })
     await context.close()
   }
 }
@@ -100,6 +114,404 @@ FileSystemFileHandle.prototype.getFile = function() {
   return originalGetFile.call(this);
 };
 `
+
+async function openAutoDiagnostics(page) {
+  const dialog = await openDiagnostics(page)
+  await dialog.getByRole('button', { name: '自動診断モード', exact: true }).click()
+  return dialog.getByRole('region', { name: '自動診断モード' })
+}
+
+function journal(page) {
+  return page.evaluate((key) => JSON.parse(localStorage.getItem(key)), autoJournalKey)
+}
+
+async function deselectSmall(panel) {
+  for (const box of await panel.getByRole('group', { name: '小型モデルの比較設定' }).getByRole('checkbox').all()) {
+    await box.uncheck()
+  }
+}
+
+async function openFull(panel) {
+  await panel.getByText('実 4B の検査を選択', { exact: true }).click()
+}
+
+async function automaticDiagnostics(browser) {
+  const stallFull = `
+    addEventListener('message', (event) => {
+      if (event.data.command?.action !== 'load') return;
+      event.stopImmediatePropagation();
+      const { id } = event.data;
+      postMessage({ type: 'stage', id, at: Date.now(), stage: 'onnx' });
+      postMessage({ type: 'initialization-trace', id, trace: {
+        lastStarted: { stage: 'session-create', at: Date.now(), source: 'measured' },
+        stages: {}, unavailable: []
+      } });
+      postMessage({ type: 'weights', id, progress: {
+        method: 'whole', total: 16, unique: 8, cumulative: 12, ranges: 2, maxBuffer: 4
+      } });
+    });
+  `
+  await withPage(browser, async ({ page, context }) => {
+    // Capture the UI's clipboard output without browser-specific permission grants.
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        writeText: async (text) => { window.copiedDiagnosticReport = text },
+      } })
+    })
+    const workers = []
+    page.on('worker', (worker) => workers.push(worker.url()))
+    let panel = await openAutoDiagnostics(page)
+    await openFull(panel)
+    const full = panel.getByRole('button', { name: '実 4B 初期化（標準）を開始' })
+    assert.equal(await full.isEnabled(), false)
+    await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
+    await panel.getByText(expectedProgress, { exact: true }).waitFor({ timeout: 60_000 })
+    await panel.getByText(compared).waitFor({ timeout: 60_000 })
+    const before = await journal(page)
+    assert.deepEqual(before.entries.map(({ check }) => check), [...lowChecks, ...smallChecks])
+    assert.equal(workers.filter((url) => url.includes('/autoDiagnostic.worker-')).length, lowChecks.length + smallChecks.length)
+    if (process.env.TEST_SOFTWARE_WEBGPU) {
+      for (const [index, check] of smallChecks.entries()) {
+        const entry = before.entries.find((item) => item.check === check)
+        assert.equal(entry.outcome, 'success', JSON.stringify(entry))
+        assert.equal(entry.samples.at(-1).values.output, 5)
+        const weights = entry.samples.find((sample) => sample.stage === '外部重みの読み込み').values
+        const expectedBytes = [8, 4, 8, 4, 4][index]
+        assert.equal(weights.unique, expectedBytes)
+        assert(weights.cumulative >= expectedBytes && weights.cumulative % expectedBytes === 0)
+        assert.equal(weights.method, ['whole', 'sync', 'whole', 'blob', 'sync'][index])
+      }
+      const sandbox = await page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory()
+        const directory = await root.getDirectoryHandle('axforge-diagnostic-fixture-v1')
+        return Array.fromAsync(directory.keys())
+      })
+      assert.deepEqual(sandbox, [])
+    }
+    const table = panel.getByRole('region', { name: '小型モデルの比較', exact: true })
+    assert(await table.evaluate((element) => element.scrollWidth > element.clientWidth && element.clientWidth <= innerWidth))
+    const traceFor = (check) => before.entries.find((entry) => entry.check === check)
+      .samples.filter((sample) => sample.stage === 'ONNX 初期化の詳細計測')
+    const snapshots = traceFor('asyncify')
+    assert.equal(snapshots.length, 1)
+    const trace = snapshots[0].values.trace
+    assert(trace.stages['wasm-instantiate'].count > 0)
+    assert(trace.stages['wasm-acquire'].count > 0)
+    assert(trace.memory.currentBytes > 0)
+    assert(trace.stages['session-create'].lastFinish.at >= trace.stages['session-create'].lastStart.at)
+    assert(trace.stages['initialization-release'].count > 0)
+    assert.equal(traceFor('tensor-range')[0].values.trace.stages['tensor-range'].maxBytes, 4)
+    assert.equal(traceFor('tensor-range')[0].values.trace.stages['tensor-range'].lastFinish.fields.offset, 4)
+    assert(JSON.stringify(trace).length < 20_000)
+    for (const check of ['wasm', 'asyncify', 'opfs', 'tensor-range', 'config', 'tokenizer']) {
+      const entry = before.entries.find((item) => item.check === check)
+      assert.equal(entry.outcome, 'success', JSON.stringify(entry))
+      assert(entry.samples.length >= 2)
+    }
+    if (process.env.TEST_SOFTWARE_WEBGPU) {
+      const gpu = traceFor('gpu-allocation')[0].values.trace.gpu
+      assert.equal(gpu.maxRequestedBytes, 4)
+      assert.equal(gpu.queueWriteBytes, 4)
+      assert.equal(gpu.submittedStagingCopyBytes, 4)
+      assert.equal(gpu.peakBytesWithoutObservedDestroy, 8)
+      assert.equal(gpu.bytesWithoutObservedDestroy, 0)
+      for (const check of ['jspi', 'onnx']) {
+        const entry = before.entries.find((item) => item.check === check)
+        assert.equal(entry.outcome, 'success', JSON.stringify(entry))
+        assert.equal(entry.samples.at(-1).values.output, 5)
+      }
+    }
+    assert(before.entries.every((entry) => entry.finishedAt >= entry.startedAt))
+    await full.click()
+    await page.waitForFunction((key) => JSON.parse(localStorage.getItem(key))
+      ?.entries.at(-1)?.samples.some((sample) => sample.values?.cumulative === 12), autoJournalKey)
+    const active = (await journal(page)).entries.at(-1)
+    assert.equal(active.outcome, undefined)
+
+    // A second tab can see live records but cannot run competing diagnostics.
+    const other = await context.newPage()
+    await other.goto(base)
+    const otherPanel = await openAutoDiagnostics(other)
+    await otherPanel.getByText(/別のタブで実行中/).waitFor()
+    assert.equal(await otherPanel.getByRole('button', { name: '低負荷検査を新規実行' }).isEnabled(), false)
+
+    // Discard the running page without using the app's interruption action.
+    await page.close()
+    await other.reload()
+    panel = await openAutoDiagnostics(other)
+    await panel.getByText('実 4B A · 標準 · 完了記録なし（原因不明）', { exact: true }).waitFor()
+    await openFull(panel)
+    assert.equal(await panel.getByRole('button', { name: '実 4B 初期化（標準）を開始' }).isEnabled(), false)
+    assert.equal(await panel.getByRole('button', { name: '実 4B 初期化（OPFS 範囲読み込み）を開始' }).isEnabled(), true)
+    await panel.getByRole('button', { name: '自動診断結果をコピー' }).click()
+    const report = await other.evaluate(() => JSON.parse(window.copiedDiagnosticReport))
+    const recovered = report.entries.at(-1)
+    assert.equal(report.lastStarted, '4b-standard')
+    assert.equal(report.lastFinished, 'small-e')
+    assert.equal(report.ramUsage, '計測不能')
+    assert.equal(recovered.outcome, 'missing')
+    assert.equal(recovered.finishedAt, undefined)
+    assert.deepEqual(recovered.samples, active.samples)
+    assert.equal(recovered.samples.find((sample) => sample.values?.trace).values.trace.lastStarted.stage, 'session-create')
+    assert.equal((await journal(other)).entries.length, lowChecks.length + smallChecks.length + 1)
+    assert.equal(report.comparison.findings.full[0].confidence, '不明')
+    await assertCache(other)
+  }, { fixture: stallFull, autoFixture: process.env.TEST_SOFTWARE_WEBGPU ? undefined : `
+    addEventListener('message', (event) => {
+      if (!event.data.startsWith('small-')) return;
+      event.stopImmediatePropagation();
+      postMessage({ result: { outcome: 'success' } });
+    });
+  ` })
+
+  await withPage(browser, async ({ page }) => {
+    const panel = await openAutoDiagnostics(page)
+    await deselectSmall(panel)
+    await page.clock.install()
+    await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
+    await panel.getByText(/実行中 WebGPU/).waitFor()
+    await page.clock.runFor(91_000)
+    await panel.getByText('WebGPU · タイムアウト', { exact: true }).waitFor()
+    await panel.getByText(/実行中 WASM/).waitFor()
+    await panel.getByRole('button', { name: '自動診断を中断' }).click()
+    await panel.getByText('WASM · 中断', { exact: true }).waitFor()
+    await page.reload()
+    const restored = await openAutoDiagnostics(page)
+    await restored.getByText(`低負荷検査の記録 4 / ${lowChecks.length}`, { exact: true }).waitFor()
+    assert.equal((await journal(page)).entries.length, 4)
+    assert.equal(await restored.getByRole('group', { name: '小型モデルの比較設定' })
+      .getByRole('checkbox', { checked: true }).count(), 0)
+    await restored.getByRole('button', { name: '未実行の低負荷検査を再開' }).click()
+    await restored.getByText(expectedProgress, { exact: true }).waitFor()
+    const entries = (await journal(page)).entries
+    assert.deepEqual(entries.map(({ outcome }) => outcome), [
+      'timeout', 'success', 'success', 'interrupted', 'unmeasurable', 'failed', 'success', 'success', 'success', 'success', 'success',
+    ])
+    await assertCache(page)
+  }, { autoFixture: `
+    addEventListener('message', (event) => {
+      event.stopImmediatePropagation();
+      const check = event.data;
+      if (check === 'webgpu' || check === 'wasm') return;
+      const outcome = check === 'jspi' ? 'unmeasurable' : check === 'asyncify' ? 'failed' : 'success';
+      postMessage({ result: { outcome } });
+    });
+  ` })
+
+  await withPage(browser, async ({ page }) => {
+    await page.evaluate((key) => {
+      const at = Date.now()
+      function entry(check, outcome, backend, phase) {
+        return {
+          check, outcome, build: 'comparison fixture', round: 2, instrumentation: 3, startedAt: at, elapsedMs: 12,
+          samples: [
+            { at, stage: 'キャッシュの確認', values: { revision: 'fixture' } },
+            { at, stage: 'WASM ランタイムの選択', values: { backend } },
+            { at, stage: '初期化工程の例', values: { phase } },
+          ],
+        }
+      }
+      localStorage.setItem(key, JSON.stringify({ version: 1, round: 2, entries: [
+        entry('4b-standard', 'failed', 'Asyncify', 'onnx'), entry('4b-opfs', 'success', 'Asyncify', 'complete'),
+        entry('4b-no-folding', 'success', 'Asyncify', 'complete'), entry('4b-ultra', 'timeout', 'JSPI', 'onnx'),
+        entry('4b-ultra-asyncify', 'success', 'Asyncify', 'complete'),
+      ] }))
+    }, autoJournalKey)
+    const panel = await openAutoDiagnostics(page)
+    await panel.getByText(/複数モードの共通到達工程.*A・D.*onnx/).waitFor()
+    await panel.getByText(/一括読み込みと範囲読み込みの差（示唆）/).waitFor()
+    await panel.getByText(/Constant Folding 設定の差（示唆）/).waitFor()
+    await panel.getByText(/JSPI Blob と Asyncify 同期 OPFS の経路差（示唆）/).waitFor()
+  })
+
+  if (!process.env.TEST_SOFTWARE_WEBGPU) return
+  let injectGpuLoss = false
+  await withPage(browser, async ({ page }) => {
+    const panel = await openAutoDiagnostics(page)
+    await deselectSmall(panel)
+    await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
+    await panel.getByText(expectedProgress, { exact: true }).waitFor({ timeout: 60_000 })
+    const entries = (await journal(page)).entries
+    const results = Object.fromEntries(entries.map((entry) => [entry.check, entry.samples.at(-1)?.values?.failureKind]))
+    assert.equal(results.webgpu, 'webgpu-unavailable')
+    assert.equal(results['gpu-limits'], 'gpu-buffer-limit')
+    assert.equal(results['gpu-allocation'], 'allocation-failed', JSON.stringify(entries.find(({ check }) => check === 'gpu-allocation')))
+    assert.equal(results.wasm, 'wasm-initialization')
+    assert.equal(results.jspi, 'jspi-unavailable')
+    assert.equal(results.opfs, 'opfs-read')
+    assert.equal(results['tensor-range'], 'tensor-range-probe-failed')
+    assert.equal(results.onnx, 'onnx-incompatible')
+    assert.match(entries.find(({ check }) => check === 'onnx').detail, /XXX/)
+    await assertCache(page)
+    injectGpuLoss = true
+    await panel.getByRole('button', { name: '低負荷検査を新規実行' }).click()
+    await page.waitForFunction((key) => JSON.parse(localStorage.getItem(key)).round === 2, autoJournalKey)
+    await panel.getByText(expectedProgress, { exact: true }).waitFor({ timeout: 60_000 })
+    const loss = (await journal(page)).entries.findLast(({ check }) => check === 'gpu-allocation')
+    assert.equal(loss.samples.at(-1).values.failureKind, 'gpu-device-lost')
+    const archived = await page.evaluate(() => JSON.parse(localStorage.getItem('axforge-auto-diagnostics-history-v1')))
+    assert.equal(archived.find(({ check }) => check === 'gpu-allocation').samples.at(-1).values.failureKind, 'allocation-failed')
+  }, { autoFixture: () => `
+    let activeProbe;
+    addEventListener('message', ({data}) => { activeProbe = data; });
+    const originalInstantiate = WebAssembly.instantiate;
+    WebAssembly.instantiate = (...args) => activeProbe === 'wasm'
+      ? Promise.reject(new WebAssembly.CompileError('injected compile failure')) : originalInstantiate(...args);
+    Object.defineProperty(WebAssembly, 'Suspending', { value: undefined });
+    const read = FileSystemSyncAccessHandle.prototype.read;
+    FileSystemSyncAccessHandle.prototype.read = function (...args) {
+      if (activeProbe === 'opfs') throw Error('injected OPFS read failure');
+      return read.apply(this, args);
+    };
+    const decode = atob;
+    globalThis.atob = (value) => {
+      const decoded = decode(value);
+      if (activeProbe === 'onnx' && value.startsWith('CAg6hAEKDgoBeAoBdxIBeSIDQWRk')) return decoded.replace('Add', 'XXX');
+      if (activeProbe === 'tensor-range' && value.startsWith('CAg6hAEKDgoBeAoBdxIBeSIDQWRk')) return decoded.replace('length\x12\x014', 'length\x12\x018');
+      return decoded;
+    };
+    const nativeGpu = navigator.gpu;
+    Object.defineProperty(navigator, 'gpu', { get() {
+      if (activeProbe === 'webgpu') return undefined;
+      if (activeProbe === 'gpu-limits') return { requestAdapter: async () => ({ limits: {
+        maxBufferSize: 16, maxStorageBufferBindingSize: 16, maxStorageBuffersPerShaderStage: 1
+      } }) };
+      if (activeProbe === 'gpu-allocation') return { requestAdapter: async () => ({
+        requestDevice: async () => ({
+          queue: { writeBuffer() {} }, createBuffer: ({size}) => ({ size, destroy() {} }),
+          addEventListener() {}, removeEventListener() {},
+          lost: ${injectGpuLoss ? "Promise.resolve({ reason: 'unknown', message: 'injected GPU loss' })" : 'new Promise(() => {})'},
+          destroy() {}, pushErrorScope() {},
+          popErrorScope: () => ${injectGpuLoss ? 'new Promise(() => {})' : "Promise.resolve({ message: 'injected GPUOutOfMemoryError' })"}
+        })
+      }) };
+      return nativeGpu;
+    } });
+  ` })
+
+}
+
+// Minimal ONNX protobuf encoding for the regression-only FP32 generation fixtures.
+function varint(value) {
+  const bytes = []
+  while (value >= 128) {
+    bytes.push((value & 127) | 128)
+    value >>>= 7
+  }
+  return Buffer.from([...bytes, value])
+}
+function field(tag, value) {
+  if (typeof value === 'number') return Buffer.concat([varint(tag * 8), varint(value)])
+  const payload = Buffer.from(value)
+  return Buffer.concat([varint(tag * 8 + 2), varint(payload.length), payload])
+}
+const message = (...fields) => Buffer.concat(fields)
+
+function generationGraph(shard, input, inputType, inputShape, output, outputShape) {
+  const info = (name, type, shape) => message(
+    field(1, name),
+    field(2, field(1, message(field(1, type), field(2,
+      message(...shape.map((dim) => field(1, field(typeof dim === 'number' ? 1 : 2, dim)))),
+    )))),
+  )
+  const length = outputShape.reduce((size, dim) => size * dim, 4)
+  const initializer = message(
+    ...outputShape.map((dim) => field(1, dim)), field(2, 1), field(8, 'w'),
+    ...Object.entries({ location: shard, offset: '4', length: String(length) })
+      .map(([key, value]) => field(13, message(field(1, key), field(2, value)))),
+    field(14, 1),
+  )
+  const graph = message(
+    field(1, message(field(1, 'w'), field(2, output), field(4, 'Identity'))),
+    field(2, 'axforge-generation-fixture'), field(5, initializer),
+    field(11, info(input, inputType, inputShape)), field(12, info(output, 1, outputShape)),
+  )
+  return Array.from(message(field(1, 8), field(7, graph), field(8, field(2, 13))))
+}
+
+async function smallSessionsThroughAxForge(browser) {
+  const config = JSON.parse(assets['config.json'])
+  config.text_config.layer_types = ['full_attention']
+  config.vision_config = { spatial_merge_size: 2 }
+  config['transformers.js_config'] = { use_external_data_format: true }
+  const modelAssets = {
+    ...assets, 'config.json': JSON.stringify(config),
+    'generation_config.json': JSON.stringify({ eos_token_id: 0, pad_token_id: 0, bos_token_id: 0 }),
+  }
+  const embedding = 'embed_tokens_q4f16.onnx'
+  const decoder = 'decoder_model_merged_q4f16.onnx'
+  modelAssets['onnx/' + embedding] = generationGraph(embedding + '_data', 'input_ids', 7, ['batch', 'sequence'], 'inputs_embeds', [1, 1, 1])
+  modelAssets['onnx/' + decoder] = generationGraph(decoder + '_data', 'inputs_embeds', 1, ['batch', 'sequence', 1], 'logits', [1, 1, 2])
+  modelAssets['onnx/' + embedding + '_data'] = [0, 0, 0, 0, 0, 0, 0, 64]
+  modelAssets['onnx/' + decoder + '_data'] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64]
+  await withPage(browser, async ({ page }) => {
+    const dialog = await openDiagnostics(page)
+    const mode = dialog.getByRole('combobox', { name: /初期化設定/ })
+    const release = dialog.getByRole('button', { name: 'モデルを解放' })
+    for (const path of ['standard', 'opfs', 'no-folding', 'ultra-low-memory']) {
+      await mode.selectOption(path)
+      await load(dialog).click()
+      await page.waitForFunction(() => Array.from(document.querySelectorAll('dialog button'))
+        .some((button) => button.textContent === 'モデルを解放' && !button.disabled) ||
+        document.querySelector('dialog .diagnostic-error'))
+      assert.equal(await dialog.locator('.diagnostic-error').count(), 0, await dialog.locator('.diagnostic-error').allTextContents())
+      await release.click()
+    }
+    await page.evaluate((key) => {
+      localStorage.setItem(key, JSON.stringify({ version: 1, entries: [
+        { check: '4b-standard', build: 'Part 1', startedAt: Date.now(), samples: [], elapsedMs: 100 },
+      ] }))
+    }, autoJournalKey)
+    await dialog.getByRole('button', { name: '自動診断モード', exact: true }).click()
+    const panel = dialog.getByRole('region', { name: '自動診断モード' })
+    await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
+    await panel.getByText(expectedProgress, { exact: true }).waitFor({ timeout: 60_000 })
+    await panel.getByText(compared).waitFor({ timeout: 60_000 })
+    await openFull(panel)
+    const standard = panel.getByRole('button', { name: '実 4B 初期化（標準）を開始' })
+    assert.equal(await standard.isEnabled(), false)
+    await panel.getByRole('checkbox', { name: /A の前回に完了記録がない/ }).check()
+    const modes = ['標準', 'OPFS 範囲読み込み', 'Constant Folding 無効', '超低メモリ・JSPI', '超低メモリ・Asyncify']
+    for (const [index, name] of modes.entries()) {
+      await panel.getByRole('button', { name: `実 4B 初期化（${name}）を開始` }).click()
+      const check = ['4b-standard', '4b-opfs', '4b-no-folding', '4b-ultra', '4b-ultra-asyncify'][index]
+      await page.waitForFunction(({ key, name }) => {
+        const current = JSON.parse(localStorage.getItem(key))?.entries.at(-1)
+        return current?.check === name && current.instrumentation === 3 && Boolean(current.outcome)
+      }, { key: autoJournalKey, name: check })
+      const entry = (await journal(page)).entries.at(-1)
+      assert.equal(entry.outcome, 'success', JSON.stringify(entry).slice(-1000))
+      const trace = entry.samples.find((sample) => sample.values?.trace).values.trace
+      assert.equal(trace.stages['session-create'].count, index === 3 ? 3 : 2)
+      assert.equal(trace.stages['graph-read'].count, 2)
+      if ([1, 3, 4].includes(index)) assert.equal(trace.stages['tensor-range'].maxBytes, 8)
+      else assert.equal(trace.stages['external-read'].count, 2)
+      const generation = entry.samples.find((sample) => sample.stage === '生成の計測値').values
+      assert.equal(generation.tokens, 64)
+      assert(generation.firstTokenMs > 0)
+      assert(generation.tokensPerSecond > 0)
+      assert(entry.samples.some((sample) => sample.stage === 'モデルセッション解放完了'))
+      assert.equal(await page.evaluate(async () => (await navigator.locks.query()).held
+        .some((lock) => lock.name === 'axforge-qwen35-4b-session' || lock.name === 'axforge-qwen35-4b')), false)
+    }
+    const old = (await journal(page)).entries.find((entry) => entry.build === 'Part 1')
+    assert.equal(old.outcome, 'missing')
+  }, { modelAssets, fixture: `
+    const gpu = Object.getOwnPropertyDescriptor(WorkerNavigator.prototype, 'gpu').get.call(navigator);
+    Object.defineProperty(navigator, 'gpu', { value: {
+      async requestAdapter(options) {
+        const adapter = await gpu.requestAdapter(options);
+        return {
+          features: new Set([...adapter.features, 'shader-f16']),
+          limits: adapter.limits,
+          requestDevice: (options) => adapter.requestDevice({
+            ...options, requiredFeatures: options.requiredFeatures.filter((name) => name !== 'shader-f16')
+          })
+        };
+      }
+    } });
+  ` })
+}
 
 async function run(browser) {
   await withPage(browser, async ({ page }) => {
@@ -371,6 +783,10 @@ async function run(browser) {
 
   await withPage(browser, async ({ page }) => {
     const text = page.getByRole('textbox', { name: 'メッセージ' })
+    await text.fill('Part 3 チャット回帰')
+    await page.getByRole('button', { name: '送信', exact: true }).click()
+    await page.locator('.user-message').getByText('Part 3 チャット回帰', { exact: true }).waitFor()
+    assert.equal(await page.locator('.message:not(.user-message)').count(), 0)
     await text.focus()
     assert(await text.evaluate((element) => parseFloat(getComputedStyle(element).fontSize) >= 16))
     await page.evaluate(() => {
@@ -400,15 +816,29 @@ async function run(browser) {
 
 async function main() {
   const useWebKit = process.env.TEST_BROWSER === 'webkit'
-  const browser = await (useWebKit ? webkit.launch() : chromium.launch({
+  const softwareGpu = !useWebKit && process.env.TEST_SOFTWARE_WEBGPU
+  const launchChromium = (args = []) => chromium.launch({
     executablePath: process.env.CHROMIUM_PATH,
-    args: ['--no-sandbox'],
-  }))
+    args: ['--no-sandbox', ...args],
+  })
+  if (softwareGpu) {
+    const gpuBrowser = await launchChromium([
+      '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface',
+    ])
+    try {
+      await automaticDiagnostics(gpuBrowser)
+      await smallSessionsThroughAxForge(gpuBrowser)
+    } finally {
+      await gpuBrowser.close()
+    }
+  }
+  const browser = await (useWebKit ? webkit.launch() : launchChromium())
   try {
+    if (!softwareGpu) await automaticDiagnostics(browser)
     await run(browser)
-    console.log(`${useWebKit ? 'WebKit' : 'Chromium'} inference initialization regression passed`)
   } finally {
     await browser.close()
   }
+  console.log(`${useWebKit ? 'WebKit' : 'Chromium'} inference initialization regression passed`)
 }
 main().catch((error) => { console.error(error); process.exitCode = 1 })

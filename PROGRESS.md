@@ -271,3 +271,136 @@ A/C の最大値は観測できた単一のシャード応答バッファ、B �
 2. Safari を前面に保ち、「超低メモリ」を選ぶ。待機は 30 分を基準に必要に応じて 60 分に変更する。「モデルを読み込む」を押し、実バックエンド、読み込み方式、最終進捗時刻、累積と重複除外量、最大観測バッファ、工程を記録する。進捗が確認できず中断する場合は「モデル読み込みを中断」を使う。
 3. 初期化に成功したら同一の短いプロンプトで生成し、結果、初期化時間、最初の生成トークンまでの時間、生成速度を診断からコピーする。モデルを解放し、同じキャッシュのまま標準、OPFS 範囲読み込み、Constant Folding 無効と比較する。
 4. ページが強制終了した場合は、次の初期化を始める前に同じ URL を開いて前回の診断をコピーする。端末の解析ログを取得できる場合は時刻を突き合わせる。ブラウザの進捗記録だけでメモリ不足や Jetsam と判定しない。
+
+# 自動診断基盤 Part 1/3
+
+起点は PR #6 をマージした `main` の `3aa30d6`。作業ブランチは `feat/automatic-diagnostics`。Part 2・3 は同じ Draft PR に追加する。
+
+## 修正前後の処理
+
+- 修正前は、推論検証画面で利用者がキャッシュ検査・初期化を手動で操作し、実モデルの初期化工程と読み込み計測を既存のログに保存していた。WASM・JSPI・Asyncify などの個別結果をまとめて取得する操作はなかった。
+- 修正後は、自動診断モードで WebGPU、WASM、JSPI、Asyncify、OPFS、モデル設定、トークナイザー、ONNX を順に検査する。各項目に新しい Dedicated Worker を使い、完了・中断・タイムアウト時に終了する。JSPI と Asyncify は小型 Add を WASM EP で実行し、ONNX 項目は同じ Add を WebGPU EP 指定で実行する。OPFS は既存キャッシュのファイルサイズと `config.json` の冒頭 4 バイトを確認する。設定とトークナイザーは同じ固定モデル・キャッシュから別々に読み込む。
+- 標準・超低メモリの実 4B 初期化は、低負荷検査の結果が揃った後、それぞれのボタンで明示的に開始する。既存 Worker のキャッシュ検査・排他ロック・初期化を使用し、ステージ、選択ランタイム、外部重み計測などを受け取る。終了時は診断用 Worker を破棄する。自動診断の時間上限は項目全体で低負荷 90 秒、標準 15 分、超低メモリ 30 分。手動検証の前面待機と工程別の上限は従来どおり。
+- 開始前、実行中の工程・計測イベントと約 2 秒ごとの経過時間、終了時に、オリジンの `localStorage` に自動診断専用の記録を保存する。外部重みの連続更新は最新値を保持する。再表示時は最後に開始した検査、最後に完了を記録した検査、保存済みの時刻と測定値を復元する。成功、失敗、タイムアウト、中断、完了記録なし（原因不明）、計測不能を区別する。RAM 使用量は計測不能と表示する。
+- 再表示で診断を実行することはなく、再開ボタンは低負荷の未実行項目だけを実行する。Part 1 の自動診断では実 4B の各モードを一度ずつ開始でき、完了記録のない項目も自動再試行の対象から外れる。低負荷の新規実行は低負荷結果を更新し、実 4B の記録を保持する。Web Locks で複数タブの自動診断を直列化する。結果は一括でコピーできる。
+- 診断は既存 OPFS を読み取り、モデルの自動取得・再取得や削除を呼び出さない。ブラウザ終了の直前に Worker から受信できなかったイベントや、ブラウザがディスクへ反映する前の書き込みは失われる場合がある。
+
+## 変更ファイル
+
+| ファイル | 内容 |
+| --- | --- |
+| `src/inference/Diagnostics.tsx` / `AutoDiagnostics.tsx` | モードの切り替え、進捗・復元結果、明示的な実行と中断、結果のコピー |
+| `src/inference/autoDiagnosticLog.ts` | 検査・結果の型、永続記録、完了記録のない項目の復元 |
+| `src/inference/runAutoDiagnostic.ts` / `autoDiagnostic.worker.ts` | 項目ごとの Worker と制限時間、低負荷検査、実 4B の既存 Worker との接続 |
+| `src/inference/engine.ts` / `ortRuntime.ts` | モデル設定とトークナイザーの既存処理、小型 Add 検査の共用 |
+| `tests/inference-initialization.cjs` | 既存回帰と同じ配布ビルドでの自動診断・復元の検証 |
+
+## 検証結果
+
+- `npm run typecheck`、`npm run build -- --base=/AxForge/`、`git diff --check` が成功。Vite の 500 kB 超チャンク警告が出た。Cloud で Node 版 ORT の NuGet 解決が失敗したため、ブラウザ向け検証の依存関係は `npm ci --ignore-scripts` で導入した。
+- Chromium 156 の既存回帰テストが成功。手動の初期化設定、キャッシュ保持、Worker の異常応答と再起動、前面待機、進捗と計測、初期化ログ復元、モバイルのビューポートを確認した。
+- 同じ Chromium で自動診断の 8 項目の実行順、最小 WASM、Asyncify の小型 Add、OPFS の同期読み取り、モデル設定、トークナイザーを確認した。`TEST_SOFTWARE_WEBGPU=1` で再実行し、JSPI とソフトウェア WebGPU 指定の小型 Add がいずれも期待値 5 を返した。標準 4B 相当の停止をフィクスチャで模擬し、Worker の完了を待たずページを閉じた後、最後の開始・完了項目、外部重みの測定値、完了記録なしの結果と一括コピーを確認した。別タブでの重複開始、再表示時の自動実行、モデルのネットワーク取得が発生しないことと、OPFS フィクスチャの保持を確認した。中断とタイムアウトは別の状態として保存され、明示的な再開では未実行の項目だけを実行した。
+
+## 未検証と Part 2 への引き継ぎ
+
+- iPhone 16e / Safari、実 2.63 GiB キャッシュでの標準・超低メモリの初期化と生成、OS による実際の強制終了、端末 RAM・GPU メモリは未検証。Playwright WebKit は配布先が HTTP 403 を返し、この環境では実行できなかった。
+- Part 2 では iPhone の同じオリジンで低負荷結果を採取し、必要に応じて実 4B の各モードを明示実行する。最後の到達工程、最後の読取量、実ランタイム、経過時間を照らし合わせ、取得可能なら端末の解析ログと時刻を突合する。低負荷検査で通った経路と実 4B の SDK 内部工程の差を基に、ONNX グラフ・外部重み・セッション生成のさらに細かい観測点を検討する。Part 1 の保存形式はバージョン 1。
+
+# 自動診断基盤 Part 2/3 — ONNX 初期化の詳細計測
+
+[Draft PR #7](https://github.com/AxsisAxsis0807/AxForge/pull/7) の `feat/automatic-diagnostics` を継続した。起点は Part 1 の `27dc8af`。
+
+## 修正前後と計測境界
+
+修正前は、実 4B の自動診断で ONNX をまとめて一工程とし、既存の外部重み読取量と初期化時間を保存していた。修正後は、自動診断でだけ詳細計測を取り付ける。各観測を、開始・終了時刻、回数、失敗数、最大サイズ、最後の開始と終了で集約し、Part 1 の永続記録と一括コピーに含める。終了側に対応する開始時刻も保存するため、並行するグラフ取得の境界を区別できる。詳細スナップショットは項目ごとに最新の一件を保存する。既存の手動モードは詳細フックを取り付けず、タイムアウトと初期化設定を維持する。
+
+固定 npm 版の `__commit.txt` は `8d85527a010e294a26b274749f74294b2a32cec5`。配布物と同梱 JavaScript/TypeScript、同一コミットの C++ と WASM 用 JavaScript、Transformers.js 4.3.2 の `ensureWasmLoaded`、`createInferenceSession`、`getModelFile` を照合した。
+
+| 区間 | 固定版の処理と記録内容 |
+| --- | --- |
+| WASM の取得・初期化 | SDK の `ensureWasmLoaded` は MJS・WASM の事前取得を試み、ORT の `wasm-factory` は提供されたバイナリまたは URL で実体化する。ORT JS の import、対象 URL の fetch 応答まで、利用できる Resource Timing、`WebAssembly.instantiate/instantiateStreaming` の実時間を記録。ストリーミングの取得・コンパイルの重なりと `_OrtInit` 単体の時間は計測不能。 |
+| WASM 線形メモリ | 実体化時の公開 exports/imports から `WebAssembly.Memory` に到達できた場合、初回、直前、現在、最大の `buffer.byteLength` を記録。セッションとテンソル要求の境界、実 4B では約 1 秒ごとにも観測する。増加回数はサンプル間で確認した変化の数。内部 `memory.grow` の個別時刻・メモリ確保の原因・物理 RAM は計測不能。 |
+| ONNX グラフの取得・展開・解析 | OPFS のファイル参照と SDK が既存の `Response.arrayBuffer()` で取得したグラフの時刻・パス・バイト数を記録。ORT の `copyFromExternalBuffer` は必要時に `_malloc` と `HEAPU8.set` を行い、その後のネイティブセッション作成で解析する。WASM 内コピーと解析の時刻、各内部一時バッファは計測不能。 |
+| 外部重みとテンソル範囲 | 標準は OPFS 参照と SDK の全体読取、同期 OPFS と JSPI Blob は個々の観測範囲の開始・終了、ファイル、offset、長さ、最大要求範囲を記録。同期経路は scratch の確保サイズ・失敗、再利用時の容量も記録。Blob の内部 scratch とテンソル名は計測不能。標準の全体読取量はテンソル範囲と区別する。 |
+| GPU バッファ・一時バッファ・転送 | 固定版 `webgpuUploadExternalBuffer` は要求範囲を 16 バイトに整列し、書込み用 mapped staging にコピーし、`copyBufferToBuffer → submit → destroy` を呼ぶ。公開 API で createBuffer の要求サイズ、mapped range、観測した staging コピーの submit 要求量、`writeBuffer` の要求量、destroy 呼出しを記録。作成要求と明示 destroy の差分で同時バッファ件数・容量とそのピークを推定する。CPU コピー単体、GPU 実転送完了時刻、物理使用量・解放時刻、観測外の割り当ては計測不能。 |
+| CPU 初期化子、演算、グラフ最適化、Constant Folding | C++ セッション初期化と `ConstantFolding::ApplyImpl` の処理。公開 API は各処理の開始・終了、テンソル名、最後の演算を露出しないため計測不能。セッション作成へ渡したグラフ最適化設定・無効化指定を記録。設定値と実際に適用された最適化は別。 |
+| セッション確立と解放 | `InferenceSession.create` の開始・終了・失敗を実測。内部の `_OrtCreateSession` は C++ の `CreateSessionFromArray` につながり、JS の `finally` はモデル入力・設定の解放と外部データのアンマウントを行う。これら個別の時刻は計測不能。AxForge の同期ハンドル・scratch 参照の解放、小型検査の `session.release`、観測対象 GPU バッファの destroy は別途記録。 |
+
+[SDK の ORT バックエンド](https://github.com/huggingface/transformers.js/blob/4.3.2/packages/transformers/src/backends/onnx.js) · [ORT の WASM ファクトリー](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/wasm-factory.ts) · [ORT のセッション実装](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/wasm-core-impl.ts) · [外部データローダー](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/framework/external_data_loader.cc) · [GPU 転送](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/wasm/post-webgpu.js) · [C API ブリッジ](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/wasm/api.cc) · [Constant Folding](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/optimizer/constant_folding.cc)
+
+## 互換性・追加負荷
+
+- 公開 ORT API は `InferenceSession.create` の境界で観測し、Resource Timing、WebAssembly、WebGPU の公開ブラウザ API を利用する。ブラウザメソッドの一時的なラップは明示操作で起動した Dedicated Worker またはその GPU オブジェクト内に限定する。呼び出しは同じ引数で元 API へ委譲する。ORT 本体へのパッチやエンジン再ビルドは不要。公式 npm の MJS・WASM と Pages ビルドの対応ファイルは SHA-256 が一致した。
+- 計測イベントには数値・識別子・時刻だけを入れ、グラフ・重み・GPU マップの複製は行わない。GPU オブジェクトの追跡は弱参照、集約は観測区分ごとの定数領域。各区分の最初の開始・終了と重要な失敗を早期送信し、実 4B の通常更新は約 1 秒単位。試行中の詳細記録の容量はイベント数に比例しない。
+- Cloud の Node 24 で、外部範囲の疑似イベント 100,000 件を 4 回集約し、1,000 件ごとに JSON 化した結果、28〜146 ms、最終 JSON は約 1.15 kB だった。これは集約コードの負荷測定。実機 Safari でのひっ迫時の CPU・RAM、モデル初期化全体への影響は未測定。
+- 再現手順はロック済み依存関係を導入後、`npm run typecheck`、`npm run build -- --base=/AxForge/`。Chromium と Playwright がある環境で `npm run preview -- --base=/AxForge/` を起動し、`TEST_SOFTWARE_WEBGPU=1 CHROMIUM_PATH=/usr/bin/chromium node tests/inference-initialization.cjs` を実行する。Playwright を別に導入した場合は `NODE_PATH` で参照する。既存キャッシュは読み取り専用の診断対象。
+
+## 変更ファイルと Part 3 への引き継ぎ
+
+- `initializationTrace.ts`、`wasmTrace.ts`、`gpuTrace.ts` は集約器と API 観測。 `ortRuntime.ts`、`engine.ts`、`externalWeights.ts`、`weightProgress.ts` はセッション・ファイル・同期/Blob 範囲の観測点。
+- `inference.worker.ts`、`protocol.ts`、`runAutoDiagnostic.ts`、`AutoDiagnostics.tsx`、`autoDiagnosticLog.ts`、`autoDiagnostic.worker.ts` は自動診断への接続、低負荷検査、永続化・表示。既存ログのキーと形式を引き継ぐ。Part 1 の結果を残したまま、Part 2 の計測を明示操作で実行できる。完了記録のない実 4B の自動再実行は行わず、新しい計測版でも各モードは一度ずつ明示実行する。追加検査は GPU 上限、小型 GPU 割り当て・転送、外部テンソル範囲。
+- Part 3 では iPhone 16e / Safari で低負荷の結果を採取した後、既存 2.63 GiB キャッシュを使って標準・超低メモリの記録を比較する。最後の開始・完了時刻、外部範囲、WASM 容量サンプル、GPU API エラーと端末解析ログを突き合わせる。完了記録なしだけでは原因を特定できない。ネイティブ内部の確保・最適化が候補として残る場合、必要な観測点を定めてから ORT の計測専用ビルドを検討する。
+
+## Part 2 の検証結果と未検証項目
+
+- 型チェック、`npm run build -- --base=/AxForge/`、`git diff --check` が成功。既存の Vite チャンクサイズ警告あり。
+- Chromium 156 の通常設定で既存回帰と診断復元を確認。WebGPU ソフトウェア設定で小型 Add の期待出力 5、外部重みの offset 4 / 長さ 4 B、WASM の公開メモリ容量、GPU の 4 B の staging コピーと 4 B の `writeBuffer`、観測した 2 バッファの同時要求容量 8 B を確認。
+- 故障注入で WebGPU 非対応、GPU 上限不足、GPU 割り当てエラー、GPU デバイス喪失、WASM コンパイル失敗、JSPI 非対応、OPFS 読取失敗、外部テンソル範囲不整合、未登録 ONNX 演算を確認。ページを閉じる強制終了の模擬では、最後に開始した `session-create` と外部重み計測を復元し、完了記録なしとして扱った。キャッシュの保持とモデルのネットワーク未取得もテストした。
+- OPFS 上の小型 ONNX フィクスチャを同じ SDK / Worker 経路で使用し、手動の標準・OPFS 範囲・Constant Folding 無効・超低メモリ全モードでセッション生成と解放を確認。自動診断の標準・超低メモリでも実際に同じフィクスチャのセッションを生成し、グラフ読取、標準でのシャード全体読取、超低メモリでの範囲読取を確認。ソフトウェア GPU の FP16 事前検査だけをテスト側で補った。テスト用 Add は Qwen の生成動作を模擬していない。
+- iPhone 16e / Safari、実 4B 初期化・生成、実機の GPU/CPU 割り当てと強制終了の原因、実機での計測負荷は未検証。WebKit の Playwright 配布は Part 1 で HTTP 403 だった。
+
+# 自動診断基盤 Part 3/3 — A〜E 比較・原因候補・最終監査
+
+[Draft PR #7](https://github.com/AxsisAxsis0807/AxForge/pull/7) の `feat/automatic-diagnostics` を継続。起点は Part 2 の `d5193c5`。
+
+## 修正前後と処理経路
+
+| 項目 | Part 2 まで | Part 3 |
+| --- | --- | --- |
+| 比較 | 個別の基礎検査と、標準・超低メモリの実 4B 初期化 | 小型 A〜E を選択して直列比較。実 4B も同じ A〜E から一つずつ明示実行。Worker、GPU デバイス、モデルセッションは検査ごとに新規 |
+| ランタイム | 超低メモリは JSPI 優先で失敗時に Asyncify | 自動比較の D は JSPI 固定、E は Asyncify 固定。手動のフォールバックは従来どおり |
+| 復元 | 項目別の最新記録と独立した工程計測 | 選択と開始前チェックポイントを保存。比較回と履歴を保持し、未実行項目だけを明示操作で再開。実 4B で完了記録がなかった設定は、別の比較回でも個別の再試行確認が必要 |
+| 結果 | 項目ごとの計測と一括コピー | 今回・前回の比較表、到達・正常完了工程、読み込み量、最大の観測対象一時バッファ、初期化と生成の実測値、根拠付きの原因候補をまとめてコピー |
+
+| 設定 | 外部重み | WASM | Constant Folding |
+| --- | --- | --- | --- |
+| A 標準 | 一括 | Asyncify | 既定 |
+| B OPFS 範囲読み込み | OPFS 同期範囲 | Asyncify | 既定 |
+| C Constant Folding 無効 | 一括 | Asyncify | 無効指定 |
+| D 超低メモリ・JSPI | OPFS File / JSPI Blob 範囲 | JSPI | 無効指定 |
+| E 超低メモリ・Asyncify | OPFS 同期範囲 | Asyncify | 無効指定 |
+
+- 基礎検査に続けて、選択した小型の FP32 ONNX を WebGPU EP 指定で実行する。入力 3、外部初期化子 1、定数のみの `Add(w,w)` と入力を足す `Add` の期待出力は 5。ファイルは 8 B、外部テンソルは offset 4 / 長さ 4 B。一括と範囲の読取量は別々に計測する。範囲試験のファイルはモデルキャッシュ外の診断専用 OPFS に置き、正常・エラー終了時に閉じて削除する。ページの強制終了で残った場合も、次に使うのはこの診断用ファイルだけ。実 4B の取得・修復・削除は診断から呼ばない。
+- 実 4B はキャッシュのリビジョンとファイルを確認し、初期化後に固定入力「1 + 1 の答えを数字だけで答えてください。」で既存の生成経路を実行する。初回トークンは生成要求を Worker が処理し始めてから、入力処理を含む最初のトークンイベントまで。生成速度は最初のトークン後の実測 tok/s。初期化・生成測定後は解放コマンドを送り、その後 Worker を終了する。中断・タイムアウト・ページ離脱では Worker を終了する。OS やドライバが物理メモリを解放する時刻は計測不能。
+- 同じ比較回・ビルド内の結果を使い、実 4B のモード差は同じキャッシュリビジョンの場合に候補を提示する。A/B、A/C、D/E の結果が分かれた場合は各設定差が示唆される。D/E はランタイムと読取方法の両方が異なる。共通工程と API の失敗は観測された根拠として表示し、ページに完了記録がない場合の原因は不明のまま。異常終了をメモリ不足として分類しない。
+- 現在と前 4 比較回、Part 1・2 の旧記録を保持し、古い完了記録なしの再試行制限は履歴の整理後も保持する。比較回を作り直した時だけ履歴を別キーへ移し、実行中のチェックポイントで履歴全体を毎回書き戻さない。保存形式は従来どおり 1、計測の識別値は 3。ブラウザーのストレージ消去、未保存の最後のイベント、OS 強制終了直前の書込反映は保証できない。
+- 主な変更は `comparisonModes.ts`、`smallComparison.ts`、`comparisonReport.ts`、`ComparisonResults.tsx`、既存自動診断 UI・ログ・Worker、共有設定と同期範囲リーダー、`tests/inference-initialization.cjs`。ORT と Transformers.js の固定バージョン、ONNX グラフや本番キャッシュの形式は維持した。
+
+## 最終監査（指定順）
+
+Chromium 156、Pages と同じ `/AxForge/` の本番配布物、Playwright のモバイル設定を用いた。小型の WebGPU 検査は SwiftShader。Qwen 型の生成フィクスチャでは FP16 の事前検査だけをテスト側で補い、生成そのものは既存 SDK / ORT を実行した。
+
+| # | 監査項目 | この環境で確認した結果 | 実機・未検証の範囲 |
+| --- | --- | --- | --- |
+| 1 | 自動診断の正常動作 | 11 個の基礎検査と小型 A〜E が選択順に直列実行された。小型の全モードで出力 5、項目ごとの専用 Worker、比較結果の保存とコピーを確認 | iPhone 上の一連の操作は未検証 |
+| 2 | JSPI・Asyncify 切り替え | D の JSPI Blob、E の Asyncify 同期 OPFS を実行。JSPI 無効の注入で非対応を記録し、D を E の成功として扱わない。手動のフォールバックも回帰確認 | iOS Safari の JSPI 対応と実 4B の両ランタイムは未検証 |
+| 3 | 計測値の正確性 | 小型 A/C の全体 8 B、B/D/E の重複除外 4 B、繰返し読取の累積との区別を確認。実際の SDK 経路に FP32 の埋め込みとデコーダーを置き、A〜E それぞれで 64 トークンを生成して初回トークン時間と正の tok/s の記録を確認。故障注入でルールの共通工程・設定差・原因不明の区別を確認 | 実 4B の計測値、Safari の計測精度、物理 RAM と GPU メモリは未計測 |
+| 4 | 追加負荷 | Node 24 の集約器で疑似範囲イベント 100,000 件と定期 JSON 化を 4 回計測し 23〜50 ms、最終約 1.45 kB。重みの複製は計測に追加せず、履歴を別保存キーに分けた | Safari のメモリひっ迫時の増分と実 4B の所要時間への影響は未測定 |
+| 5 | 異常終了後の復元 | ONNX 初期化中のページ破棄を模擬。最後のチェックポイント、詳細工程、読取量を復元し、完了記録なしと表示。別タブでの重複開始を抑止し、再表示で実 4B を再実行しないことを確認 | iOS の OS 強制終了による直前書込の耐久性と終了理由は未検証 |
+| 6 | 中断・再開・タイムアウト | 停止注入と時計操作でタイムアウトと手動中断を別々に記録。選択を復元し、実行済み項目を飛ばして明示再開。過去の完了記録なしの実 4B は新しい比較でも個別確認を要求 | 背景状態に置いた Safari のタイマーとイベントは未検証 |
+| 7 | Worker・GPU・OPFS の解放 | 検査別 Worker、GPU API の destroy 観測とセッション解放の完了、次のモードでの Web Locks 解放、完了後に小型検査用 OPFS ファイルが残らないことを確認。GPU デバイス喪失を注入して分類を確認 | iOS/GPU ドライバでの物理資源の解放時刻、OS 強制終了時の解放は未計測 |
+| 8 | 既存キャッシュ保護 | Hugging Face を遮断・監視しモデル取得要求は 0。異常終了と故障注入後もモデルキャッシュのテストファイルが読み出せた。比較の一時ファイルは別の OPFS ディレクトリ | iPhone 上の 2.63 GiB キャッシュの実データは未接続・未検証 |
+| 9 | iPhone 向け UI | Chromium のモバイル 390 × 844 と VisualViewport 変動で、チェックボックス、開始・中断・再開、比較表の内部横スクロール、一括コピー、初期化画面と入力欄を確認 | iPhone 16e 実機と Safari は未検証。補助の Playwright WebKit も取得先が HTTP 403 |
+| 10 | チャット・推論・Pages | 未接続チャットの送信と履歴表示、手動の 4 設定の初期化・解放、Worker 監視と OPFS 回帰を確認。型チェック、Pages 向けビルド、`git diff --check` が成功。既存の Vite チャンクサイズ警告あり | 実モデルでの生成と公開 Pages への配信は未検証。Draft のため配信対象外 |
+
+再現コマンドは `npm run typecheck`、`npm run build -- --base=/AxForge/`、プレビュー起動後に `TEST_SOFTWARE_WEBGPU=1 CHROMIUM_PATH=/usr/bin/chromium node tests/inference-initialization.cjs`。プレビューのポートが異なる場合は `TEST_URL`、リポジトリ外の Playwright は `NODE_PATH` を指定する。
+
+## iPhone 16e / Safari での操作手順
+
+1. 対応ビルドが配信されたら、既存のモデルキャッシュと同じ Safari プロファイル・オリジンで開く。推論検証から「自動診断モード」を開き、Safari を前面に保つ。
+2. 小型の A〜E を選択して「低負荷検査を開始」。基礎検査、各モードの結果、詳細計測、今回の比較表を確認し、「自動診断結果をコピー」で保存する。
+3. 必要な場合だけ「実 4B の検査を選択」を開き、一つの設定の開始ボタンを押す。以前に完了記録がない設定は、新しい比較回の小型検査を済ませ、再試行の確認を個別に選択してから開始する。
+4. ページが終了した場合は同じ URL を再表示し、最後の工程と測定値を先にコピーする。「未実行の低負荷検査を再開」で未実行の設定だけを進める。実 4B は必要に応じて別の未実行設定を選択する。
+5. 比較回を増やす場合は「低負荷検査を新規実行」を選び、前回・今回の時刻、同じキャッシュリビジョン、同じ入力、実ランタイムであることを確認する。端末解析ログが取得できる場合は保存時刻と照合する。
+
+経過時間は観測値、進捗バーは基礎検査の記録件数。残り時間は表示しない。HTTP キャッシュの温度や OS の資源回収、WASM 内の最適化はアプリの制御外で、モード間の時間差はこの端末・この試行での観測として扱う。

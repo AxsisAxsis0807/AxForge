@@ -2,6 +2,7 @@
 /// <reference types="@webgpu/types" />
 
 import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, type WasmRuntime, buildId, stages } from './protocol'
+import { createInitializationTrace } from './initializationTrace'
 import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, verifyManifest, writeManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
@@ -16,13 +17,14 @@ let loadStage: LoadStage = 'cacheLock'
 let phase: Phase = 'checking'
 let inspecting = false
 let requestJspi = false
+let strictJspi = false
 let engine: Promise<Engine & { runtime: WasmRuntime }> | undefined
 let restarting = false
 
 async function openEngine() {
   return engine ??= (async () => {
     const ort = await import('./ortRuntime')
-    const runtime = await ort.initializeOrt(requestJspi)
+    const runtime = await ort.initializeOrt(requestJspi, strictJspi)
     const engine = await import('./engine')
     if (engine.wasm !== ort.env.wasm) throw new Error('Transformers.js の WASM ランタイム選択を確認できません。')
     if (runtime.backend === 'JSPI') engine.reuseInitializedWasm()
@@ -159,6 +161,7 @@ async function execute(command: Command, id: string) {
   switch (command.action) {
     case 'inspect':
       requestJspi = command.requestJspi
+      strictJspi = command.strictJspi ?? false
       setPhase('checking')
       emit({ type: 'stage', id, stage: 'probe', at: Date.now() })
       await checkGpu()
@@ -199,19 +202,35 @@ async function execute(command: Command, id: string) {
           emit({ type: 'file', id, path, checked, total, milliseconds }))
         stage('sessionLock')
         releaseSessionLock = await reserveModelSession()
+        const trace = command.trace ? createInitializationTrace((snapshot) => emit({ type: 'initialization-trace', id, trace: snapshot })) : undefined
+        let stopTracing: (() => void) | undefined
+        let pulse: ReturnType<typeof setInterval> | undefined
         try {
           stage('engine')
+          if (trace) {
+            const ort = await import('./ortRuntime')
+            ort.setOrtTrace(trace)
+            stopTracing = () => ort.setOrtTrace()
+            pulse = setInterval(() => {
+              trace.observeMemory()
+              trace.flush()
+            }, 1_000)
+          }
           const { loadModel, runtime } = await openEngine()
           loaded = await loadModel(manifest, command.mode, runtime.backend, stage, (detail) => {
             if (restarting) return
             emit({ type: 'error', error: `WebGPU デバイス喪失: ${detail}` })
             restart()
-          }, (progress) => emit({ type: 'weights', id, progress }))
+          }, (progress) => emit({ type: 'weights', id, progress }), trace)
           stage('cacheRelease')
         } catch (error) {
           releaseSessionLock()
           releaseSessionLock = undefined
           throw error
+        } finally {
+          clearInterval(pulse)
+          stopTracing?.()
+          trace?.close()
         }
       })
       stage('complete')
