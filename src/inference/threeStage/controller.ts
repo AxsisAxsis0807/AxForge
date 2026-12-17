@@ -153,7 +153,8 @@ export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: 
       // After transfer, the previous token/state buffers must not be reused.
       state = {}
       const output = await sequential(plan.stages, initial, async (part, inputs, transfer) =>
-        (await run({ kind: 'decoder', stage: part.stage, inputs, backend }, transfer, `Token ${step + 1} · Stage ${part.stage}`)).packets!, measurement => report('Stage テンソル容量計測', { token: step + 1, ...measurement }))
+        (await run({ kind: 'decoder', stage: part.stage, inputs, backend }, transfer, `Token ${step + 1} · Stage ${part.stage}`)).packets!, measurement => report('Stage テンソル容量計測', { token: step + 1, ...measurement }),
+        name => step + 1 < count || !name.startsWith('present'))
       const logits = output.logits
       if (!logits || !['float16', 'float32'].includes(logits.type) || logits.dims.length !== 3 || logits.dims[0] !== 1 || logits.dims[1] !== 1) {
         throw new Error('最終 logits の型または形状が不正です。')
@@ -168,8 +169,8 @@ export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: 
       }
       if (id < 0) throw new Error('生成トークンがありません。')
       past += length
-      state = nextState(output, past)
-      report('継続状態サイズ計測', {
+      state = step + 1 < count ? nextState(output, past) : {}
+      if (step + 1 < count) report('継続状態サイズ計測', {
         token: step + 1,
         contextTokens: past,
         stateTensors: Object.keys(state).length,
