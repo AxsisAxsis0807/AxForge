@@ -472,3 +472,27 @@ Device build 65ff55c: manifest null; pinned inventory missing decoder graph, two
 - 検証済み。 `npm run typecheck`、`npm run build -- --base=/AxForge/`、`node tests/cache-recovery.cjs`（Chromium の実 OPFS）、`node tests/three-stage-core.cjs`、`node tests/three-stage.cjs`（Chromium の小型 WebGPU・JSPI・中断）、分割ツールの Python unittest 2件。実グラフを指定する `three-stage.cjs` の任意ケースは未実行。ビルドに既存のバンドルサイズ警告あり。
 - OPFS テストは正常取得、旧ファイルの保持、AbortSignal、切断、Worker 強制終了、206 再開、200 全文応答、再取得中断時の途中データ保持、不正な Content-Range、応答の長過ぎ・短過ぎ、検証失敗時の旧 manifest 保持と復旧成功を確認した。
 - `node tests/inference-initialization.cjs` は基準コミットと最終ビルドの Chromium で合格。中間ビルドでは推論エンジンの 404 を模擬すると読み込みボタンまで到達できないケースがあったため、固定レシピのインポートをキャッシュ修復時まで遅延させ、最終ビルドで一式を再実行した。
+
+## 固定モデルキャッシュ復旧 第2回（Draft PR #11）
+
+- 開始前に GitHub の PR #11 が open / Draft / 未マージで、HEAD が `c5e07f26c9ce5c804fc089558d4a078347ae7f45` と一致することを確認した。同じブランチへ追加。第2回の実装・テストの最終コミットは `4b90537db69da4ee994824f71c35c74d51a46d00`。モデル ID、固定 SHA と三段階の実行方式は第1回と同じ。
+- 修正前は手動画面に取得中の全体進捗のみがあり、三段階画面からは読み取り専用のグラフ検証を実行していた。修正後は両画面から固定キャッシュを調査し、不足分を復旧できる。復旧成功時、三段階画面は既存の固定グラフ検証を起動する。実モデルの実行には既存の小型比較、グラフ検証、明示同意が必要で、実行直前に再検証する。
+- `src/inference/cacheRecovery.ts` と `cacheRecovery.worker.ts` は、固定ファイルの調査、公式サイズの照合、再開位置、取得進捗、全ファイル検証後の manifest 公開を提供する。既存の推論 Worker のダウンロード要求も同じ復旧処理を使う。復旧は既存のキャッシュ・モデルセッションロックを同じ順番で取得し、完了応答はロック解放後に返す。OPFS ファイル操作と Range 継続の実装を `storage.ts` から再利用する。
+- `src/inference/CacheRecoveryPanel.tsx`、`Diagnostics.tsx`、`threeStage/ThreeStageDiagnostics.tsx` に調査・復旧・停止と進捗表示を統合した。公式サイズ取得前は、確認できない容量・検証数を未確認と表示する。復旧中のファイル容量は転送表示、保存済み容量は直近の OPFS 調査結果。プランナーが追加ファイルを特定した場合は必要数と総容量を更新する。
+- 復旧のエラーと三段階推論のエラーは別の記録に残す。HTTP、Range、サイズ不一致、OPFS の QuotaExceededError、通信エラー、中断、Worker 応答異常、manifest の欠落・形式不正を画面で識別できる。再読み込み時に進捗記録と OPFS の途中データを確認できる。完了記録がないときは直接観測できた事象のみを表示する。
+- 開発時の小型試験は `tests/cache-recovery.cjs`、製品ビルドのUI経路は `tests/cache-recovery-ui.cjs`。後者は Chromium の実 OPFS と模擬 HTTP を使用し、公式メタデータ 403 時の未確認表示、取得 403 後の再試行、停止、再読み込み、Range 再開、正常ファイル保持、進捗の実数、ロック競合、実推論の無効化、manifest 完成後のグラフ検証への引き継ぎを確認する。最後のグラフ検証 Worker の成功応答のみを置換しており、実モデルの検証結果ではない。
+- 実行して合格した検証は `npm run typecheck`、`npm run build -- --base=/AxForge/`、`node tests/cache-recovery.cjs`、`node tests/cache-recovery-ui.cjs`、`node tests/three-stage-core.cjs`、`node tests/three-stage.cjs`（Chromium の小型 WebGPU、JSPI、中断）、`node tests/inference-initialization.cjs`（Chromium）、Python 分割ツール unittest 2件。ビルドにチャンクサイズ警告あり。実グラフを指定する任意ケースは実行していない。
+- Cloud からの Hugging Face 公式 API は今回も HTTP 403。公式サイズ、CDN の Range / CORS、実モデルの取得・グラフ検証・1 / 2 トークン推論、iPhone Safari での OPFS 実容量と実機キャッシュは未確認。OS による Worker 終了の根因や無応答時のメモリ状態は未確認。Safari の置換に必要な追加容量と、第1回から維持した外部重みの範囲下限との実データ照合が残る。
+
+### ChatGPT 10周監査用の確認順
+
+1. **差分の範囲** — `c5e07f2..4b90537` を比較し、モデル、固定 SHA、推論レシピ、状態継続、終了処理を確認する。
+2. **公式メタデータ** — iPhone から固定 SHA の API を開き、全必須ファイルの公式サイズと UI の表示を照合する。
+3. **旧 OPFS と manifest** — 実機の同一 SHA の一覧を採取し、正常ファイル保持、欠落・破損・別 SHA の区別を確認する。
+4. **Range** — 実 CDN の 206、Safari に公開される Content-Range、開始位置と総サイズ、および 200 フォールバックを確認する。
+5. **停止とページ再読み込み** — ファイル途中で停止・再読み込みし、物理保存位置、再開位置、前回ログを照合する。
+6. **異常終了と容量不足** — Worker 終了や実機容量不足の後に正常ファイルが保持され、通信・容量・推論初期化の診断が区別できることを確認する。
+7. **進捗の整合** — 必須数、不足数、検証数、保存量、ファイル割合と全体割合を既知のサイズと照合する。
+8. **排他制御** — 同一タブの二重操作と別タブでの復旧・実推論起動を試し、ロック解放後に再試行する。
+9. **実グラフと推論ゲート** — 不完全状態で実推論が始まらず、復旧後に既存のグラフハッシュと外部重み範囲検証を通過するか確認する。
+10. **実機の最終確認と PR** — 端末・Safari・ビルドを記録し、小型比較から実 1 / 2 トークンへ進む。結果を模擬試験と区別し、PR #11 の Draft 状態を確認する。
