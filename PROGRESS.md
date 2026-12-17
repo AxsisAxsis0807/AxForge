@@ -448,3 +448,7 @@ Commits 5343453, 1bb57cf, 8d00a5f: inspected actual pinned recipe (64 FP16 prese
 ## PR #8 — cleanup and continuation validation
 
 7a9584e: nested cleanup attempts ensure weight close failure does not skip session release and GPU cleanup attempts. 80e707d: validate past sequence length by pinned shape symbol. Source review only; build and tests remain pending. No merge.
+
+## PR #9 — iPhone cache verification failure
+
+User device evidence on build d462ca1: Asyncify small three-stage fixture PASS, 4/4 workers, exact [8,11,14,17]. Cache verify failed after 13 ms before loading model; manifest missing/invalid or revision mismatch not yet distinguished. 57d241f adds read-only revision diagnostics; no cache writes/deletion/download. Compatibility remains unverified; fixed revision gate retained. Build and regression pending.
