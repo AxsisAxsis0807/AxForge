@@ -4,7 +4,7 @@ export type Job =
   | { kind: 'tokenize'; prompt: string }
   | { kind: 'decode'; ids: number[] }
   | { kind: 'embedding'; inputs: Packets; backend: Backend }
-  | { kind: 'decoder'; stage: number; inputs: Packets; backend: Backend }
+  | { kind: 'decoder'; stage: number; inputs: Packets; backend: Backend; discardFinalState?: boolean; contextTokens?: number }
   | { kind: 'fixture'; graph: string; weights: string; inputs: Packets; backend: Backend }
   | { kind: 'verify' }
 export type Result = { packets?: Packets; ids?: number[]; text?: string; hashes?: string[] }
