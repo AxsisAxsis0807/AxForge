@@ -481,7 +481,7 @@ export default function Diagnostics() {
       <button aria-pressed={automatic} disabled={automaticRunning || (!automatic && !threeStage && runningWorker && (busy || phase !== 'idle'))}
         onClick={() => { if (automatic && !worker.current) stopWorker('', true); setThreeStage(false); setAutomatic(!automatic) }}>{automatic ? '手動検証に戻る' : '自動診断モード'}</button>
       <button aria-pressed={threeStage} disabled={automaticRunning || (!automatic && !threeStage && runningWorker && (busy || phase !== 'idle'))}
-        onClick={() => { if (threeStage) { if (!worker.current) stopWorker('', true) } else { stopWorker('', false) }; setAutomatic(false); setThreeStage(!threeStage) }}>{threeStage ? '手動検証に戻る' : '三段階推論実験'}</button>
+        onClick={() => { if (threeStage) { if (!worker.current) stopWorker('', true) } else { stopWorker('', false) }; setAutomatic(false); setThreeStage(!threeStage) }}>{threeStage ? '手動検証に戻る' : '1. 三段階推論実験'}</button>
     </div>
   )
   if (threeStage) {
