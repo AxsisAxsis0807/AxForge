@@ -161,6 +161,16 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       <p>{names[previous.check]} · {previous.events.at(-1)?.phase}</p>
       <code className="break-all">{JSON.stringify(previous)}</code>
     </details>}
+    {journal && previous && journal.check === previous.check && journal.backend === previous.backend &&
+      journal.revision === previous.revision && journal.outcome === 'success' && previous.outcome === 'success' &&
+      journal.finished !== undefined && previous.finished !== undefined && <details>
+      <summary>前回との所要時間比較</summary>
+      <p>同じ検査種類・ランタイム・モデルリビジョンの記録です。入力文章、端末状態、ビルドの違いは統制されていません。</p>
+      <p>前回: {((previous.finished - previous.started) / 1000).toFixed(2)} 秒</p>
+      <p>今回: {((journal.finished - journal.started) / 1000).toFixed(2)} 秒</p>
+      <p>差（今回 − 前回）: {((journal.finished - journal.started - previous.finished + previous.started) / 1000).toFixed(2)} 秒</p>
+      <p>ビルド: {previous.build} → {journal.build}</p>
+    </details>}
     {journal && <details>
       <summary>Worker 工程別の実測時間</summary>
       <p>起動要求から終了要求完了までの経過時間です。物理メモリの解放時間ではありません。</p>
