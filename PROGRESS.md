@@ -412,3 +412,7 @@ The isolated branch adds a pinned Qwen graph converter, local graph copy recipe,
 ## PR #8 continuation — stage duration display
 
 Commit `36e81fb4e74353ce991ac0e21b791259296b04fe` adds an expandable per-Worker elapsed-time view to the experimental three-stage diagnostics. It pairs existing launch and termination-request journal events; missing termination events are explicitly shown. These are wall-clock journal intervals, not physical memory reclamation times. Existing inference, cache and journal format are unchanged. Typecheck, build, browser and iPhone tests have not been run for this change. No merge performed.
+
+## PR #8 continuation — diagnostic JSON export
+
+Commit `47b71d37a5256aa236adb0be87cdf9860f1762f7` adds a user-triggered JSON file export of the current and previous diagnostic journals, using the same payload as clipboard export. The browser handles saving; no upload, model-cache modification or automatic execution is introduced. Object URL is revoked after 60 seconds. Typecheck, build, browser download behavior and iPhone Safari saving remain unverified. No merge performed.
