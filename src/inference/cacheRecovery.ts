@@ -67,7 +67,6 @@ export async function recoverCache(action: RecoveryAction, signal: AbortSignal, 
           files[path] = total
           continue
         }
-        if (files[path]) continue
         const resumeAt = entry.partial < total ? entry.partial : 0
         report({ type: 'transfer', value: { path, loaded: resumeAt, total, resumeAt, completed, required } })
         files[path] = await downloadFile(revision, path, total, signal, (loaded, _, position) => {

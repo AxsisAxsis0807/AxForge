@@ -17,7 +17,7 @@ function errorLabel(detail: string) {
   if (/HTTP \d{3}/.test(detail)) return '配布元からの取得失敗'
   if (/Content-Range|再開位置/.test(detail)) return 'Range 応答の検証失敗'
   if (/サイズが一致|配布サイズを超え/.test(detail)) return 'ファイルサイズ不一致'
-  if (/NetworkError|Failed to fetch|Load failed|network|disconnected/i.test(detail)) return '通信エラー（切断・通信制限の詳細は未確認）'
+  if (/NetworkError|Failed to fetch|fetch failed|Load failed|network|disconnected/i.test(detail)) return '通信エラー（切断・通信制限の詳細は未確認）'
   return 'キャッシュ処理エラー'
 }
 
@@ -30,6 +30,8 @@ export default function CacheRecoveryPanel({ disabled, onRunning, onRepaired }: 
   onRepaired: (manifest: Manifest) => void
 }) {
   const [previous] = useState(readJournal)
+  const [reloaded] = useState(() =>
+    (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)?.type === 'reload')
   const [journal, setJournal] = useState<Journal>()
   const [inventory, setInventory] = useState<CacheInventory>()
   const [transfer, setTransfer] = useState<CacheTransfer>()
@@ -74,9 +76,15 @@ export default function CacheRecoveryPanel({ disabled, onRunning, onRepaired }: 
         note('error', 'キャッシュ Worker 異常終了。原因未確認。' + detail)
         finish()
       }
-      instance.onerror = event => workerFailed(event.message)
-      instance.onmessageerror = () => workerFailed('応答を読み取れませんでした。')
+      instance.onerror = event => {
+        event.preventDefault()
+        if (active.current === instance) workerFailed(event.message)
+      }
+      instance.onmessageerror = () => {
+        if (active.current === instance) workerFailed('応答を読み取れませんでした。')
+      }
       instance.onmessage = ({ data }: MessageEvent<RecoveryUpdate>) => {
+        if (active.current !== instance) return
         switch (data.type) {
           case 'inventory': setInventory(data.value); break
           case 'transfer':
@@ -144,7 +152,7 @@ export default function CacheRecoveryPanel({ disabled, onRunning, onRepaired }: 
       <span>manifest {inventory?.manifest === 'present' ? '固定リビジョンの記録あり' : inventory?.manifest === 'other' ? '別リビジョン' : inventory?.manifest === 'missing' ? '欠落' : inventory?.manifest === 'invalid' ? '破損・形式不正' : '未確認'}</span>
       {current && <span className="break-all">取得中 {current.path} · {bytes(current.loaded)} / {bytes(current.total)} · {percent(current.loaded, current.total)}%</span>}
       {current && <progress aria-label="ファイル取得進捗" max={current.total} value={current.loaded} />}
-      <span>再開位置 {bytes(resume)}{!current && resume > 0 ? '（保存済みの最長位置）' : ''}</span>
+      <span>再開位置 {inventory || current ? bytes(resume) : '未確認'}{!current && resume > 0 ? '（保存済みの最長位置）' : ''}</span>
       <span>全体進捗 {current ? percent(current.completed + current.loaded, current.required) + '%' : required === undefined ? '未確認' : percent(completed, required) + '%'}</span>
       <progress aria-label="キャッシュ復旧の全体進捗" max={current?.required ?? required ?? 1} value={current ? current.completed + current.loaded : required === undefined ? undefined : completed} />
     </div>
@@ -156,7 +164,7 @@ export default function CacheRecoveryPanel({ disabled, onRunning, onRepaired }: 
     {journal?.detail && <p role={journal.status === 'error' ? 'alert' : 'status'}>{journal.detail}</p>}
     {previous && <details>
       <summary>前回のキャッシュ復旧記録</summary>
-      <p>{new Date(previous.at).toLocaleString()} · {previous.status === 'running' ? '完了記録なし（再読み込み・Worker 終了など。原因未確認）' : previous.detail}</p>
+      <p>{new Date(previous.at).toLocaleString()} · {previous.status === 'running' ? (reloaded ? 'ページ再読み込みを検出。前回の完了記録なし' : '前回の完了記録なし（原因未確認）') : previous.detail}</p>
       {previous.transfer && <p className="break-all">{previous.transfer.path} · {bytes(previous.transfer.loaded)} / {bytes(previous.transfer.total)}</p>}
     </details>}
     {inventory && <details>
