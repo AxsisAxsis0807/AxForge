@@ -155,6 +155,7 @@ async function receive(
   })
   try {
     const range = response.headers.get('content-range')
+    const checkpoint = offset
     if (response.status === 206 && offset > 0) {
       const encoding = response.headers.get('content-encoding')
       const length = response.headers.get('content-length')
@@ -163,7 +164,7 @@ async function receive(
         throw new Error(`${path}: Content-Range または応答サイズが一致しません。`)
       }
     } else if (response.status === 200 && range === null) {
-      // A server that ignores Range returned the whole file.
+      // Read the whole response and validate any saved prefix before appending.
       offset = 0
     } else {
       throw new Error(`${path} の取得に失敗しました (HTTP ${response.status})。`)
@@ -175,10 +176,10 @@ async function receive(
       const writer = await partial.createSyncAccessHandle()
       try {
         signal.throwIfAborted()
-        if (offset === 0) {
+        if (checkpoint === 0) {
           writer.truncate(0)
           writer.flush()
-        } else if (writer.getSize() !== offset) {
+        } else if (writer.getSize() !== checkpoint) {
           throw new Error(`${path}: 再開位置が変更されました。`)
         }
         let loaded = offset
@@ -192,15 +193,29 @@ async function receive(
           if (!chunk.value.byteLength) continue
           const end = loaded + chunk.value.byteLength
           if (end > expected) {
-            writer.truncate(offset)
+            writer.truncate(checkpoint)
             writer.flush()
             throw new Error(`${path}: 取得サイズが配布サイズを超えています。`)
           }
           // Keep the file shorter than expected until EOF validates the response.
           const isLast = end === expected
-          const bytes = isLast ? chunk.value.subarray(0, -1) : chunk.value
-          writeAt(writer, bytes, loaded)
-          writer.flush()
+          const prefixLength = Math.max(0, Math.min(checkpoint - loaded, chunk.value.byteLength))
+          if (prefixLength) {
+            const prefix = new Uint8Array(prefixLength)
+            if (writer.read(prefix, { at: loaded }) !== prefixLength) {
+              throw new Error(`${path}: 保存済みの途中データを読み込めませんでした。`)
+            }
+            if (prefix.some((byte, index) => byte !== chunk.value[index])) {
+              writer.truncate(0)
+              writer.flush()
+              throw new Error(`${path}: 保存済みの途中データが配布ファイルと一致しません。再取得してください。`)
+            }
+          }
+          const bytes = chunk.value.subarray(prefixLength, chunk.value.byteLength - Number(isLast))
+          if (bytes.byteLength) {
+            writeAt(writer, bytes, loaded + prefixLength)
+            writer.flush()
+          }
           loaded = end
           if (isLast) finalByte = chunk.value[chunk.value.byteLength - 1]
           if (!isLast && performance.now() - lastReport > 200) {

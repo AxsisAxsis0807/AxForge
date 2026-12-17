@@ -108,6 +108,9 @@ async function main() {
     const fallback = 'fallback.onnx'
     await file(partial(fallback), 'abc')
     await file(name(fallback), 'old')
+    assert.match((await call(fallback, { text: 'ab', interrupt: 'disconnect' })).error, /disconnected/)
+    assert.equal(await file(partial(fallback)), 'abc')
+    assert.equal(await file(name(fallback)), 'old')
     assert.deepEqual(await call(fallback, { text: 'abcdef' }), { result: 6, range: 'bytes=3-' })
     await assertComplete(fallback)
 
