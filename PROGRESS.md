@@ -408,3 +408,7 @@ Chromium 156、Pages と同じ `/AxForge/` の本番配布物、Playwright の�
 # Experimental three-stage inference (PR #8)
 
 The isolated branch adds a pinned Qwen graph converter, local graph copy recipe, sequential Worker controller and gated experimental diagnostics for 1–2 tokens. See [tools/three_stage/PROGRESS.md](tools/three_stage/PROGRESS.md) for the exact graph hashes, numerical fixture and browser verification, initial regression retry and final regression pass, and unverified iPhone/real-model inference. No model weight file or derived ONNX binary is committed; old chat and model cache are preserved.
+
+## PR #8 continuation — stage duration display
+
+Commit `36e81fb4e74353ce991ac0e21b791259296b04fe` adds an expandable per-Worker elapsed-time view to the experimental three-stage diagnostics. It pairs existing launch and termination-request journal events; missing termination events are explicitly shown. These are wall-clock journal intervals, not physical memory reclamation times. Existing inference, cache and journal format are unchanged. Typecheck, build, browser and iPhone tests have not been run for this change. No merge performed.
