@@ -9,31 +9,11 @@ type ExternalWeight = { path: string; data: File | Uint8Array<ArrayBuffer> }
 
 export const externalWeightPaths = (paths: string[]) => paths.filter((path) => /\.onnx_data(?:_\d+)?$/.test(path))
 
-export async function openExternalWeights(
-  manifest: Manifest,
-  source: 'sync' | 'blob' = 'sync',
-  paths = externalWeightPaths(Object.keys(manifest.files)),
-  observe?: WeightReader,
-  trace?: InitializationTrace,
-) {
-  if (!paths.length) throw new Error('この配布版の外部重みファイルを特定できませんでした。')
-  const handles: FileSystemSyncAccessHandle[] = []
-  const externalData: ExternalWeight[] = []
-  const names = new Set<string>()
+export function createSyncWeightReader(observe?: WeightReader, trace?: InitializationTrace) {
   let scratch: TransferableBuffer | undefined
   let closed = false
 
-  function close() {
-    if (closed) return
-    closed = true
-    externalData.length = 0
-    scratch?.transfer?.(0)
-    scratch = undefined
-    for (const handle of handles) handle.close()
-    handles.length = 0
-  }
-
-  function reader(handle: FileSystemSyncAccessHandle, size: number, path: string) {
+  function open(handle: FileSystemSyncAccessHandle, size: number, path: string) {
     return new class extends Uint8Array {
       override get byteLength() { return size }
       override get length() { return size }
@@ -72,6 +52,42 @@ export async function openExternalWeights(
     }(0)
   }
 
+  return {
+    open,
+    close() {
+      closed = true
+      scratch?.transfer?.(0)
+      scratch = undefined
+    },
+  }
+}
+
+export async function openExternalWeights(
+  manifest: Manifest,
+  source: 'sync' | 'blob' = 'sync',
+  paths = externalWeightPaths(Object.keys(manifest.files)),
+  observe?: WeightReader,
+  trace?: InitializationTrace,
+) {
+  if (!paths.length) throw new Error('この配布版の外部重みファイルを特定できませんでした。')
+  const handles: FileSystemSyncAccessHandle[] = []
+  const externalData: ExternalWeight[] = []
+  const names = new Set<string>()
+  const readers = createSyncWeightReader(observe, trace)
+  let closed = false
+
+  function close() {
+    if (closed) return
+    closed = true
+    externalData.length = 0
+    try {
+      readers.close()
+    } finally {
+      for (const handle of handles) handle.close()
+      handles.length = 0
+    }
+  }
+
   try {
     for (const path of paths) {
       const name = path.split('/').at(-1)!
@@ -90,7 +106,7 @@ export async function openExternalWeights(
         const handle = await openCachedFile(manifest.revision, path)
         handles.push(handle)
         if (handle.getSize() !== size) throw new Error(`${path}: キャッシュサイズが一致しません。`)
-        externalData.push({ path: name, data: reader(handle, size, path) })
+        externalData.push({ path: name, data: readers.open(handle, size, path) })
       }
       end?.()
     }

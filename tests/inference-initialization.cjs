@@ -33,6 +33,8 @@ const autoWorkerPattern = '**/assets/autoDiagnostic.worker-*.js'
 const autoJournalKey = 'axforge-auto-diagnostics-v1'
 const lowChecks = ['webgpu', 'gpu-limits', 'gpu-allocation', 'wasm', 'jspi', 'asyncify', 'opfs',
   'tensor-range', 'config', 'tokenizer', 'onnx']
+const smallChecks = ['small-a', 'small-b', 'small-c', 'small-d', 'small-e']
+const compared = '小型モデルの記録 5 / 5'
 const expectedProgress = `低負荷検査の記録 ${lowChecks.length} / ${lowChecks.length}`
 
 async function withPage(browser, task, { fixture = '', seed = true, intercept, autoFixture, modelAssets = assets } = {}) {
@@ -123,6 +125,16 @@ function journal(page) {
   return page.evaluate((key) => JSON.parse(localStorage.getItem(key)), autoJournalKey)
 }
 
+async function deselectSmall(panel) {
+  for (const box of await panel.getByRole('group', { name: '小型モデルの比較設定' }).getByRole('checkbox').all()) {
+    await box.uncheck()
+  }
+}
+
+async function openFull(panel) {
+  await panel.getByText('実 4B の検査を選択', { exact: true }).click()
+}
+
 async function automaticDiagnostics(browser) {
   const stallFull = `
     addEventListener('message', (event) => {
@@ -146,13 +158,38 @@ async function automaticDiagnostics(browser) {
         writeText: async (text) => { window.copiedDiagnosticReport = text },
       } })
     })
+    const workers = []
+    page.on('worker', (worker) => workers.push(worker.url()))
     let panel = await openAutoDiagnostics(page)
+    await openFull(panel)
     const full = panel.getByRole('button', { name: '実 4B 初期化（標準）を開始' })
     assert.equal(await full.isEnabled(), false)
     await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
     await panel.getByText(expectedProgress, { exact: true }).waitFor({ timeout: 60_000 })
+    await panel.getByText(compared).waitFor({ timeout: 60_000 })
     const before = await journal(page)
-    assert.deepEqual(before.entries.map(({ check }) => check), lowChecks)
+    assert.deepEqual(before.entries.map(({ check }) => check), [...lowChecks, ...smallChecks])
+    assert.equal(workers.filter((url) => url.includes('/autoDiagnostic.worker-')).length, lowChecks.length + smallChecks.length)
+    if (process.env.TEST_SOFTWARE_WEBGPU) {
+      for (const [index, check] of smallChecks.entries()) {
+        const entry = before.entries.find((item) => item.check === check)
+        assert.equal(entry.outcome, 'success', JSON.stringify(entry))
+        assert.equal(entry.samples.at(-1).values.output, 5)
+        const weights = entry.samples.find((sample) => sample.stage === '外部重みの読み込み').values
+        const expectedBytes = [8, 4, 8, 4, 4][index]
+        assert.equal(weights.unique, expectedBytes)
+        assert(weights.cumulative >= expectedBytes && weights.cumulative % expectedBytes === 0)
+        assert.equal(weights.method, ['whole', 'sync', 'whole', 'blob', 'sync'][index])
+      }
+      const sandbox = await page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory()
+        const directory = await root.getDirectoryHandle('axforge-diagnostic-fixture-v1')
+        return Array.fromAsync(directory.keys())
+      })
+      assert.deepEqual(sandbox, [])
+    }
+    const table = panel.getByRole('region', { name: '小型モデルの比較', exact: true })
+    assert(await table.evaluate((element) => element.scrollWidth > element.clientWidth && element.clientWidth <= innerWidth))
     const traceFor = (check) => before.entries.find((entry) => entry.check === check)
       .samples.filter((sample) => sample.stage === 'ONNX 初期化の詳細計測')
     const snapshots = traceFor('asyncify')
@@ -202,25 +239,34 @@ async function automaticDiagnostics(browser) {
     await page.close()
     await other.reload()
     panel = await openAutoDiagnostics(other)
-    await panel.getByText('実 4B 初期化（標準） · 完了記録なし（原因不明）', { exact: true }).waitFor()
+    await panel.getByText('実 4B A · 標準 · 完了記録なし（原因不明）', { exact: true }).waitFor()
+    await openFull(panel)
     assert.equal(await panel.getByRole('button', { name: '実 4B 初期化（標準）を開始' }).isEnabled(), false)
-    assert.equal(await panel.getByRole('button', { name: '実 4B 初期化（超低メモリ）を開始' }).isEnabled(), true)
+    assert.equal(await panel.getByRole('button', { name: '実 4B 初期化（OPFS 範囲読み込み）を開始' }).isEnabled(), true)
     await panel.getByRole('button', { name: '自動診断結果をコピー' }).click()
     const report = await other.evaluate(() => JSON.parse(window.copiedDiagnosticReport))
     const recovered = report.entries.at(-1)
     assert.equal(report.lastStarted, '4b-standard')
-    assert.equal(report.lastFinished, 'onnx')
+    assert.equal(report.lastFinished, 'small-e')
     assert.equal(report.ramUsage, '計測不能')
     assert.equal(recovered.outcome, 'missing')
     assert.equal(recovered.finishedAt, undefined)
     assert.deepEqual(recovered.samples, active.samples)
     assert.equal(recovered.samples.find((sample) => sample.values?.trace).values.trace.lastStarted.stage, 'session-create')
-    assert.equal((await journal(other)).entries.length, lowChecks.length + 1)
+    assert.equal((await journal(other)).entries.length, lowChecks.length + smallChecks.length + 1)
+    assert.equal(report.comparison.findings.full[0].confidence, '不明')
     await assertCache(other)
-  }, { fixture: stallFull })
+  }, { fixture: stallFull, autoFixture: process.env.TEST_SOFTWARE_WEBGPU ? undefined : `
+    addEventListener('message', (event) => {
+      if (!event.data.startsWith('small-')) return;
+      event.stopImmediatePropagation();
+      postMessage({ result: { outcome: 'success' } });
+    });
+  ` })
 
   await withPage(browser, async ({ page }) => {
     const panel = await openAutoDiagnostics(page)
+    await deselectSmall(panel)
     await page.clock.install()
     await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
     await panel.getByText(/実行中 WebGPU/).waitFor()
@@ -233,6 +279,8 @@ async function automaticDiagnostics(browser) {
     const restored = await openAutoDiagnostics(page)
     await restored.getByText(`低負荷検査の記録 4 / ${lowChecks.length}`, { exact: true }).waitFor()
     assert.equal((await journal(page)).entries.length, 4)
+    assert.equal(await restored.getByRole('group', { name: '小型モデルの比較設定' })
+      .getByRole('checkbox', { checked: true }).count(), 0)
     await restored.getByRole('button', { name: '未実行の低負荷検査を再開' }).click()
     await restored.getByText(expectedProgress, { exact: true }).waitFor()
     const entries = (await journal(page)).entries
@@ -250,10 +298,37 @@ async function automaticDiagnostics(browser) {
     });
   ` })
 
+  await withPage(browser, async ({ page }) => {
+    await page.evaluate((key) => {
+      const at = Date.now()
+      function entry(check, outcome, backend, phase) {
+        return {
+          check, outcome, build: 'comparison fixture', round: 2, instrumentation: 3, startedAt: at, elapsedMs: 12,
+          samples: [
+            { at, stage: 'キャッシュの確認', values: { revision: 'fixture' } },
+            { at, stage: 'WASM ランタイムの選択', values: { backend } },
+            { at, stage: '初期化工程の例', values: { phase } },
+          ],
+        }
+      }
+      localStorage.setItem(key, JSON.stringify({ version: 1, round: 2, entries: [
+        entry('4b-standard', 'failed', 'Asyncify', 'onnx'), entry('4b-opfs', 'success', 'Asyncify', 'complete'),
+        entry('4b-no-folding', 'success', 'Asyncify', 'complete'), entry('4b-ultra', 'timeout', 'JSPI', 'onnx'),
+        entry('4b-ultra-asyncify', 'success', 'Asyncify', 'complete'),
+      ] }))
+    }, autoJournalKey)
+    const panel = await openAutoDiagnostics(page)
+    await panel.getByText(/複数モードの共通到達工程.*A・D.*onnx/).waitFor()
+    await panel.getByText(/一括読み込みと範囲読み込みの差（示唆）/).waitFor()
+    await panel.getByText(/Constant Folding 設定の差（示唆）/).waitFor()
+    await panel.getByText(/JSPI Blob と Asyncify 同期 OPFS の経路差（示唆）/).waitFor()
+  })
+
   if (!process.env.TEST_SOFTWARE_WEBGPU) return
   let injectGpuLoss = false
   await withPage(browser, async ({ page }) => {
     const panel = await openAutoDiagnostics(page)
+    await deselectSmall(panel)
     await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
     await panel.getByText(expectedProgress, { exact: true }).waitFor({ timeout: 60_000 })
     const entries = (await journal(page)).entries
@@ -270,11 +345,12 @@ async function automaticDiagnostics(browser) {
     await assertCache(page)
     injectGpuLoss = true
     await panel.getByRole('button', { name: '低負荷検査を新規実行' }).click()
-    await page.waitForFunction(({ key, at }) => JSON.parse(localStorage.getItem(key)).entries[0].startedAt > at,
-      { key: autoJournalKey, at: entries[0].startedAt })
+    await page.waitForFunction((key) => JSON.parse(localStorage.getItem(key)).round === 2, autoJournalKey)
     await panel.getByText(expectedProgress, { exact: true }).waitFor({ timeout: 60_000 })
-    const loss = (await journal(page)).entries.find(({ check }) => check === 'gpu-allocation')
+    const loss = (await journal(page)).entries.findLast(({ check }) => check === 'gpu-allocation')
     assert.equal(loss.samples.at(-1).values.failureKind, 'gpu-device-lost')
+    const archived = await page.evaluate(() => JSON.parse(localStorage.getItem('axforge-auto-diagnostics-history-v1')))
+    assert.equal(archived.find(({ check }) => check === 'gpu-allocation').samples.at(-1).values.failureKind, 'allocation-failed')
   }, { autoFixture: () => `
     let activeProbe;
     addEventListener('message', ({data}) => { activeProbe = data; });
@@ -315,28 +391,59 @@ async function automaticDiagnostics(browser) {
 
 }
 
-// The one-element Add fixture from ortRuntime, with the external initializer location set to the SDK shard name.
-function graphFor(shard) {
-  const graph = Buffer.from('CAg6hAEKDgoBeAoBdxIBeSIDQWRkEhJheGZvcmdlLWpzcGktc21va2UqPAgBEAFCAXdqFwoIbG9jYXRpb24SC3dlaWdodHMuYmluagsKBm9mZnNldBIBNGoLCgZsZW5ndGgSATRwAVoPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCAhAN', 'base64')
-  const marker = Buffer.from('weights.bin')
-  const offset = graph.indexOf(marker)
-  const delta = shard.length - marker.length
-  for (const sizeOffset of [3, graph.indexOf(Buffer.from([42, 60])) + 1, offset - 13, offset - 1]) {
-    graph[sizeOffset] += delta
+// Minimal ONNX protobuf encoding for the regression-only FP32 generation fixtures.
+function varint(value) {
+  const bytes = []
+  while (value >= 128) {
+    bytes.push((value & 127) | 128)
+    value >>>= 7
   }
-  return Array.from(Buffer.concat([graph.subarray(0, offset), Buffer.from(shard), graph.subarray(offset + marker.length)]))
+  return Buffer.from([...bytes, value])
+}
+function field(tag, value) {
+  if (typeof value === 'number') return Buffer.concat([varint(tag * 8), varint(value)])
+  const payload = Buffer.from(value)
+  return Buffer.concat([varint(tag * 8 + 2), varint(payload.length), payload])
+}
+const message = (...fields) => Buffer.concat(fields)
+
+function generationGraph(shard, input, inputType, inputShape, output, outputShape) {
+  const info = (name, type, shape) => message(
+    field(1, name),
+    field(2, field(1, message(field(1, type), field(2,
+      message(...shape.map((dim) => field(1, field(typeof dim === 'number' ? 1 : 2, dim)))),
+    )))),
+  )
+  const length = outputShape.reduce((size, dim) => size * dim, 4)
+  const initializer = message(
+    ...outputShape.map((dim) => field(1, dim)), field(2, 1), field(8, 'w'),
+    ...Object.entries({ location: shard, offset: '4', length: String(length) })
+      .map(([key, value]) => field(13, message(field(1, key), field(2, value)))),
+    field(14, 1),
+  )
+  const graph = message(
+    field(1, message(field(1, 'w'), field(2, output), field(4, 'Identity'))),
+    field(2, 'axforge-generation-fixture'), field(5, initializer),
+    field(11, info(input, inputType, inputShape)), field(12, info(output, 1, outputShape)),
+  )
+  return Array.from(message(field(1, 8), field(7, graph), field(8, field(2, 13))))
 }
 
 async function smallSessionsThroughAxForge(browser) {
   const config = JSON.parse(assets['config.json'])
   config.text_config.layer_types = ['full_attention']
+  config.vision_config = { spatial_merge_size: 2 }
   config['transformers.js_config'] = { use_external_data_format: true }
-  const modelAssets = { ...assets, 'config.json': JSON.stringify(config) }
-  for (const name of ['embed_tokens_q4f16', 'decoder_model_merged_q4f16']) {
-    const shard = name + '.onnx_data'
-    modelAssets['onnx/' + name + '.onnx'] = graphFor(shard)
-    modelAssets['onnx/' + shard] = [0, 0, 0, 0, 0, 0, 0, 64] // float32 2 at offset 4.
+  const modelAssets = {
+    ...assets, 'config.json': JSON.stringify(config),
+    'generation_config.json': JSON.stringify({ eos_token_id: 0, pad_token_id: 0, bos_token_id: 0 }),
   }
+  const embedding = 'embed_tokens_q4f16.onnx'
+  const decoder = 'decoder_model_merged_q4f16.onnx'
+  modelAssets['onnx/' + embedding] = generationGraph(embedding + '_data', 'input_ids', 7, ['batch', 'sequence'], 'inputs_embeds', [1, 1, 1])
+  modelAssets['onnx/' + decoder] = generationGraph(decoder + '_data', 'inputs_embeds', 1, ['batch', 'sequence', 1], 'logits', [1, 1, 2])
+  modelAssets['onnx/' + embedding + '_data'] = [0, 0, 0, 0, 0, 0, 0, 64]
+  modelAssets['onnx/' + decoder + '_data'] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64]
   await withPage(browser, async ({ page }) => {
     const dialog = await openDiagnostics(page)
     const mode = dialog.getByRole('combobox', { name: /初期化設定/ })
@@ -359,15 +466,33 @@ async function smallSessionsThroughAxForge(browser) {
     const panel = dialog.getByRole('region', { name: '自動診断モード' })
     await panel.getByRole('button', { name: '低負荷検査を開始' }).click()
     await panel.getByText(expectedProgress, { exact: true }).waitFor({ timeout: 60_000 })
-    for (const name of ['標準', '超低メモリ']) {
+    await panel.getByText(compared).waitFor({ timeout: 60_000 })
+    await openFull(panel)
+    const standard = panel.getByRole('button', { name: '実 4B 初期化（標準）を開始' })
+    assert.equal(await standard.isEnabled(), false)
+    await panel.getByRole('checkbox', { name: /A の前回に完了記録がない/ }).check()
+    const modes = ['標準', 'OPFS 範囲読み込み', 'Constant Folding 無効', '超低メモリ・JSPI', '超低メモリ・Asyncify']
+    for (const [index, name] of modes.entries()) {
       await panel.getByRole('button', { name: `実 4B 初期化（${name}）を開始` }).click()
-      await panel.getByText(`実 4B 初期化（${name}） · 成功`, { exact: true }).waitFor()
+      const check = ['4b-standard', '4b-opfs', '4b-no-folding', '4b-ultra', '4b-ultra-asyncify'][index]
+      await page.waitForFunction(({ key, name }) => {
+        const current = JSON.parse(localStorage.getItem(key))?.entries.at(-1)
+        return current?.check === name && current.instrumentation === 3 && Boolean(current.outcome)
+      }, { key: autoJournalKey, name: check })
       const entry = (await journal(page)).entries.at(-1)
+      assert.equal(entry.outcome, 'success', JSON.stringify(entry).slice(-1000))
       const trace = entry.samples.find((sample) => sample.values?.trace).values.trace
-      assert.equal(trace.stages['session-create'].count, name === '標準' ? 2 : 3)
+      assert.equal(trace.stages['session-create'].count, index === 3 ? 3 : 2)
       assert.equal(trace.stages['graph-read'].count, 2)
-      if (name === '超低メモリ') assert.equal(trace.stages['tensor-range'].maxBytes, 4)
+      if ([1, 3, 4].includes(index)) assert.equal(trace.stages['tensor-range'].maxBytes, 8)
       else assert.equal(trace.stages['external-read'].count, 2)
+      const generation = entry.samples.find((sample) => sample.stage === '生成の計測値').values
+      assert.equal(generation.tokens, 64)
+      assert(generation.firstTokenMs > 0)
+      assert(generation.tokensPerSecond > 0)
+      assert(entry.samples.some((sample) => sample.stage === 'モデルセッション解放完了'))
+      assert.equal(await page.evaluate(async () => (await navigator.locks.query()).held
+        .some((lock) => lock.name === 'axforge-qwen35-4b-session' || lock.name === 'axforge-qwen35-4b')), false)
     }
     const old = (await journal(page)).entries.find((entry) => entry.build === 'Part 1')
     assert.equal(old.outcome, 'missing')
@@ -658,6 +783,10 @@ async function run(browser) {
 
   await withPage(browser, async ({ page }) => {
     const text = page.getByRole('textbox', { name: 'メッセージ' })
+    await text.fill('Part 3 チャット回帰')
+    await page.getByRole('button', { name: '送信', exact: true }).click()
+    await page.locator('.user-message').getByText('Part 3 チャット回帰', { exact: true }).waitFor()
+    assert.equal(await page.locator('.message:not(.user-message)').count(), 0)
     await text.focus()
     assert(await text.evaluate((element) => parseFloat(getComputedStyle(element).fontSize) >= 16))
     await page.evaluate(() => {
@@ -692,13 +821,6 @@ async function main() {
     executablePath: process.env.CHROMIUM_PATH,
     args: ['--no-sandbox', ...args],
   })
-  const browser = await (useWebKit ? webkit.launch() : launchChromium())
-  try {
-    await run(browser)
-    if (!softwareGpu) await automaticDiagnostics(browser)
-  } finally {
-    await browser.close()
-  }
   if (softwareGpu) {
     const gpuBrowser = await launchChromium([
       '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface',
@@ -709,6 +831,13 @@ async function main() {
     } finally {
       await gpuBrowser.close()
     }
+  }
+  const browser = await (useWebKit ? webkit.launch() : launchChromium())
+  try {
+    if (!softwareGpu) await automaticDiagnostics(browser)
+    await run(browser)
+  } finally {
+    await browser.close()
   }
   console.log(`${useWebKit ? 'WebKit' : 'Chromium'} inference initialization regression passed`)
 }

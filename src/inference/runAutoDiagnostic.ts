@@ -1,20 +1,22 @@
-import { type Check, type CheckResult, type FullCheck, type ProbeUpdate, type Sample, type Outcome } from './autoDiagnosticLog'
-import { stages, type Request, type Update } from './protocol'
+import { type Check, type CheckResult, type ProbeUpdate, type Sample, type Outcome } from './autoDiagnosticLog'
+import { comparisonModes, type ComparisonMode } from './comparisonModes'
+import { stages, type Command, type Request, type Update } from './protocol'
 
 type Result = Omit<CheckResult, 'outcome'> & { outcome: Outcome }
 type Report = (sample: Omit<Sample, 'at'>) => void
 
-function startFullCheck(worker: Worker, check: FullCheck, report: Report, finish: (result: Result) => void) {
-  const ultra = check === '4b-ultra'
-  const inspectId = 'diagnostic-inspect'
-  const loadId = 'diagnostic-load'
+const diagnosticPrompt = '1 + 1 の答えを数字だけで答えてください。'
+
+function startFullCheck(worker: Worker, mode: ComparisonMode, report: Report, finish: (result: Result) => void) {
+  const jspi = mode.backend === 'JSPI'
+  let operation: 'inspect' | 'load' | 'generate' | 'release' = 'inspect'
   let detail: string | undefined
-  let loading = false
-  const send = (request: Request) => worker.postMessage(request)
+  let generationSucceeded = false
+  const send = (command: Command) => worker.postMessage({ id: operation, command } satisfies Request)
   worker.onmessage = ({ data }: MessageEvent<Update>) => {
     switch (data.type) {
       case 'stage':
-        report({ stage: stages[data.stage][0], values: { workerAt: data.at } })
+        report({ stage: stages[data.stage][0], values: { workerAt: data.at, phase: data.stage } })
         break
       case 'gpu':
         report({ stage: 'WebGPU の検査結果', values: data.gpu })
@@ -37,6 +39,9 @@ function startFullCheck(worker: Worker, check: FullCheck, report: Report, finish
       case 'loaded':
         report({ stage: '実 4B 初期化完了', values: { initializationMs: data.milliseconds } })
         break
+      case 'metrics':
+        report({ stage: '生成の計測値', values: data.metrics })
+        break
       case 'error':
         detail = data.error
         break
@@ -47,25 +52,40 @@ function startFullCheck(worker: Worker, check: FullCheck, report: Report, finish
         finish({ outcome: 'failed', detail: detail ?? '推論 Worker の再起動要求' })
         break
       case 'finished':
-        if (!loading && data.id === inspectId && data.success) {
-          loading = true
-          send({ id: loadId, command: { action: 'load', mode: ultra ? 'ultra-low-memory' : 'standard', trace: true } })
+        if (data.id !== operation) break
+        if (operation === 'inspect' && data.success) {
+          operation = 'load'
+          send({ action: 'load', mode: mode.mode, trace: true })
+        } else if (operation === 'load' && data.success) {
+          operation = 'generate'
+          report({ stage: '実 4B の固定入力で生成', values: { phase: 'generate', prompt: diagnosticPrompt } })
+          send({ action: 'generate', prompt: diagnosticPrompt })
+        } else if (operation === 'generate') {
+          generationSucceeded = data.success
+          if (data.success) report({ stage: '生成完了', values: { completedPhase: 'generate' } })
+          else report({ stage: '生成に失敗', values: { failedPhase: 'generate' } })
+          operation = 'release'
+          report({ stage: 'モデルセッションの解放', values: { phase: 'release' } })
+          send({ action: 'release' })
         } else {
-          finish({ outcome: data.success ? 'success' : 'failed', detail })
+          if (operation === 'release' && data.success) report({ stage: 'モデルセッション解放完了', values: { completedPhase: 'release' } })
+          const success = operation === 'release' && data.success && generationSucceeded
+          finish({ outcome: success ? 'success' : 'failed', detail })
         }
         break
     }
   }
-  send({ id: inspectId, command: { action: 'inspect', requestJspi: ultra } })
+  send({ action: 'inspect', requestJspi: jspi, ...(jspi && { strictJspi: true }) })
 }
 
 export async function runAutoDiagnostic(check: Check, signal: AbortSignal, report: Report, heartbeat: () => void): Promise<Result> {
-  const full = check === '4b-standard' || check === '4b-ultra'
-  const timeout = check === '4b-ultra' ? 30 * 60_000 : full ? 15 * 60_000 : 90_000
+  const full = comparisonModes.find((mode) => mode.full === check)
+  const timeout = full?.mode === 'ultra-low-memory' ? 30 * 60_000 : full ? 15 * 60_000 : 90_000
   let worker: Worker | undefined
   let timer: number | undefined
   let pulse: number | undefined
   let abort: (() => void) | undefined
+  let pagehide: ((event: PageTransitionEvent) => void) | undefined
   try {
     signal.throwIfAborted()
     return await new Promise<Result>((resolve, reject) => {
@@ -78,6 +98,12 @@ export async function runAutoDiagnostic(check: Check, signal: AbortSignal, repor
       }
       abort = () => resolve({ outcome: 'interrupted', detail: '利用者が中断しました。' })
       signal.addEventListener('abort', abort, { once: true })
+      pagehide = (event) => {
+        worker?.terminate()
+        // A BFCache page can resume its JavaScript. Stop its queue before then.
+        if (event.persisted) resolve({ outcome: 'missing', detail: 'ページ離脱時に完了記録なし（原因不明）' })
+      }
+      window.addEventListener('pagehide', pagehide)
       try {
         worker = full
           ? new Worker(new URL('./inference.worker.ts', import.meta.url), { type: 'module' })
@@ -100,7 +126,7 @@ export async function runAutoDiagnostic(check: Check, signal: AbortSignal, repor
         }
       }, 2_000)
       if (full) {
-        startFullCheck(worker, check, publish, resolve)
+        startFullCheck(worker, full, publish, resolve)
       } else {
         worker.onmessage = ({ data }: MessageEvent<ProbeUpdate>) => {
           if ('sample' in data) publish(data.sample)
@@ -111,6 +137,7 @@ export async function runAutoDiagnostic(check: Check, signal: AbortSignal, repor
     })
   } finally {
     if (abort) signal.removeEventListener('abort', abort)
+    if (pagehide) window.removeEventListener('pagehide', pagehide)
     window.clearTimeout(timer)
     window.clearInterval(pulse)
     worker?.terminate()

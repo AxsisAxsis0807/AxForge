@@ -79,7 +79,7 @@ export function supportsJspi() {
   return typeof wasm.Suspending === 'function' && typeof wasm.promising === 'function'
 }
 
-async function initialize(requestJspi: boolean): Promise<WasmRuntime> {
+async function initialize(requestJspi: boolean, strictJspi: boolean): Promise<WasmRuntime> {
   if (requestJspi && supportsJspi()) {
     try {
       const runtime = configure(await importRuntime(true), jspiModule, jspiBinary)
@@ -87,9 +87,11 @@ async function initialize(requestJspi: boolean): Promise<WasmRuntime> {
       install(runtime)
       return { backend: 'JSPI' }
     } catch (error) {
+      if (strictJspi) throw error
       return useAsyncify(`JSPI の小型モデル検査に失敗: ${String(error)}`)
     }
   }
+  if (strictJspi) throw new Error('WebAssembly JSPI を利用できません。')
   return useAsyncify(requestJspi ? 'この Worker は WebAssembly JSPI 非対応です。' : undefined)
 }
 
@@ -105,12 +107,20 @@ async function useAsyncify(fallback?: string): Promise<WasmRuntime> {
 }
 
 let initialization: Promise<WasmRuntime> | undefined
-export function initializeOrt(requestJspi: boolean) {
-  return initialization ??= initialize(requestJspi)
+export function initializeOrt(requestJspi: boolean, strictJspi = false) {
+  return initialization ??= initialize(requestJspi, strictJspi)
 }
 
-export async function probeOnnx(backend: WasmRuntime['backend'], provider: 'wasm' | 'webgpu', stage: (name: string) => void,
+export function probeOnnx(backend: WasmRuntime['backend'], provider: 'wasm' | 'webgpu', stage: (name: string) => void,
   trace: InitializationTrace, checkTensorRange = false) {
+  return withProbeRuntime(backend, provider, trace, (runtime) => {
+    stage('小型 ONNX セッションの作成・実行')
+    return verifySmallOnnx(runtime, provider, backend === 'JSPI', checkTensorRange)
+  })
+}
+
+export async function withProbeRuntime<T>(backend: WasmRuntime['backend'], provider: 'wasm' | 'webgpu',
+  trace: InitializationTrace, run: (runtime: Runtime) => Promise<T>) {
   const jspi = backend === 'JSPI'
   setOrtTrace(trace)
   let device: GPUDevice | undefined
@@ -124,8 +134,7 @@ export async function probeOnnx(backend: WasmRuntime['backend'], provider: 'wasm
       runtime.env.webgpu.device = device
       stopGpu = observeGpu(device, trace)
     }
-    stage('小型 ONNX セッションの作成・実行')
-    return await verifySmallOnnx(runtime, provider, jspi, checkTensorRange)
+    return await run(runtime)
   } finally {
     stopGpu?.()
     device?.destroy()
@@ -134,13 +143,22 @@ export async function probeOnnx(backend: WasmRuntime['backend'], provider: 'wasm
   }
 }
 
-async function verifySmallOnnx(runtime: Runtime, provider: 'wasm' | 'webgpu', jspi: boolean, checkTensorRange = false) {
+export function smallOnnxFixture(foldable = false) {
   // ONNX IR 8 / opset 13. Add(x, w) -> y, with one float32 in each tensor.
   // The external initializer w is 4 bytes at offset 4 of weights.bin.
   // The pinned ORT Web JSPI runtime supports Blob even though its exported TS type uses File.
-  const graph = Uint8Array.from(atob('CAg6hAEKDgoBeAoBdxIBeSIDQWRkEhJheGZvcmdlLWpzcGktc21va2UqPAgBEAFCAXdqFwoIbG9jYXRpb24SC3dlaWdodHMuYmluagsKBm9mZnNldBIBNGoLCgZsZW5ndGgSATRwAVoPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCAhAN'), (character) => character.charCodeAt(0))
+  // The comparison graph adds Add(w, w) -> z, so a constant-only subgraph is present.
+  const encoded = foldable
+    ? 'CAg6lAEKDgoBdwoBdxIBeiIDQWRkCg4KAXgKAXoSAXkiA0FkZBISYXhmb3JnZS1qc3BpLXNtb2tlKjwIARABQgF3ahcKCGxvY2F0aW9uEgt3ZWlnaHRzLmJpbmoLCgZvZmZzZXQSATRqCwoGbGVuZ3RoEgE0cAFaDwoBeBIKCggIARIECgIIAWIPCgF5EgoKCAgBEgQKAggBQgIQDQ=='
+    : 'CAg6hAEKDgoBeAoBdxIBeSIDQWRkEhJheGZvcmdlLWpzcGktc21va2UqPAgBEAFCAXdqFwoIbG9jYXRpb24SC3dlaWdodHMuYmluagsKBm9mZnNldBIBNGoLCgZsZW5ndGgSATRwAVoPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCAhAN'
+  const graph = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0))
   const bytes = new ArrayBuffer(8)
-  new DataView(bytes).setFloat32(4, 2, true)
+  new DataView(bytes).setFloat32(4, foldable ? 1 : 2, true)
+  return { graph, bytes }
+}
+
+async function verifySmallOnnx(runtime: Runtime, provider: 'wasm' | 'webgpu', jspi: boolean, checkTensorRange = false) {
+  const { graph, bytes } = smallOnnxFixture()
   let rangeSeen = false
   const trace = activeTrace
   const data = jspi ? new Blob([bytes]) : checkTensorRange

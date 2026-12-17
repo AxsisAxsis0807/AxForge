@@ -11,7 +11,7 @@ type Summary = {
   lastStart?: Mark; lastFinish?: Mark
 }
 export type InitializationSnapshot = {
-  lastStarted?: Mark; lastFinished?: Mark
+  lastStarted?: Mark; lastFinished?: Mark; lastSucceeded?: Mark
   stages: Partial<Record<TraceStage, Summary>>
   memory?: { firstBytes: number; previousBytes: number; currentBytes: number; maxBytes: number; observedGrowths: number }
   gpu?: { createRequests: number; maxRequestedBytes: number; maxStagingBytes: number; buffersWithoutObservedDestroy: number;
@@ -74,6 +74,7 @@ export function createInitializationTrace(report: (snapshot: InitializationSnaps
       summary.count++
       summary.totalMs += durationMs
       if (failed) summary.failures++
+      else state.lastSucceeded = summary.lastFinish
       if (typeof values?.bytes === 'number') summary.maxBytes = Math.max(summary.maxBytes ?? 0, values.bytes)
       dirty = true
       if (first || failed) flush()

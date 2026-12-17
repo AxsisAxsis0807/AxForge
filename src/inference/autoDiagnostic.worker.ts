@@ -1,3 +1,4 @@
+import { comparisonModes, type SmallCheck } from './comparisonModes'
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
 
@@ -159,14 +160,22 @@ async function probe(check: LowCheck, reportOrt: (snapshot: InitializationSnapsh
   }
 }
 
-worker.onmessage = async ({ data }: MessageEvent<LowCheck>) => {
+worker.onmessage = async ({ data }: MessageEvent<LowCheck | SmallCheck>) => {
   let observed: InitializationSnapshot | undefined
   function publish(snapshot: InitializationSnapshot) {
     observed = snapshot
     stage('ONNX 初期化の詳細計測', { trace: snapshot })
   }
   try {
-    emit({ result: await probe(data, publish) })
+    const mode = comparisonModes.find((item) => item.small === data)
+    if (mode) {
+      const { compareSmallModel } = await import('./smallComparison')
+      const trace = createInitializationTrace(publish)
+      const result = await compareSmallModel(mode, trace, (sample) => emit({ sample })).finally(() => trace.close())
+      emit({ result })
+    } else {
+      emit({ result: await probe(data as LowCheck, publish) })
+    }
   } catch (error) {
     const detail = String(error)
     const wasmError = typeof WebAssembly !== 'undefined' && (error instanceof WebAssembly.CompileError || error instanceof WebAssembly.LinkError)

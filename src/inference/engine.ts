@@ -1,3 +1,4 @@
+import { externalWeightMethod, optimizationOptions } from './comparisonModes'
 import {
   AutoConfig,
   AutoModelForCausalLM,
@@ -77,8 +78,6 @@ export async function modelConfig(revision: string) {
   return config
 }
 
-const noConstantFolding = { 'optimization.disable_specified_optimizers': 'ConstantFolding' }
-
 async function textModelFiles(config: Awaited<ReturnType<typeof modelConfig>>) {
   const files = await ModelRegistry.get_model_files(modelId, { config, dtype, device })
   return files.filter((file) => !/vision_encoder|image_encoder/.test(file))
@@ -148,7 +147,8 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
   initializationTrace = trace
   try {
     const ultra = mode === 'ultra-low-memory'
-    const useRanges = ultra || mode === 'opfs'
+    const method = externalWeightMethod(mode, backend)
+    const useRanges = method !== 'whole'
     if (useRanges) stage('external')
     let paths = externalWeightPaths(Object.keys(manifest.files))
     if (ultra) {
@@ -164,15 +164,14 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
         return shard && graphs.includes(shard[1])
       })
     }
-    const source = ultra && backend === 'JSPI' ? 'blob' : 'sync'
     const total = paths.reduce((sum, path) => sum + (manifest.files[path] ?? 0), 0)
-    const tracker = reportWeights ? trackWeights(useRanges ? source : 'whole', total, reportWeights) : undefined
-    const weights = useRanges ? await openExternalWeights(manifest, source, paths, tracker?.read, trace) : undefined
+    const tracker = reportWeights ? trackWeights(method, total, reportWeights) : undefined
+    const weights = useRanges ? await openExternalWeights(manifest, method, paths, tracker?.read, trace) : undefined
     try {
       stage('onnx')
       tracker?.flush()
       if (!useRanges && tracker) observeWholeFile = { revision, paths: new Set(paths), read: tracker.read }
-      const extra = ultra || mode === 'no-folding' ? noConstantFolding : undefined
+      const extra = optimizationOptions(mode)
       const model = await AutoModelForCausalLM.from_pretrained(modelId, {
         ...options, config, dtype, device,
         ...(weights && { use_external_data_format: false }),

@@ -35,7 +35,7 @@ export type WeightProgress = {
   at?: number
 }
 export type Command =
-  | { action: 'inspect'; requestJspi: boolean }
+  | { action: 'inspect'; requestJspi: boolean; strictJspi?: true }
   | { action: 'download' | 'cancelDownload' | 'stop' | 'release' | 'clear' }
   | { action: 'load'; mode: LoadMode; trace?: true }
   | { action: 'generate'; prompt: string }

@@ -17,13 +17,14 @@ let loadStage: LoadStage = 'cacheLock'
 let phase: Phase = 'checking'
 let inspecting = false
 let requestJspi = false
+let strictJspi = false
 let engine: Promise<Engine & { runtime: WasmRuntime }> | undefined
 let restarting = false
 
 async function openEngine() {
   return engine ??= (async () => {
     const ort = await import('./ortRuntime')
-    const runtime = await ort.initializeOrt(requestJspi)
+    const runtime = await ort.initializeOrt(requestJspi, strictJspi)
     const engine = await import('./engine')
     if (engine.wasm !== ort.env.wasm) throw new Error('Transformers.js の WASM ランタイム選択を確認できません。')
     if (runtime.backend === 'JSPI') engine.reuseInitializedWasm()
@@ -160,6 +161,7 @@ async function execute(command: Command, id: string) {
   switch (command.action) {
     case 'inspect':
       requestJspi = command.requestJspi
+      strictJspi = command.strictJspi ?? false
       setPhase('checking')
       emit({ type: 'stage', id, stage: 'probe', at: Date.now() })
       await checkGpu()
