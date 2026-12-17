@@ -208,3 +208,18 @@ export async function inventoryCachedRevision(revision: string): Promise<Manifes
   }
   return Object.keys(files).length ? { revision, files } : null
 }
+
+/** Enumerate metadata only; no model bytes are loaded or changed. */
+export async function listCachedRevisions() {
+  const revisions = new Set<string>()
+  try {
+    const folder = await directory()
+    for await (const [name, handle] of folder.entries()) {
+      const match = /^([a-f0-9]{40})-/.exec(name)
+      if (match && handle.kind === 'file') revisions.add(match[1])
+    }
+  } catch (error) {
+    if (!isMissing(error)) throw error
+  }
+  return [...revisions].sort()
+}
