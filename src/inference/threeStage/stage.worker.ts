@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
 import type * as Ort from 'onnxruntime-web/webgpu'
-import { cachedFile, readManifest, verifyManifest } from '../storage'
+import { cachedFile, readManifest, verifyManifest, findCachedRevision } from '../storage'
 import { openExternalWeights } from '../externalWeights'
 import { createInitializationTrace } from '../initializationTrace'
 import { observeGpu } from '../gpuTrace'
@@ -16,7 +16,11 @@ const decode64 = (value: string) => Uint8Array.from(atob(value), c => c.charCode
 
 async function manifest() {
   const saved = await readManifest()
-  if (!saved || saved.revision !== plan.revision) throw new Error('三段階方式は固定リビジョンの既存キャッシュのみ対応です。')
+  if (!saved) {
+    const found = await findCachedRevision()
+    throw new Error(`キャッシュ管理情報がありません、または不正です。保存ファイルのリビジョン: ${found ?? 'なし'} / 必要: ${plan.revision}。既存ファイルは保持されています。`)
+  }
+  if (saved.revision !== plan.revision) throw new Error(`キャッシュリビジョン不一致: 保存済み ${saved.revision} / 必要 ${plan.revision}。既存ファイルは保持されています。`)
   return saved
 }
 async function graphFile(path: string, max: number) {
