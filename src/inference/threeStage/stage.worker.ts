@@ -178,7 +178,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
       const tensor = outputs[name]
       if (job.kind === 'decoder' && name.startsWith('present')) {
         const spec = stage!.outputs.find(s => s.name === name)
-        if (!spec || tensor.dims[0] !== 1 || (name.startsWith('present_key_values.') && tensor.dims[2] !== job.contextTokens && job.contextTokens !== undefined)) {
+        if (!spec || tensor.dims[0] !== 1 || (spec.shape.includes('total_sequence_length') && job.contextTokens !== undefined && tensor.dims[spec.shape.indexOf('total_sequence_length')] !== job.contextTokens)) {
           throw new Error('継続状態の形状不一致: ' + name)
         }
         if (job.discardFinalState) {
