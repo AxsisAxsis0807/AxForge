@@ -96,6 +96,19 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     }
   }
 
+  function exportJournal() {
+    const text = JSON.stringify({ current: journal, previous, ram: '計測不能', userAgent: navigator.userAgent }, null, 2)
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'axforge-three-stage-' + (journal?.id ?? previous?.id ?? 'diagnostic') + '.json'
+    document.body.appendChild(link)
+    try { link.click() } finally {
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    }
+  }
+
   async function copy() {
     const text = JSON.stringify({ current: journal, previous, ram: '計測不能', userAgent: navigator.userAgent }, null, 2)
     try {
@@ -133,6 +146,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
         onClick={() => void start('real-two')}>4. 実 4B 2 トークン（状態継続）</button>
       {running && <button onClick={() => controller.current?.abort()}>三段階推論を中断</button>}
       <button disabled={!journal && !previous} onClick={() => void copy()}>三段階診断結果をコピー</button>
+      <button disabled={!journal && !previous} onClick={exportJournal}>診断結果を JSON ファイルで保存</button>
     </div>
     {journal && <div role="status" className="grid gap-1">
       <strong>{names[journal.check]} · {journal.outcome === 'running' ? '実行中' : journal.outcome === 'success' ? '成功' : journal.outcome === 'cancelled' ? '中断' : '失敗'}</strong>
