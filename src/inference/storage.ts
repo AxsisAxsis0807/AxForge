@@ -97,11 +97,14 @@ export async function clearCache() {
   }
 }
 
-export async function writeManifest(manifest: Manifest) {
+export async function writeManifest(manifest: Manifest, signal: AbortSignal) {
+  await verifyManifest(manifest, () => {})
+  signal.throwIfAborted()
   const handle = await (await directory(true)).getFileHandle(manifestName, { create: true })
   const writer = await handle.createWritable()
   try {
     await writer.write(JSON.stringify(manifest))
+    signal.throwIfAborted()
     await writer.close()
   } catch (error) {
     await writer.abort().catch(() => {})

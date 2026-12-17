@@ -148,10 +148,7 @@ async function download(signal: AbortSignal) {
     })
     completed += files[path]
   }
-  const manifest = { revision, files, license }
-  await verifyManifest(manifest, () => {})
-  signal.throwIfAborted()
-  await writeManifest(manifest)
+  await writeManifest({ revision, files, license }, signal)
   emit({ type: 'progress', file: '完了', received: completed, total: completed })
 }
 

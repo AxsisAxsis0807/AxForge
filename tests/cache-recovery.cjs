@@ -5,7 +5,7 @@ const { chromium } = require('playwright')
 const base = process.env.CACHE_TEST_URL || 'http://127.0.0.1:5173/'
 const revision = 'bb072268d0912bdc5cf4f41c8c6f53a03fd68624'
 const workerSource = `
-  import { downloadFile, inventoryCacheFiles } from 'STORAGE_MODULE';
+  import { downloadFile, inventoryCacheFiles, writeManifest } from 'STORAGE_MODULE';
   self.onmessage = async ({data: { revision, path, response, action }}) => {
     const controller = new AbortController()
     let range
@@ -29,8 +29,12 @@ const workerSource = `
       return new Response(body, { status, headers })
     }
     try {
-      const result = action === 'inventory' ? await inventoryCacheFiles() :
-        await downloadFile(revision, path, 6, controller.signal, () => {})
+      let result
+      if (action === 'inventory') result = await inventoryCacheFiles()
+      else if (action === 'manifest') {
+        await writeManifest({ revision, files: path }, controller.signal)
+        result = true
+      } else result = await downloadFile(revision, path, 6, controller.signal, () => {})
       self.postMessage({ result, range })
     } catch (error) {
       self.postMessage({ error: String(error), range })
@@ -120,12 +124,20 @@ async function main() {
     assert.match((await call(invalid, ranged('d'))).error, /取得サイズ/)
     assert.equal(await file(partial(invalid)), 'abcd')
     assert.equal(await file(name(invalid)), null)
-    assert.equal(await file('manifest.json'), null)
+    const manifestFiles = { [existing]: 6, [invalid]: 6 }
+    await file('manifest.json', 'previous manifest bytes')
+    assert.match((await call(manifestFiles, undefined, 'manifest')).error, /ファイルがありません/)
+    assert.equal(await file('manifest.json'), 'previous manifest bytes')
+    assert.deepEqual(await call(invalid, { text: 'ef', status: 206, headers: { 'Content-Range': 'bytes 4-5/6' } }),
+      { result: 6, range: 'bytes=4-' })
+    assert.equal((await call(manifestFiles, undefined, 'manifest')).result, true)
+    assert.deepEqual(JSON.parse(await file('manifest.json')), { revision, files: manifestFiles })
+    await file(partial('unfinished.onnx'), 'abcd')
     await assertComplete(existing, 'legacy')
     const inventory = (await call(null, null, 'inventory')).result
-    assert.ok(inventory.some(entry => entry.name === partial(invalid) && entry.size === 4))
+    assert.ok(inventory.some(entry => entry.name === partial('unfinished.onnx') && entry.size === 4))
     assert.ok(inventory.some(entry => entry.name === name(existing) && entry.size === 6))
-    console.log('PASS: OPFS download, legacy preservation, abort/disconnect/Worker termination, Range resume/fallback, invalid Content-Range and body sizes')
+    console.log('PASS: OPFS download, legacy preservation, abort/disconnect/Worker termination, Range resume/fallback, invalid Content-Range body sizes, and manifest verification')
   } finally {
     await browser.close()
   }
