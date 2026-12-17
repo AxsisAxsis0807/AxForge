@@ -196,7 +196,9 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     clearInterval(interval)
     tracker?.flush()
     try {
-      weights?.close()
+      try {
+        weights?.close()
+      } finally {
       try {
         for (const tensor of new Set([...Object.values(feeds), ...Object.values(outputs ?? {})])) tensor.dispose()
       } finally {
@@ -206,11 +208,13 @@ async function run(job: Job, report: Reporter): Promise<Result> {
         report('セッション解放完了')
       }
       }
+      }
     } finally {
-      stopGpu?.()
-      device?.destroy()
-      trace.close()
-      ort.setOrtTrace()
+      try { stopGpu?.() } finally {
+        try { device?.destroy() } finally {
+          try { trace.close() } finally { ort.setOrtTrace() }
+        }
+      }
       report('GPU デバイス破棄要求完了')
     }
   }
