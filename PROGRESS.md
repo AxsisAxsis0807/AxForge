@@ -580,3 +580,50 @@ MDN の互換データは Safari 15.2 以降に `move` を掲載している。�
 | Hugging Face 固定リビジョン API および配布 URL HEAD | HTTP 403。実 CDN と公式値は未確認 |
 
 再開位置は「残範囲と iPhone での再開手順」の第1項。ローカル差分、ビルド、小型回帰、模擬配布元の範囲を記録済み。実機・実モデル・独立監査は未実施。
+
+## PR #11 最終優先修正と80%主義
+
+着手前に GitHub 上の PR #11 が open・Draft・未マージで、HEAD が指定の `02a8c597b5169e6e40a23b5088289fb38d52ed1e` と一致することを確認した。作業ブランチは `fix/pinned-model-cache-recovery-part-1`。`71fd222` で `AGENTS.md` に優先順位の方針を追加し、`a3dd0ea` に実装と回帰試験を記録した。[着手前から実装後までの差分](https://github.com/AxsisAxsis0807/AxForge/compare/02a8c597b5169e6e40a23b5088289fb38d52ed1e...a3dd0ea)
+
+| 対象 | 原因と修正前 → 修正後 |
+| --- | --- |
+| A · AUD-04/08/09 | `CacheRecoveryPanel.tsx` と `cacheRecovery.worker.ts`。異常イベントと手動中断のタイマーだけ → 1秒間隔の生存確認を追加。ページが表示されタイマーが通常どおり動いている間に30秒応答が途絶えた場合、Worker を終了。`cacheRecovery.ts`・`storage.ts` から OPFS 調査・通信待機・ハッシュ／形式検証・書き込みの段階を返す。無応答時は最後の応答で確認した段階を表示する。再取得はユーザー操作で実行する。 |
+| B · AUD-05 | `CacheRecoveryPanel.tsx`・`cacheRecovery.worker.ts`・`cacheRecovery.ts`・`storage.ts`。復旧時だけ中断操作を提供 → 公式メタデータ、OPFS 調査、ハッシュ検証中も同じ中断操作を提供。AbortSignal を取得・棚卸し・既存の増分ハッシュに伝え、応答がない場合は3秒で Worker を終了する。 |
+| C · AUD-06 | `CacheRecoveryPanel.tsx`・`cacheRecovery.worker.ts`・`cacheRecovery.ts`。終了時に残っていた在庫と受信進捗を表示 → 中断・異常終了後に別の読取専用 Worker で OPFS を一度調査する。2つの共有ロックは解放を最大3秒待つ。最後に受信した進捗、取得開始位置、OPFS で確認した最長の途中位置を個別に表示する。読み取り失敗や再調査の中断では保存位置・全体進捗を未確認とする。再読み込み時も OPFS を読み直し、再取得は各ファイルの実サイズから Range を決める。 |
+| A/B/C の試験 | `tests/cache-recovery-ui.cjs`。既存の復旧 UI ケースに、31秒の正常な通信待機、公式メタデータとハッシュ中の中断、両 Web Locks の解放と再調査、無応答終了、終了直後のロック待機、OPFS 読取失敗を追加した。ログ上4 B・実保存9 Bの状態から、再読み込み後に `Range: bytes=9-` で復旧し、既存正常ファイルと途中データを照合する。 |
+
+### 延期項目
+
+| ID | 延期内容と理由 |
+| --- | --- |
+| AUD-01 | ハッシュ照合の重複削減は、復旧の正しさを維持したうえで後続の性能最適化へ回す。 |
+| AUD-02 | 公式ハッシュのない途中データは追加検証を延期し、完全性未確認の表示を維持する。 |
+| AUD-03 | OPFS 移動失敗時の追加対応は Safari の移動 API と容量の実測結果で判断する。 |
+| AUD-07 | 複数画面間の状態同期は後続修正に回す。今回の操作終了時と再読み込み時は OPFS を再調査する。 |
+| AUD-10 | 複数画面間の同期テストは AUD-07 の実装と同時に追加する。 |
+
+### iPhone Safari での確認手順とマージ判定
+
+1. iPhone・iOS・Safari のバージョン、試験ビルドの SHA、OPFS の使用量・クォータを記録する。既存の正常キャッシュを保持した状態で固定モデルの公式メタデータ取得と OPFS 調査を開始し、途中で中断して再調査できることを確認する。
+2. 不足分を復旧し、ファイル途中で中断、再読み込みする。直前の受信ログと OPFS の途中ファイル実サイズを比較し、実サイズに応じた Range と公開 Content-Range を Safari Web インスペクタで照合する。HTTP 200 への切替時は保存済みデータと照合して再開することを確認する。
+3. テスト用オリジンで Worker を強制終了し、保存位置または未確認表示、両 Web Locks の解放、正常ファイルの保持、手動での再開を確認する。バックグラウンド復帰と長時間のハッシュ処理について、処理中の表示と実際の状態も記録する。
+4. 実 CDN、公式ハッシュ、Safari の OPFS 移動・容量、manifest、三段階グラフ検証を照合する。小型比較の後に、固定 Qwen3.5 4B の実1・2トークン推論へ進む。
+5. 実機の結果と確認した SHA を PR #11 に追記してマージ可否を判定する。それまでは Draft を維持する。延期項目は優先度が変わる根拠がある場合に再評価する。
+
+### 独立した最終確認
+
+ChatGPT に変更箇所を対象として最終確認を依頼した。レビューで見つかった Worker 終了直後のロック解放競合を `a3dd0ea` の期限付き待機で修正し、同コミットの再確認で残る静的ブロッカーなし。iPhone での動作は上記手順で確認する。
+
+### 回帰テスト結果
+
+| 実行 | 結果と環境 |
+| --- | --- |
+| `node tests/cache-recovery-ui.cjs` | 合格。製品ビルド、Chromium 156、実 OPFS／Web Locks、模擬 HTTP・Worker 障害・グラフ検証。正常な31秒待機、中断、無応答終了後の再調査、保存済み9 Bからの再開、読取失敗時の未確認表示を確認。 |
+| `node tests/cache-recovery.cjs` | 合格。Chromium の実 OPFS と模擬 HTTP。ハッシュ、破損、Range、移動・コピー、容量エラー、終了・再開に対する既存回帰。 |
+| `node tests/inference-initialization.cjs` | 合格。Chromium の製品ビルドで、初期化と診断の既存回帰を確認。実4B推論は未実施。 |
+| `node tests/three-stage.cjs` | 合格。Chromium で小型グラフの WebGPU、JSPI、中断・ロック解放。任意の実モデルケースは未実行。 |
+| `node tests/three-stage-core.cjs` | 合格。WASM の小型分割、出力照合、状態継続、異常系、FP16 変換。 |
+| `python3 -m unittest discover -s tools/three_stage -p 'test_*.py'` | 合格。固定の Python 依存を使い2件実行。 |
+| `npm run typecheck`、`npm run build -- --base=/AxForge/` | 合格。製品依存はロックファイルどおり。ビルドに既存のチャンクサイズ警告あり。 |
+
+この環境から固定リビジョンの公式 API に接続する試行は Cloud の CONNECT プロキシで403となり、配布元からの応答は未取得。公式メタデータと CDN の Range／CORS、Safari の OPFS と Web Locks の挙動、iPhone での実4B推論は未確認。ブラウザーの実 OPFS／Web Locks を使う回帰試験には模擬データを使用した。
