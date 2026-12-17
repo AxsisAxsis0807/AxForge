@@ -24,6 +24,14 @@ export default defineConfig({
   resolve: { conditions: ['module', 'browser', 'development|production', 'onnxruntime-web-use-extern-wasm'] },
   // Keep the SDK's ORT import visible to the resolver in the dev server as well.
   optimizeDeps: { exclude: ['@huggingface/transformers', 'onnxruntime-web/webgpu', 'onnxruntime-web/jspi'] },
+  build: {
+    rolldownOptions: {
+      input: {
+        app: fileURLToPath(new URL('./index.html', import.meta.url)),
+        iframeStage: fileURLToPath(new URL('./iframe-stage.html', import.meta.url)),
+      },
+    },
+  },
   worker: { format: 'es', plugins: () => [transformersRuntime()] },
   plugins: [transformersRuntime(), react(), tailwindcss()],
 })

@@ -4,10 +4,9 @@ import { transferList, validatePacket, type Packets } from './tensors'
 export type Step = { stage: number; inputs: TensorSpec[]; outputs: (TensorSpec & { original_output: boolean })[] }
 export type StageMeasurement = { stage: number; feedBytes: number; transferBytes: number; retainedBytes: number; outputBytes: number }
 const bufferBytes = (buffers: Iterable<ArrayBuffer>) => [...new Set(buffers)].reduce((sum, buffer) => sum + buffer.byteLength, 0)
-type StageRun = (step: Step, inputs: Packets, transfer: ArrayBuffer[]) => Promise<Packets>
+export type StageRun = (step: Step, inputs: Packets, transfer: ArrayBuffer[]) => Promise<Packets>
 
-// Each part must finish its run/release and its worker must be terminated before
-// the next one is constructed. The input map is consumed; only still-live
+// Each part must return its outputs before the next one runs. The input map is consumed; only still-live
 // packets are retained. A failed run returns no partially updated model state.
 export async function sequential(steps: Step[], initial: Packets, run: StageRun, measure?: (value: StageMeasurement) => void, retainOutput: (name: string) => boolean = () => true, omitDiscarded = false) {
   const live = new Map(Object.entries(initial))

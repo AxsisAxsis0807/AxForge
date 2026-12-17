@@ -1,0 +1,265 @@
+import { runFixture } from './controller'
+import { checkedPackets, iframeVersion, isEnvelope, stageIds, stageUrl, type ReplyKind, type RequestKind, type StageId } from './iframeProtocol'
+import type { Reporter } from './protocol'
+import type { Step } from './sequential'
+import type { Packets } from './tensors'
+
+type StageState = '接続中' | '初期化中' | '待機中' | '実行中' | '解放済み' | '異常終了・解放済み'
+export type StageStatus = {
+  stage: StageId
+  origin: string
+  state: StageState
+  milliseconds?: number
+  heartbeatMs?: number
+  error?: string
+}
+type Pending = {
+  runId: number
+  expected: ReplyKind
+  resolve: (response: Record<string, unknown>) => void
+  reject: (error: Error) => void
+}
+const stopped = () => new DOMException('iframe を停止・解放しました。', 'AbortError')
+
+class IframeStage {
+  private frame: HTMLIFrameElement | undefined
+  private port: MessagePort | undefined
+  private requestId = 0
+  private pending = new Map<number, Pending>()
+  private heartbeat: number | undefined
+  private status: StageStatus
+
+  private options: {
+    stage: StageId
+    url: URL
+    publish: (status: StageStatus) => void
+    onFailure: (stage: StageId, error: unknown) => void
+    timeout: number
+  }
+
+  constructor(options: IframeStage['options']) {
+    this.options = options
+    this.status = { stage: options.stage, origin: options.url.origin, state: '接続中' }
+  }
+
+  private update(values: Partial<StageStatus>) {
+    this.status = { ...this.status, ...values }
+    this.options.publish(this.status)
+  }
+
+  private exchange(kind: RequestKind, expected: ReplyKind, runId: number, packets?: Packets,
+    transfer: Transferable[] = [], send?: (request: object) => void) {
+    const id = ++this.requestId
+    const request = { version: iframeVersion, stage: this.options.stage, requestId: id, runId, kind, packets }
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`Stage ${this.options.stage} · ${kind} がタイムアウトしました。`))
+      }, this.options.timeout)
+      this.pending.set(id, {
+        runId, expected,
+        resolve: response => { window.clearTimeout(timer); resolve(response) },
+        reject: error => { window.clearTimeout(timer); reject(error) },
+      })
+      try {
+        if (send) send(request)
+        else this.port!.postMessage(request, transfer)
+      } catch (error) {
+        this.pending.delete(id)
+        window.clearTimeout(timer)
+        reject(error)
+      }
+    })
+  }
+
+  async connect() {
+    this.update({ state: '接続中' })
+    const frame = this.frame = document.createElement('iframe')
+    frame.hidden = true
+    frame.title = 'AxForge Stage ' + this.options.stage
+    frame.referrerPolicy = 'no-referrer'
+    frame.sandbox.add('allow-scripts', 'allow-same-origin')
+    this.options.url.searchParams.set('stage', String(this.options.stage))
+    frame.src = this.options.url.href
+
+    const channel = new MessageChannel()
+    this.port = channel.port1
+    this.port.onmessageerror = () => this.options.onFailure(this.options.stage, new Error('iframe 応答を読み取れません。'))
+    this.port.onmessage = ({ data, ports }: MessageEvent<unknown>) => {
+      for (const port of ports) port.close()
+      if (ports.length || !isEnvelope(data) || data.stage !== this.options.stage) return
+      const pending = this.pending.get(data.requestId)
+      if (!pending || data.runId !== pending.runId) return
+      if (data.kind === 'error' && typeof data.error === 'string' && data.error.length <= 1000) {
+        this.pending.delete(data.requestId)
+        pending.reject(new Error(data.error))
+      } else if (data.kind === pending.expected) {
+        this.pending.delete(data.requestId)
+        pending.resolve(data)
+      }
+    }
+
+    const started = performance.now()
+    try {
+      await this.exchange('connect', 'connected', 0, undefined, [], request => {
+        frame.onload = () => {
+          // Only this WindowProxy at the configured origin can receive the port.
+          // The ACK comes back on that exclusive port, never on the global listener.
+          try {
+            frame.contentWindow!.postMessage(request, this.options.url.origin, [channel.port2])
+            frame.onload = () => this.options.onFailure(this.options.stage, new Error('接続中の iframe が再読み込みされました。'))
+          } catch (error) {
+            this.options.onFailure(this.options.stage, error)
+          }
+        }
+        frame.onerror = () => this.options.onFailure(this.options.stage, new Error('iframe を読み込めません。'))
+        document.body.appendChild(frame)
+      })
+    } finally {
+      // If delivery never happened, this endpoint still belongs to the parent.
+      channel.port2.close()
+    }
+    if (!this.port) throw stopped()
+    this.update({ state: '初期化中' })
+    await this.exchange('init', 'ready', 0)
+    if (!this.port) throw stopped()
+    this.update({ state: '待機中', milliseconds: performance.now() - started })
+    this.scheduleHeartbeat()
+  }
+
+  private scheduleHeartbeat() {
+    if (!this.port) return
+    this.heartbeat = window.setTimeout(async () => {
+      const started = performance.now()
+      try {
+        await this.exchange('ping', 'pong', 0)
+        if (!this.port) return
+        this.update({ heartbeatMs: performance.now() - started })
+        this.scheduleHeartbeat()
+      } catch (error) {
+        if (this.port) this.options.onFailure(this.options.stage, error)
+      }
+    }, 3000)
+  }
+
+  async run(step: Step, runId: number, packets: Packets, transfer: ArrayBuffer[]) {
+    this.update({ state: '実行中' })
+    const started = performance.now()
+    const reply = await this.exchange('run', 'result', runId, packets, transfer)
+    if (!this.port) throw stopped()
+    const output = checkedPackets(reply.packets, step.outputs)
+    this.update({ state: '待機中', milliseconds: performance.now() - started })
+    return output
+  }
+
+  dispose(error?: unknown) {
+    window.clearTimeout(this.heartbeat)
+    for (const pending of this.pending.values()) pending.reject(stopped())
+    this.pending.clear()
+    if (this.port) {
+      const port = this.port
+      this.port = undefined
+      try {
+        port.postMessage({ version: iframeVersion, stage: this.options.stage, requestId: ++this.requestId, runId: 0, kind: 'release' })
+      } finally {
+        port.onmessage = null
+        port.onmessageerror = null
+        port.close()
+        if (this.frame) {
+          this.frame.onload = null
+          this.frame.onerror = null
+          this.frame.remove()
+          this.frame = undefined
+        }
+      }
+    }
+    this.update(error === undefined ? { state: '解放済み' } : { state: '異常終了・解放済み', error: String(error) })
+  }
+}
+
+export class CrossSiteIframeBackend {
+  private stages: IframeStage[] = []
+  private state: 'idle' | 'connecting' | 'ready' | 'running' = 'idle'
+  private operation: AbortController | undefined
+  private runId = 0
+  private pageHide = () => this.stop()
+
+  private publish: (status: StageStatus) => void
+  private timeout: number
+
+  constructor(publish: (status: StageStatus) => void, timeout = 30_000) {
+    this.publish = publish
+    this.timeout = timeout
+  }
+
+  async connect(values: string[]) {
+    if (this.state !== 'idle') throw new Error('先に既存の接続を停止してください。')
+    if (values.length !== stageIds.length) throw new Error('3 ステージの URL を指定してください。')
+    const urls = values.map(stageUrl)
+    if (urls.some(url => url.origin === location.origin)) throw new Error('親画面と異なる origin を指定してください。')
+    const operation = this.operation = new AbortController()
+    this.state = 'connecting'
+    window.addEventListener('pagehide', this.pageHide, { once: true })
+    const clients = this.stages = stageIds.map((id, index) =>
+      new IframeStage({
+        stage: id, url: urls[index], publish: this.publish, timeout: this.timeout,
+        onFailure: (stage, error) => {
+          if (this.stages === clients) this.release(stage, error)
+        },
+      }))
+    try {
+      await Promise.all(clients.map(async (client, index) => {
+        try {
+          await client.connect()
+        } catch (error) {
+          if (this.stages === clients) this.release(stageIds[index], error)
+          throw error
+        }
+      }))
+      operation.signal.throwIfAborted()
+      this.state = 'ready'
+    } finally {
+      if (this.operation === operation) this.operation = undefined
+    }
+  }
+
+  async run(report: Reporter) {
+    if (this.state !== 'ready') throw new Error('3 ステージの接続を確認してください。')
+    const clients = this.stages
+    const operation = this.operation = new AbortController()
+    const runId = ++this.runId
+    this.state = 'running'
+    try {
+      return await runFixture('Asyncify', operation.signal, report, async (step, inputs, transfer) => {
+        operation.signal.throwIfAborted()
+        const stage = stageIds[step.stage - 1]
+        report('iframe Stage ' + stage, { runId, transferBytes: transfer.reduce((size, buffer) => size + buffer.byteLength, 0) })
+        try {
+          return await clients[stage - 1].run(step, runId, inputs, transfer)
+        } catch (error) {
+          if (this.stages === clients) this.release(stage, error)
+          throw error
+        }
+      })
+    } finally {
+      if (this.operation === operation) {
+        this.operation = undefined
+        this.state = 'ready'
+      }
+    }
+  }
+
+  stop() {
+    this.release()
+  }
+
+  private release(failedStage?: StageId, error?: unknown) {
+    window.removeEventListener('pagehide', this.pageHide)
+    this.operation?.abort(error ?? stopped())
+    this.operation = undefined
+    const clients = this.stages
+    this.stages = []
+    this.state = 'idle'
+    clients.forEach((client, index) => client.dispose(stageIds[index] === failedStage ? error : undefined))
+  }
+}
