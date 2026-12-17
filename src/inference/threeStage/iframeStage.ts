@@ -45,22 +45,24 @@ function accept(event: MessageEvent<unknown>) {
   port.onmessage = async ({ data: request, ports }: MessageEvent<unknown>) => {
     for (const extra of ports) extra.close()
     if (ports.length || !isEnvelope(request) || request.stage !== stage || request.requestId <= requestId) return
+    const isControl = request.runId === 0 && ['release', 'ping', 'init'].some(kind => request.kind === kind)
+    const isNewRun = request.kind === 'run' && initialized && !running && request.runId > lastRun
+    if (!isControl && !isNewRun) return
     requestId = request.requestId
     switch (request.kind) {
       case 'release':
-        if (request.runId === 0) release()
+        release()
         return
       case 'ping':
-        if (request.runId === 0) reply(request, 'pong')
+        reply(request, 'pong')
         return
       case 'init':
-        if (!initialized && request.runId === 0) {
+        if (!initialized) {
           initialized = true
           reply(request, 'ready')
         }
         return
       case 'run': {
-        if (!initialized || running || request.runId <= lastRun) return
         lastRun = request.runId
         try {
           const inputs = checkedPackets(request.packets, specs.inputs)

@@ -1,3 +1,4 @@
+import IframeDiagnostics from './IframeDiagnostics'
 import CacheRecoveryPanel from '../CacheRecoveryPanel'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
@@ -38,7 +39,9 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   const controller = useRef<AbortController | null>(null)
   const [running, setRunning] = useState(false)
   const [repairing, setRepairing] = useState(false)
-  const blocked = running || repairing
+  const [iframeSelected, setIframeSelected] = useState(false)
+  const [iframeRunning, setIframeRunning] = useState(false)
+  const blocked = running || repairing || iframeRunning
   function recoveryRunning(value: boolean) {
     setRepairing(value)
     if (value) {
@@ -134,7 +137,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   return <section className="grid min-w-0 gap-3" aria-label="三段階推論実験">
     <strong>三段階推論実験（12 / 12 / 8 層）</strong>
     <p>既存キャッシュの固定グラフを端末内で再構築し、1 ステージずつ実行・解放します。Safari を前面に保ち、端末をロックしないでください。実 4B は未検証で、処理が長時間かかったりページが終了したりする可能性があります。</p>
-    <CacheRecoveryPanel disabled={running} onRunning={recoveryRunning} onRepaired={() => void start('verify')} />
+    <CacheRecoveryPanel disabled={running || iframeRunning} onRunning={recoveryRunning} onRepaired={() => void start('verify')} />
     <label className="grid gap-1">WASM ランタイム
       <select value={backend} disabled={blocked} onChange={e => { setBackend(e.target.value as Backend); setConfirmed(false); setOnePass(undefined) }}>
         <option value="Asyncify">Asyncify（同期 OPFS 範囲読み込み）</option>
@@ -142,7 +145,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       </select>
     </label>
     <div className="diagnostic-actions">
-      <button disabled={blocked} onClick={() => void start('fixture')}>4. 小型三分割テスト</button>
+      <button disabled={blocked || iframeSelected} onClick={() => void start('fixture')}>4. 小型三分割テスト</button>
       <button disabled={blocked} onClick={() => void start('verify')}>5. 既存キャッシュ・3 グラフ検証</button>
     </div>
     <p>小型比較: {fixturePass === backend ? '合格' : '未確認'} · グラフ検証: {verified ? '合格' : '未確認'}</p>
@@ -154,8 +157,8 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       ページが終了する可能性を確認し、実 4B を実行する
     </label>
     <div className="diagnostic-actions">
-      <button disabled={blocked || !realAllowed} onClick={() => void start('real-one')}>6. 実 4B 1 トークン</button>
-      <button disabled={blocked || !realAllowed || onePass?.backend !== backend || onePass.prompt !== prompt}
+      <button disabled={blocked || iframeSelected || !realAllowed} onClick={() => void start('real-one')}>6. 実 4B 1 トークン</button>
+      <button disabled={blocked || iframeSelected || !realAllowed || onePass?.backend !== backend || onePass.prompt !== prompt}
         onClick={() => void start('real-two')}>7. 実 4B 2 トークン（状態継続）</button>
       {running && <button onClick={() => controller.current?.abort()}>三段階推論を中断</button>}
       <button disabled={!journal && !previous} onClick={() => void copy()}>三段階診断結果をコピー</button>
@@ -210,6 +213,13 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     </details>}
     {copyStatus && <p role="status">{copyStatus}</p>}
     {copyText && <textarea aria-label="三段階診断コピー用" rows={6} readOnly value={copyText} />}
+    <button disabled={blocked} onClick={() => setIframeSelected(value => !value)}>
+      {iframeSelected ? '8. Sequential Worker Backend に戻す' : '8. Cross-Site Iframe Backend を選択'}
+    </button>
+    {iframeSelected && <IframeDiagnostics disabled={running || repairing} onRunning={value => {
+      setIframeRunning(value)
+      onRunning(value)
+    }} />}
     <p>RAM / GPU 物理使用量・物理解放時刻は計測不能です。キャッシュの取得は復旧操作を選んだ場合に実行します。</p>
   </section>
 }

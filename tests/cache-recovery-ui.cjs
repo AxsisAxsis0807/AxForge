@@ -150,7 +150,7 @@ async function main() {
 
     async function open() {
       await page.getByRole('button', { name: '推論検証', exact: true }).click()
-      await page.getByRole('button', { name: '三段階推論実験', exact: true }).click()
+      await page.getByRole('button', { name: '1. 三段階推論実験', exact: true }).click()
       const panel = page.getByRole('region', { name: '三段階推論実験' })
       const cache = panel.getByRole('region', { name: '固定モデルキャッシュ復旧' })
       const repair = cache.getByRole('button', { name: '不足分を復旧 / 再開' })
@@ -160,7 +160,7 @@ async function main() {
 
     let { panel, cache, repair } = await open()
     await cache.getByText('manifest 破損・形式不正', { exact: true }).waitFor()
-    assert.equal(await panel.getByRole('button', { name: '3. 実 4B 1 トークン' }).isDisabled(), true)
+    assert.equal(await panel.getByRole('button', { name: '6. 実 4B 1 トークン' }).isDisabled(), true)
     assert.equal(verifyCalls, 0)
     await cache.getByRole('button', { name: '公式サイズとキャッシュを調査' }).click()
     await cache.getByRole('alert').filter({ hasText: 'HTTP 403' }).waitFor()
@@ -170,7 +170,7 @@ async function main() {
     const inspect = cache.getByRole('button', { name: '公式サイズとキャッシュを調査' })
     const lockAvailable = name => page.evaluate(name => navigator.locks.request(name, { ifAvailable: true }, lock => !!lock), name)
     const assertLocksReleased = async () => {
-      await page.waitForFunction(button => ![...document.querySelectorAll('button')].find(el => el.textContent === button)?.disabled, '不足分を復旧 / 再開')
+      await page.waitForFunction(button => [...document.querySelectorAll('button')].find(el => el.textContent === button)?.disabled === false, '3. 不足分を復旧 / 再開')
       assert.equal(await lockAvailable('axforge-qwen35-4b'), true)
       assert.equal(await lockAvailable('axforge-qwen35-4b-session'), true)
     }
@@ -213,7 +213,7 @@ async function main() {
     assert.equal(Number(await all.getAttribute('value')), durable)
     assert.equal(Number(await all.getAttribute('max')), denominator)
     assert.equal(await repair.isDisabled(), true)
-    assert.equal(await panel.getByRole('button', { name: '2. 既存キャッシュ・3 グラフ検証' }).isDisabled(), true)
+    assert.equal(await panel.getByRole('button', { name: '5. 既存キャッシュ・3 グラフ検証' }).isDisabled(), true)
     const lock = await page.evaluate(() => navigator.locks.request('axforge-qwen35-4b', { ifAvailable: true }, lock => !!lock))
     assert.equal(lock, false)
     await cache.getByRole('button', { name: '取得を中断' }).click()

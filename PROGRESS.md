@@ -627,3 +627,42 @@ ChatGPT に変更箇所を対象として最終確認を依頼した。レビュ
 | `npm run typecheck`、`npm run build -- --base=/AxForge/` | 合格。製品依存はロックファイルどおり。ビルドに既存のチャンクサイズ警告あり。 |
 
 この環境から固定リビジョンの公式 API に接続する試行は Cloud の CONNECT プロキシで403となり、配布元からの応答は未取得。公式メタデータと CDN の Range／CORS、Safari の OPFS と Web Locks の挙動、iPhone での実4B推論は未確認。ブラウザーの実 OPFS／Web Locks を使う回帰試験には模擬データを使用した。
+
+## 別サイト iframe 推論基盤（第1回）
+
+開始点は最新の `main` の `cd4506e96033f95bc462e17463097a6666a1dffa`。作業ブランチは `feat/cross-site-iframe-inference`。第2回以降の変更も同じ Draft PR に追加する。[Draft PR #13](https://github.com/AxsisAxsis0807/AxForge/pull/13)
+
+| 範囲 | 実装・確認対象 |
+| --- | --- |
+| A | 共通の順次実行処理にステージ実行関数を渡す。既定は Sequential Worker。iframe 選択は小型診断に限定し、分割前の比較も既存 Worker で計算する。 |
+| B・C | ステージ別の URL、接続、初期化、実行、再接続、通信診断。親は設定 URL の origin を宛先に指定し、子は `window.parent` と設定済みの親 origin を照合する。以降は専用 MessagePort を使い、プロトコル版、ステージ ID、要求 ID、実行 ID、テンソル仕様を検証する。3秒間隔で応答を確認し、接続・実行・応答に30秒の期限を設ける。 |
+| D | 停止・異常終了時は保留要求を拒否し、ポートと iframe を破棄する。子も終了通知・ページ離脱で Worker を中止する。既存の最終出力・後続ステージが参照するバッファは保持し、他は所有権を移転する。キャッシュの削除処理は含まない。GC の実行や物理 RAM の即時解放時刻は未計測。 |
+| E | 既存小型モデルで分割前の出力・状態とバイト単位で比較し、期待出力 `8,11,14,17` を照合する。 |
+| F | 既存の操作番号 1〜7 を維持し、8〜12 に方式切替、ステージ URL、接続・再接続、軽量テスト、停止、ログのコピーを追加。要求の往復時間には実行時の Worker 起動・処理・解放も含む。 |
+
+### ローカル試験と設定
+
+1. 親画面の origin をステージ側のビルドで `VITE_IFRAME_PARENT_ORIGINS` に指定する。複数の親はカンマ区切りで指定する。スキームとポートを含む origin を使い、パスやワイルドカードは指定しない。未設定時は接続を受け付けない。
+2. 親画面の診断 UI に各ステージの `iframe-stage.html` の URL を入力する。既定値は親側のビルド環境変数 `VITE_IFRAME_STAGE_1_URL`、`VITE_IFRAME_STAGE_2_URL`、`VITE_IFRAME_STAGE_3_URL` でも指定できる。子の HTML と同じビルドのアセットを一緒に配信する。親と異なる origin を使い、ローカルループバック以外は HTTPS を使う。
+3. 手順 8 で方式を選び、9 で全ステージを初期化、10 でテスト、11 で停止、12 でログをコピーする。停止後に 9 で接続し直せる。
+4. 自動テストは `VITE_IFRAME_PARENT_ORIGINS=http://127.0.0.1:4173 npm run build -- --base=/AxForge/` でビルドし、`npm run preview -- --host 127.0.0.1 --port 4173 --base=/AxForge/` を起動して、Playwright と Chromium が使える環境で `node tests/iframe-inference.cjs` を実行する。テストがステージに3つのローカルポートを割り当てる。
+
+### 未確認と第2回への引き継ぎ
+
+- iPhone Safari のフォアグラウンド・復帰時のハートビート、WebGPU、iframe 終了挙動を実機で測定する。ローカル試験の4 origin は同じループバックサイトの別ポートであり、異なる登録可能ドメインでの動作と Safari の独立 WebContent プロセス割り当ては未確認。
+- 拡張する際は、固定 Qwen3.5 4B・固定リビジョン・12/12/8 層と既存のグラフ／ハッシュ／重み範囲検証を維持したうえで、ステージジョブ、OPFS の重み供給、状態の所有権と解放単位を設計する。通信相手の origin と配信時の埋め込みポリシーを決めてから実機試験を行う。
+- 実4Bの iframe 統合、OPFS からの重み供給、モデルセッション常駐と高速化、Memory Sweeper、通常チャット連携、無料ホスティングへの本番配置は依頼範囲に沿って延期した。第1回のローカルテストに外部ホスティングや課金は不要。
+
+### 検証結果
+
+| 実行 | 結果 |
+| --- | --- |
+| `npm run typecheck`、`npm run build -- --base=/AxForge/` | 合格。親 origin の設定あり・なしでビルド。既存のチャンクサイズ警告あり。 |
+| `node tests/iframe-inference.cjs` | 合格。Chromium 156、親と3ステージの4 origin、ソフトウェア WebGPU。接続、順次実行、転送後のバッファ切り離し、出力・状態比較、繰り返し実行、実行中停止、ロック解放、再接続、iframe 再読み込み検知、接続とハートビートのタイムアウトを確認。不正 origin・送信元・版・ステージ、不正テンソル、要求・実行の再送、古い実行 ID の応答を拒否し、既存 Worker に戻して実行した。 |
+| `node tests/three-stage.cjs` | 合格。小型 WebGPU・JSPI、順次解放、明示中断、Web Lock 解放。任意の実 ONNX ケースはモデルファイル未提供のため未実行。 |
+| `node tests/three-stage-core.cjs` | 合格。固定 ORT Web WASM、小型分割の数値一致、状態ルーティング、失敗経路、FP16 変換。 |
+| `node tests/cache-recovery.cjs` | 合格。実 OPFS・模擬 HTTP。ハッシュ、破損、Range 再開、正常キャッシュ保持、上限を超えた書き込み、部分データの復旧。 |
+| `node tests/cache-recovery-ui.cjs` | 合格。実 OPFS／Web Locks、模擬 HTTP・Worker 障害・グラフ検証。最新の操作番号にテストのセレクタを合わせ、ボタンが存在して有効になってからロック解放を確認した。 |
+| 差分の自己レビュー | 通信相手の照合、応答の相関、部分接続失敗、停止後の参照・ロック、既存処理が扱うモデルと OPFS の範囲を確認。 `git diff --check` 合格。 |
+
+ブラウザー検証には npm のロックファイルを使用。NuGet に接続できなかったため、ブラウザー試験に不要な ONNX Runtime Node の追加 CUDA バイナリの取得をスキップした。Playwright は作業用ディレクトリにインストールした。

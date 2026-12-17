@@ -21,11 +21,11 @@ async function main() {
     async function open() {
       await page.goto(base)
       await page.getByRole('button', {name:'推論検証',exact:true}).click()
-      await page.getByRole('button', {name:'三段階推論実験',exact:true}).click({timeout:30000})
+      await page.getByRole('button', {name:'1. 三段階推論実験',exact:true}).click({timeout:30000})
       return page.getByRole('region',{name:'三段階推論実験'})
     }
     let panel = await open()
-    await panel.getByRole('button',{name:'1. 小型三分割テスト'}).click()
+    await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
     await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.outcome !== 'running' && JSON.parse(localStorage.getItem(key))?.outcome, key,{timeout:120000})
     let record = await journal()
     assert.equal(record.outcome,'success',JSON.stringify(record))
@@ -36,11 +36,11 @@ async function main() {
     assert.equal(ends.length,4)
     for (let i=0;i<3;i++) assert.ok(ends[i].at<=starts[i+1].at)
     assert.equal(record.events.filter(e=>e.phase.endsWith('セッション解放完了')).length,4)
-    assert.ok(await panel.getByRole('button',{name:'3. 実 4B 1 トークン'}).isDisabled())
+    assert.ok(await panel.getByRole('button',{name:'6. 実 4B 1 トークン'}).isDisabled())
     console.log('PASS: independent reference + three WebGPU sessions, ordered release, exact output')
     if (await page.evaluate(() => typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function')) {
       await panel.getByRole('combobox').selectOption('JSPI')
-      await panel.getByRole('button',{name:'1. 小型三分割テスト'}).click()
+      await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
       await page.waitForFunction(key => {const r=JSON.parse(localStorage.getItem(key));return r?.backend==='JSPI' && r.outcome!=='running'},key,{timeout:120000})
       const jspi=await journal()
       assert.equal(jspi.outcome,'success',JSON.stringify(jspi))
@@ -50,7 +50,7 @@ async function main() {
     }
     // Termination on user cancellation, and no automatic launch of next stage.
     await context.route('**/assets/stage.worker-*.js', route=>route.fulfill({status:200,contentType:'text/javascript',body:'self.onmessage=()=>{}'}))
-    await panel.getByRole('button',{name:'1. 小型三分割テスト'}).click()
+    await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
     await page.waitForFunction(key=>{const r=JSON.parse(localStorage.getItem(key));return r?.outcome==='running' && r.events.length>0},key)
     await panel.getByRole('button',{name:'三段階推論を中断'}).click()
     await page.waitForFunction(key=>JSON.parse(localStorage.getItem(key))?.outcome==='cancelled',key)
@@ -80,7 +80,7 @@ async function main() {
         }
         await write('manifest.json',JSON.stringify({revision,files}))
       }, {assets,revision})
-      await panel.getByRole('button',{name:'2. 既存キャッシュ・3 グラフ検証'}).click()
+      await panel.getByRole('button',{name:'5. 既存キャッシュ・3 グラフ検証'}).click()
       await page.waitForFunction(key=>{
         const r=JSON.parse(localStorage.getItem(key));return r?.check==='verify' && r.outcome!=='running'
       },key,{timeout:120000})
@@ -88,7 +88,7 @@ async function main() {
       assert.equal(record.outcome,'failed')
       assert.match(record.error,/既存外部重みが不足/)
       assert.equal(record.events.filter(e=>e.phase.endsWith('分割グラフ検証済み')).length,3)
-      assert.ok(await panel.getByRole('button',{name:'3. 実 4B 1 トークン'}).isDisabled())
+      assert.ok(await panel.getByRole('button',{name:'6. 実 4B 1 トークン'}).isDisabled())
       console.log('PASS: actual Qwen graph reconstruction hashes match all 3; missing weights rejected')
       panel=await open()
       await panel.getByText('前回の記録:',{exact:false}).click()

@@ -11,6 +11,7 @@ export type StageStatus = {
   state: StageState
   milliseconds?: number
   heartbeatMs?: number
+  timing?: '接続・初期化' | '実行往復'
   error?: string
 }
 type Pending = {
@@ -123,7 +124,7 @@ class IframeStage {
     this.update({ state: '初期化中' })
     await this.exchange('init', 'ready', 0)
     if (!this.port) throw stopped()
-    this.update({ state: '待機中', milliseconds: performance.now() - started })
+    this.update({ state: '待機中', timing: '接続・初期化', milliseconds: performance.now() - started })
     this.scheduleHeartbeat()
   }
 
@@ -148,19 +149,21 @@ class IframeStage {
     const reply = await this.exchange('run', 'result', runId, packets, transfer)
     if (!this.port) throw stopped()
     const output = checkedPackets(reply.packets, step.outputs)
-    this.update({ state: '待機中', milliseconds: performance.now() - started })
+    this.update({ state: '待機中', timing: '実行往復', milliseconds: performance.now() - started })
     return output
   }
 
-  dispose(error?: unknown) {
+  dispose(reason: Error, error?: unknown) {
     window.clearTimeout(this.heartbeat)
-    for (const pending of this.pending.values()) pending.reject(stopped())
+    for (const pending of this.pending.values()) pending.reject(reason)
     this.pending.clear()
     if (this.port) {
       const port = this.port
       this.port = undefined
       try {
         port.postMessage({ version: iframeVersion, stage: this.options.stage, requestId: ++this.requestId, runId: 0, kind: 'release' })
+      } catch {
+        // The remote endpoint may already be gone. Continue local teardown.
       } finally {
         port.onmessage = null
         port.onmessageerror = null
@@ -255,11 +258,12 @@ export class CrossSiteIframeBackend {
 
   private release(failedStage?: StageId, error?: unknown) {
     window.removeEventListener('pagehide', this.pageHide)
-    this.operation?.abort(error ?? stopped())
+    const reason = error instanceof Error ? error : stopped()
+    this.operation?.abort(reason)
     this.operation = undefined
     const clients = this.stages
     this.stages = []
     this.state = 'idle'
-    clients.forEach((client, index) => client.dispose(stageIds[index] === failedStage ? error : undefined))
+    clients.forEach((client, index) => client.dispose(reason, stageIds[index] === failedStage ? error : undefined))
   }
 }
