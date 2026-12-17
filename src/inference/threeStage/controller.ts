@@ -132,6 +132,7 @@ export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: 
     if (checked.hashes?.length !== 3) throw new Error('分割グラフを検証できませんでした。')
     const tokenized = await run({ kind: 'tokenize', prompt }, [], 'トークナイザー')
     if (!tokenized.ids?.length) throw new Error('入力トークンを生成できませんでした。')
+    report('入力トークン計測', { inputTokens: tokenized.ids.length, requestedOutputTokens: count })
     let ids = tokenized.ids
     let state = startState()
     let past = 0
@@ -168,6 +169,13 @@ export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: 
       if (id < 0) throw new Error('生成トークンがありません。')
       past += length
       state = nextState(output, past)
+      report('継続状態サイズ計測', {
+        token: step + 1,
+        contextTokens: past,
+        stateTensors: Object.keys(state).length,
+        stateBytes: Object.values(state).reduce((sum, packet) => sum + packet.buffer.byteLength, 0),
+        logitsBytes: logits.buffer.byteLength,
+      })
       generated.push(id)
       ids = [id]
       report('実 4B トークン計算完了', { token: step + 1, id, contextTokens: past, milliseconds: performance.now() - started })
