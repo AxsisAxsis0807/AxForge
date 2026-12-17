@@ -454,3 +454,6 @@ Commits 5343453, 1bb57cf, 8d00a5f: inspected actual pinned recipe (64 FP16 prese
 User device evidence on build d462ca1: Asyncify small three-stage fixture PASS, 4/4 workers, exact [8,11,14,17]. Cache verify failed after 13 ms before loading model; manifest missing/invalid or revision mismatch not yet distinguished. 57d241f adds read-only revision diagnostics; no cache writes/deletion/download. Compatibility remains unverified; fixed revision gate retained. Build and regression pending.
 
 - b4cc9b6 / 8fa0171: read-only OPFS inventory fallback for exact pinned revision, including graph, shard and tokenizer presence. Existing graph hash and weight range checks remain in verify. No persisted manifest repair, no cross-revision acceptance (weight identity not established), no downloads or deletion. Build and regression not executed.
+
+## PR #10
+Device build 65ff55c: manifest null; pinned inventory missing decoder graph, two decoder shards, tokenizer.json and tokenizer_config.json. Embedding files present by inventory, integrity not established. Added all-revision metadata reporting (50dab6b, f3e4ba2). No cross-revision reuse or writes. Need device inventory before deciding repair; build/regression pending.

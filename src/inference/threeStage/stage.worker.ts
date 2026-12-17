@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
 import type * as Ort from 'onnxruntime-web/webgpu'
-import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision } from '../storage'
+import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions } from '../storage'
 import { openExternalWeights } from '../externalWeights'
 import { createInitializationTrace } from '../initializationTrace'
 import { observeGpu } from '../gpuTrace'
@@ -18,6 +18,12 @@ async function manifest(report?: Reporter) {
   const saved = await readManifest()
   report?.('キャッシュ管理情報', { savedRevision: saved?.revision ?? null, requiredRevision: plan.revision })
   if (!saved || saved.revision !== plan.revision) {
+    if (report) {
+      for (const revision of await listCachedRevisions()) {
+        const entry = await inventoryCachedRevision(revision)
+        report('保存済みリビジョン一覧', { revision, files: entry?.files ?? {} })
+      }
+    }
     const inventory = await inventoryCachedRevision(plan.revision)
     if (inventory) {
       const required = [plan.source_graph, embedding.graph, embedding.weight,
