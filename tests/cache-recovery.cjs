@@ -13,7 +13,19 @@ const workerSource = `
     const ranges = []
     const responses = Array.isArray(response) ? [...response] : [response]
     if (options?.quota) {
-      FileSystemFileHandle.prototype.createWritable = async () => { throw new DOMException('fixture', 'QuotaExceededError') }
+      const original = FileSystemFileHandle.prototype.createWritable
+      FileSystemFileHandle.prototype.createWritable = async function () {
+        const writer = await original.call(this)
+        const write = writer.write.bind(writer)
+        writer.write = async data => {
+          await write(data)
+          throw new DOMException('fixture', 'QuotaExceededError')
+        }
+        return writer
+      }
+    }
+    if (options?.unsupportedMove) {
+      FileSystemFileHandle.prototype.move = async () => { throw new DOMException('fixture', 'NotSupportedError') }
     }
     self.fetch = async (_url, options) => {
       range = options.headers?.Range
@@ -205,6 +217,9 @@ async function main() {
     assert.equal((await call('secure-cdn.onnx', { text: 'abcdef', url: 'https://cdn.example.test/signed' })).result, 6)
     assert.match((await call('insecure-cdn.onnx', { text: 'abcdef', url: 'http://cdn.example.test/signed' })).error, /HTTPS/)
     assert.equal(await file(name('insecure-cdn.onnx')), null)
+
+    assert.equal((await call('no-move.onnx', { text: 'abcdef' }, undefined, { unsupportedMove: true })).result, 6)
+    await assertComplete('no-move.onnx')
 
     const quota = 'quota.onnx'
     await file(name(quota), 'old')
