@@ -99,14 +99,13 @@ export async function clearCache() {
 
 export async function writeManifest(manifest: Manifest) {
   const handle = await (await directory(true)).getFileHandle(manifestName, { create: true })
-  const writer = await handle.createSyncAccessHandle()
+  const writer = await handle.createWritable()
   try {
-    const data = new TextEncoder().encode(JSON.stringify(manifest))
-    writer.truncate(0)
-    if (writer.write(data, { at: 0 }) !== data.byteLength) throw new Error('キャッシュ情報を書き込めませんでした。')
-    writer.flush()
-  } finally {
-    writer.close()
+    await writer.write(JSON.stringify(manifest))
+    await writer.close()
+  } catch (error) {
+    await writer.abort().catch(() => {})
+    throw error
   }
 }
 
@@ -128,6 +127,99 @@ export async function discoverRevision(signal: AbortSignal, revision?: string) {
   }
 }
 
+async function validFile(file: File | undefined, path: string, expected: number) {
+  if (!file || file.size !== expected) return false
+  if (!path.endsWith('.json')) return true
+  try {
+    const value = JSON.parse(await file.text())
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+  } catch (error) {
+    if (error instanceof SyntaxError) return false
+    throw error
+  }
+}
+
+function writeAt(writer: FileSystemSyncAccessHandle, bytes: Uint8Array<ArrayBuffer>, at: number) {
+  if (writer.write(bytes, { at }) !== bytes.byteLength) throw new Error('モデルファイルの書き込みが途切れました。')
+}
+
+async function receive(
+  revision: string, path: string, expected: number, partial: FileSystemFileHandle,
+  offset: number, signal: AbortSignal, report: (loaded: number, total?: number) => void,
+) {
+  const response = await fetch(modelUrl(revision, path), {
+    signal, cache: 'no-store', headers: offset ? { Range: `bytes=${offset}-` } : undefined,
+  })
+  try {
+    const range = response.headers.get('content-range')
+    if (response.status === 206 && offset > 0) {
+      const encoding = response.headers.get('content-encoding')
+      const length = response.headers.get('content-length')
+      if (range !== `bytes ${offset}-${expected - 1}/${expected}` ||
+          (encoding && encoding !== 'identity') || (length !== null && length !== String(expected - offset))) {
+        throw new Error(`${path}: Content-Range または応答サイズが一致しません。`)
+      }
+    } else if (response.status === 200 && range === null) {
+      // A server that ignores Range returned the whole file.
+      offset = 0
+    } else {
+      throw new Error(`${path} の取得に失敗しました (HTTP ${response.status})。`)
+    }
+    if (!response.body) throw new Error(`${path}: 応答本文がありません。`)
+
+    const reader = response.body.getReader()
+    try {
+      const writer = await partial.createSyncAccessHandle()
+      try {
+        signal.throwIfAborted()
+        if (offset === 0) {
+          writer.truncate(0)
+          writer.flush()
+        } else if (writer.getSize() !== offset) {
+          throw new Error(`${path}: 再開位置が変更されました。`)
+        }
+        let loaded = offset
+        let lastReport = performance.now()
+        let finalByte: number | undefined
+        report(loaded, expected)
+        while (true) {
+          const chunk = await reader.read()
+          signal.throwIfAborted()
+          if (chunk.done) break
+          if (!chunk.value.byteLength) continue
+          const end = loaded + chunk.value.byteLength
+          if (end > expected) {
+            writer.truncate(offset)
+            writer.flush()
+            throw new Error(`${path}: 取得サイズが配布サイズを超えています。`)
+          }
+          // Keep the file shorter than expected until EOF validates the response.
+          const isLast = end === expected
+          const bytes = isLast ? chunk.value.subarray(0, -1) : chunk.value
+          writeAt(writer, bytes, loaded)
+          writer.flush()
+          loaded = end
+          if (isLast) finalByte = chunk.value[chunk.value.byteLength - 1]
+          if (!isLast && performance.now() - lastReport > 200) {
+            report(loaded, expected)
+            lastReport = performance.now()
+          }
+        }
+        if (loaded !== expected || finalByte === undefined) throw new Error(`${path}: 取得サイズが一致しません。`)
+        writeAt(writer, Uint8Array.of(finalByte), expected - 1)
+        writer.flush()
+      } finally {
+        writer.close()
+      }
+    } finally {
+      await reader.cancel().catch(() => {})
+      reader.releaseLock()
+    }
+  } finally {
+    if (response.body && !response.body.locked) await response.body.cancel().catch(() => {})
+  }
+}
+
 export async function downloadFile(
   revision: string,
   path: string,
@@ -136,58 +228,37 @@ export async function downloadFile(
   report: (loaded: number, total?: number) => void,
 ) {
   signal.throwIfAborted()
-  const existing = await cachedFile(revision, path)
-  if (existing?.size && expected === undefined) {
-    throw new Error(`${path}: 配布サイズを確認できないため、取得済みファイルを保持しました。`)
+  if (expected === undefined || !Number.isSafeInteger(expected) || expected <= 0) {
+    throw new Error(`${path}: 配布サイズを確認できませんでした。`)
   }
-  if (expected && existing?.size === expected) {
-    if (!path.endsWith('.json')) return expected
-    try {
-      const value = JSON.parse(await existing.text())
-      if (value && typeof value === 'object' && !Array.isArray(value)) return expected
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error
-    }
+  const name = filename(revision, path)
+  if (await validFile(await cachedFile(revision, path), path, expected)) return expected
+
+  const folder = await directory(true)
+  // The prefix keeps partial files out of the legacy cache and manifest inventory.
+  const partialName = '@partial-' + name
+  const partial = await folder.getFileHandle(partialName, { create: true })
+  let file = await partial.getFile()
+  if (!await validFile(file, path, expected)) {
+    await receive(revision, path, expected, partial, file.size < expected ? file.size : 0, signal, report)
+    file = await partial.getFile()
+    if (!await validFile(file, path, expected)) throw new Error(`${path}: 保存したモデルファイルが不正です。`)
   }
 
-  const response = await fetch(modelUrl(revision, path), { signal, cache: 'no-store' })
-  if (!response.ok || !response.body) throw new Error(`${path} の取得に失敗しました (HTTP ${response.status})。`)
-  const total = expected
-  const folder = await directory(true)
-  const name = filename(revision, path)
-  const handle = await folder.getFileHandle(name, { create: true })
-  const writer = await handle.createSyncAccessHandle()
-  const reader = response.body.getReader()
-  let loaded = 0
-  let lastReport = 0
-  try {
-    writer.truncate(0)
-    report(0, total)
-    while (true) {
-      signal.throwIfAborted()
-      const chunk = await reader.read()
-      if (chunk.done) break
-      if (writer.write(chunk.value, { at: loaded }) !== chunk.value.byteLength) {
-        throw new Error(`${path} の保存中に書き込みが途切れました。`)
-      }
-      loaded += chunk.value.byteLength
-      if (performance.now() - lastReport > 200) {
-        report(loaded, total)
-        lastReport = performance.now()
-      }
-    }
-    signal.throwIfAborted()
-    if (!loaded || (total && loaded !== total)) throw new Error(`${path} の取得サイズが一致しません。`)
-    writer.flush()
-    report(loaded, total)
-    return loaded
-  } catch (error) {
-    writer.truncate(0)
-    throw error
-  } finally {
-    writer.close()
-    await reader.cancel().catch(() => {})
+  signal.throwIfAborted()
+  // Chromium can rename within OPFS. Use an atomic writable stream on Safari.
+  const movable = partial as FileSystemFileHandle & { move?: (name: string) => Promise<void> }
+  const existing = await cachedFile(revision, path)
+  if (await validFile(existing, path, expected)) return expected
+  if (!existing && movable.move) {
+    await movable.move(name)
+  } else {
+    const destination = await folder.getFileHandle(name, { create: true })
+    await file.stream().pipeTo(await destination.createWritable(), { signal })
+    await folder.removeEntry(partialName)
   }
+  report(expected, expected)
+  return expected
 }
 
 /** Read-only inventory for the pinned revision; never writes a manifest. */
@@ -222,4 +293,21 @@ export async function listCachedRevisions() {
     if (!isMissing(error)) throw error
   }
   return [...revisions].sort()
+}
+
+/** Inventory the entire model-cache folder, including legacy and partial names. */
+export async function inventoryCacheFiles() {
+  const files: { name: string; size: number }[] = []
+  async function visit(folder: FileSystemDirectoryHandle, prefix: string) {
+    for await (const [name, handle] of folder.entries()) {
+      if (handle.kind === 'directory') await visit(handle as FileSystemDirectoryHandle, prefix + name + '/')
+      else files.push({ name: prefix + name, size: (await (handle as FileSystemFileHandle).getFile()).size })
+    }
+  }
+  try {
+    await visit(await directory(), '')
+  } catch (error) {
+    if (!isMissing(error)) throw error
+  }
+  return files.sort((left, right) => left.name.localeCompare(right.name))
 }

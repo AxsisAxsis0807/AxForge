@@ -3,7 +3,9 @@
 
 import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, type WasmRuntime, buildId, stages } from './protocol'
 import { createInitializationTrace } from './initializationTrace'
-import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, verifyManifest, writeManifest } from './storage'
+import { clearCache, discoverRevision, downloadFile, readManifest, verifyManifest, writeManifest } from './storage'
+
+import { pinnedCacheFiles, plan } from './threeStage/recipe'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const emit = (message: Update) => worker.postMessage(message)
@@ -120,40 +122,36 @@ function reserveModelSession() {
 }
 
 async function download(signal: AbortSignal) {
-  const existing = await readManifest()
-  const metadata = existing
-    ? { ...existing, sizes: new Map(Object.entries(existing.files)) }
-    : await discoverRevision(signal, await findCachedRevision())
-  const { revision, license } = metadata
-  const sizes = new Map<string, number | undefined>(metadata.sizes)
-  const files: Record<string, number> = {}
+  const { revision, license, sizes } = await discoverRevision(signal, plan.revision)
   const config = 'config.json'
-  files[config] = await downloadFile(revision, config, sizes.get(config), signal, (received, total) => {
-    emit({ type: 'progress', file: config, received, total })
-  })
-  const { planFiles } = await openEngine()
-  let paths: string[]
-  try {
-    paths = await planFiles(revision, sizes)
-  } catch (error) {
-    if (!existing) throw error
-    const pinned = await discoverRevision(signal, revision)
-    for (const [path, size] of pinned.sizes) if (!sizes.has(path)) sizes.set(path, size)
-    paths = await planFiles(revision, sizes)
+  const expectedSize = (path: string) => {
+    const size = sizes.get(path)
+    if (size === undefined || !Number.isSafeInteger(size) || size <= 0) {
+      throw new Error(`${path}: 固定リビジョンの配布サイズを確認できませんでした。`)
+    }
+    return size
   }
-  const expected = paths.map((path) => sizes.get(path))
-  const total = expected.every((size) => typeof size === 'number')
-    ? expected.reduce<number>((sum, size) => sum + (size ?? 0), files[config])
-    : undefined
+  pinnedCacheFiles.forEach(expectedSize)
+  const configSize = expectedSize(config)
+  const files: Record<string, number> = {
+    [config]: await downloadFile(revision, config, configSize, signal, (received, total) => {
+      emit({ type: 'progress', file: config, received, total })
+    }),
+  }
+  const { planFiles } = await openEngine()
+  const paths = [...new Set([...pinnedCacheFiles, ...await planFiles(revision, sizes)])].filter(path => path !== config)
+  const total = paths.map(expectedSize).reduce((sum, size) => sum + size, configSize)
   let completed = files[config]
   for (const path of paths) {
-    files[path] = await downloadFile(revision, path, sizes.get(path), signal, (received) => {
+    files[path] = await downloadFile(revision, path, expectedSize(path), signal, (received) => {
       emit({ type: 'progress', file: path, received: completed + received, total })
     })
     completed += files[path]
   }
+  const manifest = { revision, files, license }
+  await verifyManifest(manifest, () => {})
   signal.throwIfAborted()
-  await writeManifest({ revision, files, license })
+  await writeManifest(manifest)
   emit({ type: 'progress', file: '完了', received: completed, total: completed })
 }
 

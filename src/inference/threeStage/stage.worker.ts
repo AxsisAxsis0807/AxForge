@@ -1,12 +1,12 @@
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
 import type * as Ort from 'onnxruntime-web/webgpu'
-import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions } from '../storage'
+import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions, inventoryCacheFiles } from '../storage'
 import { openExternalWeights } from '../externalWeights'
 import { createInitializationTrace } from '../initializationTrace'
 import { observeGpu } from '../gpuTrace'
 import { trackWeights } from '../weightProgress'
-import { embedding, hash, plan, reconstruct } from './recipe'
+import { embedding, hash, pinnedCacheFiles, plan, reconstruct } from './recipe'
 import { type Job, type Reporter, type Request, type Result, type WorkerMessage } from './protocol'
 import { transferList, validatePacket, view, type Packet, type Packets, type PacketType } from './tensors'
 
@@ -19,6 +19,7 @@ async function manifest(report?: Reporter) {
   report?.('キャッシュ管理情報', { savedRevision: saved?.revision ?? null, requiredRevision: plan.revision })
   if (!saved || saved.revision !== plan.revision) {
     if (report) {
+      report('OPFS ファイル一覧', { files: await inventoryCacheFiles() })
       for (const revision of await listCachedRevisions()) {
         const entry = await inventoryCachedRevision(revision)
         report('保存済みリビジョン一覧', { revision, files: entry?.files ?? {} })
@@ -26,15 +27,11 @@ async function manifest(report?: Reporter) {
     }
     const inventory = await inventoryCachedRevision(plan.revision)
     if (inventory) {
-      const required = [plan.source_graph, embedding.graph, embedding.weight,
-        ...plan.stages.flatMap(stage => stage.external_locations.map(path => 'onnx/' + path)),
-        'tokenizer.json', 'tokenizer_config.json']
-      const missing = required.filter(path => !inventory.files[path])
-      if (!missing.length) {
-        report?.('固定キャッシュ読み取り専用復旧', { revision: inventory.revision, files: Object.keys(inventory.files).length })
-        return inventory
+      const missing = pinnedCacheFiles.filter(path => !inventory.files[path])
+      if (missing.length) {
+        throw new Error('固定リビジョンのキャッシュが不完全です: ' + [...new Set(missing)].join(', ') + '。既存ファイルは保持されています。')
       }
-      throw new Error('固定リビジョンのキャッシュが不完全です: ' + [...new Set(missing)].join(', ') + '。既存ファイルは保持されています。')
+      throw new Error('モデルをダウンロード / 修復から固定リビジョンの配布サイズを照合してください。')
     }
   }
   if (!saved) {
@@ -121,6 +118,8 @@ async function run(job: Job, report: Reporter): Promise<Result> {
         throw new Error(`既存外部重みが不足しています: ${path}`)
       }
     }
+    const missing = pinnedCacheFiles.filter(path => !Object.hasOwn(saved.files, path))
+    if (missing.length) throw new Error('固定リビジョンのキャッシュが不完全です: ' + missing.join(', '))
     report('外部重み範囲検証完了', { revision: saved.revision, files: Object.keys(required).length })
     return { hashes }
   }
