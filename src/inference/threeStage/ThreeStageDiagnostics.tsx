@@ -171,6 +171,16 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       <p>差（今回 − 前回）: {((journal.finished - journal.started - previous.finished + previous.started) / 1000).toFixed(2)} 秒</p>
       <p>ビルド: {previous.build} → {journal.build}</p>
     </details>}
+    {journal && journal.events.some(event => event.phase === '継続状態サイズ計測') && <details>
+      <summary>トークン別の継続状態容量</summary>
+      <p>論理バッファ容量のみ。端末全体の RAM 使用量ではありません。</p>
+      {journal.events.filter(event => event.phase === '継続状態サイズ計測').map((event, index) => {
+        const v = event.values
+        const bytes = v?.stateBytes
+        const logits = v?.logitsBytes
+        return <p key={index}>Token {String(v?.token ?? '?')} · Context {String(v?.contextTokens ?? '?')} · 状態 {String(v?.stateTensors ?? '?')} 個 · {typeof bytes === 'number' ? (bytes / 1048576).toFixed(2) + ' MiB' : '不明'} · logits {typeof logits === 'number' ? (logits / 1048576).toFixed(2) + ' MiB' : '不明'}</p>
+      })}
+    </details>}
     {journal && <details>
       <summary>Worker 工程別の実測時間</summary>
       <p>起動要求から終了要求完了までの経過時間です。物理メモリの解放時間ではありません。</p>
