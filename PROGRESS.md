@@ -444,3 +444,7 @@ Commits d539728, ad87fec, f0eedc8, 1732a03, b7eb0e9 extend decoder jobs with fin
 ## PR #8 — pinned shape and cleanup review
 
 Commits 5343453, 1bb57cf, 8d00a5f: inspected actual pinned recipe (64 FP16 present states; KV names present.N.key/value), validate dynamic total_sequence_length by recipe symbol rather than incorrect name prefix, add genuine terminal omission and missing-required-output test, attempt session release even on tensor disposal failure. Build/device verification pending; no merge.
+
+## PR #8 — cleanup and continuation validation
+
+7a9584e: nested cleanup attempts ensure weight close failure does not skip session release and GPU cleanup attempts. 80e707d: validate past sequence length by pinned shape symbol. Source review only; build and tests remain pending. No merge.
