@@ -496,3 +496,87 @@ Device build 65ff55c: manifest null; pinned inventory missing decoder graph, two
 8. **排他制御** — 同一タブの二重操作と別タブでの復旧・実推論起動を試し、ロック解放後に再試行する。
 9. **実グラフと推論ゲート** — 不完全状態で実推論が始まらず、復旧後に既存のグラフハッシュと外部重み範囲検証を通過するか確認する。
 10. **実機の最終確認と PR** — 端末・Safari・ビルドを記録し、小型比較から実 1 / 2 トークンへ進む。結果を模擬試験と区別し、PR #11 の Draft 状態を確認する。
+
+## PR #11 追加修正・完全性監査
+
+開始時の Draft PR #11 は open、未マージ、HEAD `744394f040add60434c04cc1afd6fa659e52b7a2`。全体比較は `f628af7a699f060a77c52e4045fda08b37ac5f01..HEAD`、追加修正は `744394f..HEAD`。監査対象の実装・テストは `2909d971af758ccdbda3a49c1a1041c4531f1075`。モデル `onnx-community/Qwen3.5-4B-ONNX-OPT`、固定 SHA `bb072268d0912bdc5cf4f41c8c6f53a03fd68624`、q4f16 と三段階のレシピ・継続状態は維持。
+
+### 要求と実装・検証の対応
+
+| 要求 | 実装と確認 | 状態・未確認 |
+| --- | --- | --- |
+| §2 無断省略禁止と作業再開 | `AGENTS.md` で分割読取・状態記録・網羅性照合を正式採用。PR 全体を基準からファイル別に比較。 | 文書化済み。AI エージェント本体への反映は対象外。 |
+| §3 同サイズ破損と manifest | Hugging Face の固定 SHA の `?blobs=true` を使用。Git の `blobId` は `blob <size>\0` を付加した SHA-1、LFS は `lfs.sha256` のペイロード SHA-256。LFS ポインタの Git ID は利用しない。取得済みファイル・再開後のファイル・manifest 公開前と読み込み時を照合。 | Mock の両型、同サイズ差し替え、manifest の不整合を実 OPFS で確認。公式 API は今回も HTTP 403 で、固定リビジョンが返す項目と値は未確認。 |
+| §3 不正な途中データ・終了直前 | EOF と長さ検証まで末尾1バイトを保留。再開データは最終ハッシュで検証。ハッシュなしはサイズ・JSON の検証と分けて UI に「完全性未確認」と表示。 | 毒入り途中データ、最終バイト直前の Worker 強制終了、再試行を模擬試験。ハッシュ未提供のバイナリの同サイズ破損は判定不能。 |
+| §4 OPFS 容量と中断 | 宛先なしで OPFS `move` が利用できる場合はコピーを省く。API 不在・シグネチャ非対応・NotSupportedError の場合は 1 MiB 分割でアトミック書き込みし、close 成功後に途中ファイルを削除。失敗・中断時は書き込みを abort し、旧ファイルと途中ファイルを保持。 | Chromium と注入エラーで確認。Safari の `move` 可否、実クォータ、プロセス RAM は未実測。安全な原子的移動がなければ追加容量を要する。 |
+| §5 Range / CORS | 206 の位置・総量・長さを厳密照合。隠れた Content-Range / 416 は本文を破棄し、Range なしで一度だけ 200 を要求。200 はディスク上のプレフィックスと照合し、不一致以降のみ切り詰める。最終 URL は HTTPS に限定。 | 正常・過不足・不正ヘッダー・隠れたヘッダー・416・切断・不一致を模擬試験。リダイレクトは fetch 設定と模擬最終 URL の検査。実 CDN の経路、Range 転送、CORS は未確認。公式 API とモデル配布 URL の通常の HEAD は HTTP 403。制限は回避していない。 |
+| §6–7 網羅性・10周監査 | 以下の全ファイル表・10観点結果を参照。既存の欠陥は変更・再検証し記録した。 | ローカルのコード・模擬試験範囲を監査済み。実機項目と独立監査が残る。 |
+| §8–10 回帰・制約・管理 | 既存テストを維持し追加。コミット単位で既存 PR に Push。自動マージなし。 | 下記実行結果とマージ判定を参照。 |
+
+公式 Hugging Face SDK は `files_metadata` で `blobs=true` を送信し、`siblings` の `size`、`blobId`、`lfs.sha256` と `pointerSize` を読み取る。その公開実装と照合した。固定モデルの実レスポンスは 403 のため未取得。[Hugging Face SDK](https://github.com/huggingface/huggingface_hub/blob/main/src/huggingface_hub/hf_api.py)
+
+MDN の互換データは Safari 15.2 以降に `move` を掲載している。公開 WebKit IDL の `move(destination, newName)` へ変更し、追加コピーを避ける経路を有効にした。端末上での支持状況とクォータは実機で再確認する。[ブラウザ互換データ](https://github.com/mdn/browser-compat-data/blob/main/api/FileSystemHandle.json) · [WebKit IDL](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/Modules/filesystem/FileSystemHandle.idl)
+
+### PR #11 全変更ファイル
+
+比較で列挙された各パスを個別に確認。長い `storage.ts` の差分を行範囲に分割し、他はファイル単位で確認。WebKit 対応修正後に差分追加分を再確認。第1回・第2回の履歴と今回の差分を同じ基準で追跡した。
+
+| ファイル | 目的・修正前 → 修正後 | 要求とテスト・確認結果 | 未確認 |
+| --- | --- | --- | --- |
+| `AGENTS.md` | 共通文書なし → 無断省略禁止・チェックポイントの正式仕様 | §2。要求と対照して文書レビュー | エージェント本体は対象外 |
+| `PROGRESS.md` | 診断のみの履歴 → 第1・2回、追加監査・再開範囲・試験結果を記録 | §2・6–10。差分とコミットを照合 | 実機記録 |
+| `THIRD_PARTY_NOTICES.md` | 既存 OSS 表記 → 新規依存の MIT 表記を追加 | §3・6。依存の LICENSE と照合 | なし |
+| `package.json` | 増分ハッシュ依存なし → `@noble/hashes@2.0.1` 固定 | §3。型確認・ビルド | Safari での実負荷 |
+| `package-lock.json` | 同依存なし → パッケージ版・解決先・integrity を固定 | §3。インストール・ビルド | なし |
+| `src/inference/cacheIntegrity.ts` | 公式ハッシュ照合なし → 型の厳密判定・1 MiB 増分処理 | §3・4。OPFS、UI ハッシュ試験 | 公式応答、iPhone 長時間処理 |
+| `src/inference/storage.ts` | 失敗時の切り詰め・サイズ中心 → 途中保持、厳密な Range、公式ハッシュ、原子的確定、全棚卸し | §3–5。OPFS 異常系、UI、初期化 | Safari 容量・CDN |
+| `src/inference/protocol.ts` | manifest がサイズのみ → 型付きの任意ハッシュを追加 | §3。型確認、旧 manifest、整合試験 | 実機の保存形式 |
+| `src/inference/cacheRecovery.ts` | ダウンロードに閉じた処理 → 固定 SHA の共通調査・進捗・照合・manifest 発行 | §3・5・6。復旧 UI テスト | 実配布ファイル一覧 |
+| `src/inference/cacheRecovery.worker.ts` | 復旧専用 Worker なし → 中断、共通ロック、端末調査 | §4・6・7。UI のロック、停止・再読込 | iPhone Worker の終了・ロック解放 |
+| `src/inference/CacheRecoveryPanel.tsx` | 手動の全体進捗のみ → 共通復旧 UI、完全性とサイズの区別、診断ログ | §3・6・7。UI テスト | 実機表示・永続性 |
+| `src/inference/Diagnostics.tsx` | 手動取得ボタン・全体進捗 → 共通 UI、復旧中の初期化ガード | §6–8。初期化回帰 | 実モデル起動 |
+| `src/inference/inference.worker.ts` | manifest 依存の取得 → 固定共通復旧、セッションロック | §3・6–8。初期化回帰 | 実端末の同時利用 |
+| `src/inference/threeStage/ThreeStageDiagnostics.tsx` | 読取検証のみ → 復旧からグラフ検証へ、実推論ゲート維持 | §6–8。UI 引き継ぎ、小型三段階 | 実グラフへの引き継ぎ |
+| `src/inference/threeStage/controller.ts` | 検証の固定タイムアウト → 実ハッシュ進捗時に検証監視を更新 | §3・7。小型三段階・UI | iPhone の長時間ハッシュ |
+| `src/inference/threeStage/recipe.ts` | 必須一覧が個別実装 → 固定レシピから共通一覧を派生 | §6–8。小型三段階、Python | 公式一覧との一致 |
+| `src/inference/threeStage/stage.worker.ts` | manifest なしの在庫推定 → 全棚卸しと必須一覧ガード、既存グラフ SHA・外部範囲検証維持 | §3・6–8。小型三段階・UI 引き継ぎ | 実 ONNX・外部範囲 |
+| `tests/cache-recovery.cjs` | OPFS 復旧試験なし → 第1回と追加の完全性・Range・容量・中断試験 | §3–5・8。Chromium 実 OPFS で実行 | Safari と実 CDN |
+| `tests/cache-recovery-ui.cjs` | 復旧 UI 試験なし → 固定メタデータ、両型ハッシュ、再試行、排他、グラフ検証引き継ぎ | §3・6–8。Chromium で実行 | 実グラフの結果は置換 |
+
+### 10周監査結果
+
+1. **網羅性** — 要求表と全ファイル表を Git で照合。公式データ・実機・独立監査の残範囲を切り出した。
+2. **モデル固定** — 配布先、固定 SHA、q4f16、必須リストを確認。別 SHA は診断対象のみ。既存レシピデータは変更なし。
+3. **完全性** — サイズのみの同長破損を確認し、2種類のハッシュ検証と manifest 再照合を追加。Node の独立実装で作った照合値に合格。公式値は未取得。
+4. **中断・再開** — EOF 前の末尾欠落、AbortSignal、切断、Worker 強制終了、再読込で途中状態を確認。破損後に正常データを再取得する経路を確認。
+5. **HTTP・Range・CORS** — 206 の検証、200、隠れた Content-Range、416、長さ違い、プレフィックス不一致を個別に試験。HTTPS 最終 URL を模擬。実 CDN は未確認。
+6. **OPFS 容量** — move が使えない場合のコピー、部分書き込み後の容量エラー、abort、次回のネットワークなし確定を確認。途中ファイル S と旧ファイル C があるとき、一時コピーが最大 S 加わり、アプリの論理ピークは C + 2S。実ブラウザ内部オーバーヘッド・RAM は未計測。
+7. **Worker・排他** — 復旧と推論初期化の Web Locks 取得順、終了・中断、別処理のロック取得拒否を確認。実機 OS による終了時の理由は未確認。
+8. **UI・ログ** — 未確認の公式サイズ・完全性、確定バイト数、Range 位置、再試行、manifest 不整合の表示と記録を確認。
+9. **三段階・既存回帰** — グラフハッシュ・外部重み範囲・状態継続に仕様差分なし。模擬ハンドオフと既存小型 WebGPU・JSPI・Python 試験を実施。実 4B は未検証。
+10. **最終差分・マージ可否** — コードと模擬試験範囲は検証済み。公式ハッシュ取得、実機 OPFS、実 CDN、実モデル、独立監査が残るため、現時点のマージ判定は保留。Draft を維持。
+
+### 残範囲と iPhone での再開手順
+
+1. Safari と iOS のバージョン、PR のビルド SHA、ストレージ使用量・クォータを記録し、既存キャッシュを保持したまま「公式サイズとキャッシュを調査」を実行する。
+2. 固定 SHA の Hugging Face メタデータの公式サイズと、各ファイルの `blobId` または `lfs.sha256` の型を照合する。欠落は完全性未確認として記録する。
+3. 不足分の復旧中に Safari の Web インスペクタで 206、最終 HTTPS URL、公開 Content-Range、200 への切替を確認する。途中で中断・再読み込みし、再開位置、ログ、既存ファイルが保持されることを確認する。
+4. 取得前、途中、正式ファイル確定直前・直後の OPFS 容量を比較する。容量不足は模擬用同一オリジンで再現し、段階ファイル保持と再開を確認する。実モデルの正常ファイルを削除しない。
+5. manifest と三段階グラフ検証を確認してから、小型試験、実 1・2 トークンを順に実施する。公式サイズと外部重み範囲下限も照合する。DevTools で取得経路を観測できない場合も未確認を維持する。
+6. 上記の結果と独立監査を PR #11 に追記してからマージ可否を再判定する。
+
+### 今回の回帰テスト実行結果
+
+| 実行 | 結果 |
+| --- | --- |
+| `npm run typecheck` | 成功 |
+| `npm run build -- --base=/AxForge/` | 成功。チャンクサイズの警告あり |
+| `node tests/cache-recovery.cjs` | Chromium 実 OPFS、模擬 HTTP、移動・分割コピー、書き込み後の容量エラーと復旧に合格 |
+| `node tests/cache-recovery-ui.cjs` | Chromium、模擬 HTTP と模擬グラフ検証ハンドオフに合格 |
+| `node tests/inference-initialization.cjs` | Chromium に合格 |
+| `node tests/three-stage.cjs` | Chromium の小型 WebGPU・JSPI・中断に合格。実 ONNX を指定する任意ケースは未実行 |
+| `node tests/three-stage-core.cjs` | 既存 WASM 小型分割・状態引き継ぎ・異常系に合格 |
+| `python3 -m unittest discover -s tools/three_stage -p 'test_*.py'` | 2件合格 |
+| Hugging Face 固定リビジョン API および配布 URL HEAD | HTTP 403。実 CDN と公式値は未確認 |
+
+再開位置は「残範囲と iPhone での再開手順」の第1項。ローカル差分、ビルド、小型回帰、模擬配布元の範囲を記録済み。実機・実モデル・独立監査は未実施。
