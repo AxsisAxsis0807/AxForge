@@ -424,3 +424,7 @@ Commit `67774578276be5177ed01eeb3a3b19ba5d8b5a9f` adds a comparison of successfu
 ## PR #8 continuation — retained state measurement
 
 Commit `08051a93630f0b65cfdc52c93e812168e81ef716` records input token count and requested output count before embedding, and records validated continuation-state tensor count, summed buffer bytes, logits bytes and context length after each token. These are logical buffer sizes, not total process RAM or GPU memory. No extra tensor copies or cache writes are introduced. Build and real-device validation pending; no merge.
+
+## PR #8 continuation — retained state display
+
+Commit `892cd0521b25e72773cb5c5bbba0fed25b3bda08` exposes per-token retained-state journal measurements in an expandable diagnostic view, including context length, tensor count, state MiB and logits MiB. Missing values are shown as unknown. No inference or cache changes. Build and device validation pending; no merge.
