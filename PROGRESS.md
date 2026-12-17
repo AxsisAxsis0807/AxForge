@@ -457,3 +457,18 @@ User device evidence on build d462ca1: Asyncify small three-stage fixture PASS, 
 
 ## PR #10
 Device build 65ff55c: manifest null; pinned inventory missing decoder graph, two decoder shards, tokenizer.json and tokenizer_config.json. Embedding files present by inventory, integrity not established. Added all-revision metadata reporting (50dab6b, f3e4ba2). No cross-revision reuse or writes. Need device inventory before deciding repair; build/regression pending.
+
+## 固定モデルキャッシュ復旧 第1回（Draft PR #11）
+
+- 修正前の最新 `main` は `f628af7a699f060a77c52e4045fda08b37ac5f01`。GitHub とローカル取得結果を照合した。
+- 修正後のコード・テストは `b995de060406cba705aa84c94757a71918a688e9`。作業ブランチは `fix/pinned-model-cache-recovery-part-1`。
+- 固定モデルは `onnx-community/Qwen3.5-4B-ONNX-OPT`、リビジョンは `bb072268d0912bdc5cf4f41c8c6f53a03fd68624`。
+- 旧実装と履歴を調査した。OPFS ディレクトリ `axforge-qwen35-4b-onnx-v1` の旧形式は `<revision>-<path>`。ONNX のディレクトリ区切りは `~` で、`manifest.json` は `revision` と `files` を保持する。現端末の OPFS にはアクセスできていない。固定キャッシュ検査で manifest が使えない場合に、当該モデルキャッシュディレクトリの全ファイル名とサイズを読み取り専用で記録できるようにした。
+- 報告値は `config.json` 3,198 bytes、`onnx/embed_tokens_q4f16.onnx` 1,064 bytes、`onnx/embed_tokens_q4f16.onnx_data` 83,588,806 bytes。デコーダーグラフとデータ 2 ファイル、`tokenizer.json`、`tokenizer_config.json` は未検出。manifest は未取得または無効。報告値は公式サイズとして扱っていない。旧 `downloadFile()` で取得開始時と失敗時に切り詰めていたことを確認した。今回の実機障害の直接原因は未確定。
+- 修復は Hugging Face の固定 SHA のモデル情報 API に `blobs=true` を指定し、応答 SHA と必須ファイルの正の整数サイズを検証する。Cloud のプロキシが Hugging Face への接続を HTTP 403 で拒否したため、この作業環境では公式サイズ一覧を実測できていない。
+- 旧形式の同一 SHA のファイルは公式サイズが一致すれば再利用する。JSON はオブジェクトとしての構文も検証する。旧形式の不完全ファイルは書き込み完了位置を証明できないため、専用の途中ファイルからの再開のみを許可する。別 SHA のキャッシュは読み取り専用の診断に限る。
+- 途中ファイルへ書き込んだデータを逐次フラッシュする。`206` の開始位置、最終位置、総サイズ、取得バイト数を検証する。`200` が返った場合は先頭から受信し、保存済みの部分と照合して続きを書く。EOF でバイト数が確定するまで最終バイトを保留し、検証後に旧形式のファイル名へ確定する。全必須ファイルを確定・再検証した後に manifest を公開する。
+- 未確認事項は iPhone Safari の実キャッシュの全一覧、公式サイズとの実測照合、Hugging Face CDN が Safari に公開する `Content-Range`、実モデルの取得と推論。ファイルサイズが同じ ONNX バイナリの破損検出は、既存の三段階グラフハッシュ検証の対象に限る。Safari のストリームによる確定には最大で 1 ファイル分の追加容量が必要になる場合がある。既存の三段階推論の実行仕様と外部重み範囲の下限は維持した。
+- 検証済み。 `npm run typecheck`、`npm run build -- --base=/AxForge/`、`node tests/cache-recovery.cjs`（Chromium の実 OPFS）、`node tests/three-stage-core.cjs`、`node tests/three-stage.cjs`（Chromium の小型 WebGPU・JSPI・中断）、分割ツールの Python unittest 2件。実グラフを指定する `three-stage.cjs` の任意ケースは未実行。ビルドに既存のバンドルサイズ警告あり。
+- OPFS テストは正常取得、旧ファイルの保持、AbortSignal、切断、Worker 強制終了、206 再開、200 全文応答、再取得中断時の途中データ保持、不正な Content-Range、応答の長過ぎ・短過ぎ、検証失敗時の旧 manifest 保持と復旧成功を確認した。
+- `node tests/inference-initialization.cjs` は基準コミットと最終ビルドの Chromium で合格。中間ビルドでは推論エンジンの 404 を模擬すると読み込みボタンまで到達できないケースがあったため、固定レシピのインポートをキャッシュ修復時まで遅延させ、最終ビルドで一式を再実行した。
