@@ -5,8 +5,6 @@ import { type Command, type Gpu, type LoadStage, type Phase, type Request, type 
 import { createInitializationTrace } from './initializationTrace'
 import { clearCache, discoverRevision, downloadFile, readManifest, verifyManifest, writeManifest } from './storage'
 
-import { pinnedCacheFiles, plan } from './threeStage/recipe'
-
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const emit = (message: Update) => worker.postMessage(message)
 type Engine = typeof import('./engine')
@@ -122,6 +120,7 @@ function reserveModelSession() {
 }
 
 async function download(signal: AbortSignal) {
+  const { pinnedCacheFiles, plan } = await import('./threeStage/recipe')
   const { revision, license, sizes } = await discoverRevision(signal, plan.revision)
   const config = 'config.json'
   const expectedSize = (path: string) => {
