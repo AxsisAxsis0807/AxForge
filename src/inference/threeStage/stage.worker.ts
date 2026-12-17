@@ -14,8 +14,9 @@ const worker = self as unknown as DedicatedWorkerGlobalScope
 let started = false
 const decode64 = (value: string) => Uint8Array.from(atob(value), c => c.charCodeAt(0))
 
-async function manifest() {
+async function manifest(report?: Reporter) {
   const saved = await readManifest()
+  report?.('キャッシュ管理情報', { savedRevision: saved?.revision ?? null, requiredRevision: plan.revision })
   if (!saved || saved.revision !== plan.revision) {
     const inventory = await inventoryCachedRevision(plan.revision)
     if (inventory) {
@@ -23,7 +24,10 @@ async function manifest() {
         ...plan.stages.flatMap(stage => stage.external_locations.map(path => 'onnx/' + path)),
         'tokenizer.json', 'tokenizer_config.json']
       const missing = required.filter(path => !inventory.files[path])
-      if (!missing.length) return inventory
+      if (!missing.length) {
+        report?.('固定キャッシュ読み取り専用復旧', { revision: inventory.revision, files: Object.keys(inventory.files).length })
+        return inventory
+      }
       throw new Error('固定リビジョンのキャッシュが不完全です: ' + [...new Set(missing)].join(', ') + '。既存ファイルは保持されています。')
     }
   }
@@ -89,7 +93,7 @@ async function packetFrom(tensor: Ort.Tensor): Promise<Packet> {
 async function run(job: Job, report: Reporter): Promise<Result> {
   if (job.kind === 'tokenize' || job.kind === 'decode') return tokenize(job)
   if (job.kind === 'verify') {
-    const saved = await manifest()
+    const saved = await manifest(report)
     await verifyManifest(saved, (path, checked, total) => report('キャッシュ検査', { path, checked, total }))
     const source = await graphFile(plan.source_graph, 2 * 1024 * 1024)
     const hashes: string[] = []
@@ -111,6 +115,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
         throw new Error(`既存外部重みが不足しています: ${path}`)
       }
     }
+    report('外部重み範囲検証完了', { revision: saved.revision, files: Object.keys(required).length })
     return { hashes }
   }
   const isFixture = job.kind === 'fixture'
