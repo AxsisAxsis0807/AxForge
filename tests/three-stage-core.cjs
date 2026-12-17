@@ -90,6 +90,14 @@ async function main() {
   assert.deepEqual(Object.keys(prunedInput),[])
   assert.deepEqual(Object.keys(pruned),['y'])
   assert.deepEqual(new Uint8Array(pruned.y.buffer),new Uint8Array(expected.y.buffer))
+  const omitted=await sequential(fixture.stages,original(),async(step,feeds,transfer)=>{
+    const packets=await run(fixture.stages[step.stage-1].graph,feeds,transfer)
+    // Fixture state is terminal; simulate the worker omitting it.
+    if(step.stage===3) delete packets.s1
+    return packets
+  },undefined,name=>name==='y',true)
+  assert.deepEqual(new Uint8Array(omitted.y.buffer),new Uint8Array(expected.y.buffer))
+  assert.deepEqual(Object.keys(omitted),['y'])
   let later=0
   await assert.rejects(sequential(fixture.stages,original(),async(step)=>{
     later++;throw new Error('injected failure')
