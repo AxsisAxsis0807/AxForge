@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Copy } from 'lucide-react'
 import AutoDiagnostics from './AutoDiagnostics'
 import { buildId as build, dtype, engine, generationLimit, modelId, promptLimit, stages, type Command, type Gpu,
   type LoadMode, type Manifest, type Metrics, type Phase, type Request, type Update, type WasmRuntime, type WeightProgress } from './protocol'
 
 import { advance, closeAttempt, persistAttempt, previousAttempt, type Attempt, type Stage } from './initializationLog'
+
+const ThreeStageDiagnostics = lazy(() => import('./threeStage/ThreeStageDiagnostics'))
 
 type Active = { id: string; action: Command['action']; accepted: boolean; stage: Stage; elapsed: number }
 const date = (timestamp?: number) => timestamp ? new Date(timestamp).toISOString() : '未記録'
@@ -78,6 +80,7 @@ function duration(milliseconds: number) {
 
 export default function Diagnostics() {
   const [automatic, setAutomatic] = useState(false)
+  const [threeStage, setThreeStage] = useState(false)
   const [automaticRunning, setAutomaticRunning] = useState(false)
   const worker = useRef<Worker | null>(null)
   const active = useRef<Active | null>(null)
@@ -478,10 +481,20 @@ export default function Diagnostics() {
 
   const modeButton = (
     <div className="diagnostic-actions">
-      <button aria-pressed={automatic} disabled={automaticRunning || (!automatic && runningWorker && (busy || phase !== 'idle'))}
-        onClick={() => setAutomatic(!automatic)}>{automatic ? '手動検証に戻る' : '自動診断モード'}</button>
+      <button aria-pressed={automatic} disabled={automaticRunning || (!automatic && !threeStage && runningWorker && (busy || phase !== 'idle'))}
+        onClick={() => { if (automatic && !worker.current) stopWorker('', true); setThreeStage(false); setAutomatic(!automatic) }}>{automatic ? '手動検証に戻る' : '自動診断モード'}</button>
+      <button aria-pressed={threeStage} disabled={automaticRunning || (!automatic && !threeStage && runningWorker && (busy || phase !== 'idle'))}
+        onClick={() => { if (threeStage) { if (!worker.current) stopWorker('', true) } else { stopWorker('', false) }; setAutomatic(false); setThreeStage(!threeStage) }}>{threeStage ? '手動検証に戻る' : '三段階推論実験'}</button>
     </div>
   )
+  if (threeStage) {
+    return <div className="diagnostics-content">
+      {modeButton}
+      <Suspense fallback={<p role="status">三段階推論実験を準備中…</p>}>
+        <ThreeStageDiagnostics onRunning={setAutomaticRunning} />
+      </Suspense>
+    </div>
+  }
   if (automatic) {
     return (
       <div className="diagnostics-content">

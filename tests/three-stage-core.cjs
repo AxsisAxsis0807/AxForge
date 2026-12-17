@@ -1,0 +1,96 @@
+// Core tests use the pinned ORT Web WASM runtime, not onnxruntime-node.
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const { Worker } = require('node:worker_threads')
+const { registerHooks } = require('node:module')
+const { fileURLToPath } = require('node:url')
+// Node 24 strips type-only syntax; resolve Vite-style extensionless imports.
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const candidate = new URL(specifier + '.ts', context.parentURL)
+      if (fs.existsSync(fileURLToPath(candidate))) return next(candidate.href, context)
+    }
+    return next(specifier, context)
+  },
+  load(url, context, next) {
+    if (url.endsWith('/qwenRecipe.json')) return {format:'module',source:'export default '+fs.readFileSync(fileURLToPath(url),'utf8'),shortCircuit:true}
+    return next(url, context)
+  },
+})
+const fixture = require('../src/inference/threeStage/fixture.json')
+function run(graph, inputs, transfer = []) {
+  // Worker is stopped after result, prior to the next stage.
+  const worker = new Worker(`
+    const {parentPort}=require('node:worker_threads');
+    parentPort.once('message', async ({graph,weights,inputs,resolveOrt})=>{
+      const ort=require(resolveOrt);
+      ort.env.wasm.numThreads=1;
+      const s=await ort.InferenceSession.create(Uint8Array.from(Buffer.from(graph,'base64')), {
+        executionProviders:['wasm'],externalData:[{path:'weights.bin',data:Uint8Array.from(Buffer.from(weights,'base64'))}],
+        extra:{'optimization.disable_specified_optimizers':'ConstantFolding'}
+      });
+      const feeds=Object.fromEntries(Object.entries(inputs).map(([n,p])=>[n,new ort.Tensor(p.type,new Float32Array(p.buffer),p.dims)]));
+      const outputs=await s.run(feeds);
+      const result=Object.fromEntries(Object.entries(outputs).map(([n,p])=>[n,{type:p.type,dims:p.dims,buffer:Float32Array.from(p.data).buffer}]));
+      for(const t of [...Object.values(feeds),...Object.values(outputs)])t.dispose();
+      await s.release();
+      parentPort.postMessage(result,Object.values(result).map(p=>p.buffer));
+    })
+  `,{eval:true})
+  return new Promise((resolve,reject)=>{
+    worker.once('error',reject)
+    worker.once('message',resolve)
+    worker.once('exit',code=>{if(code!==0)reject(new Error('Worker exited '+code))})
+    worker.postMessage({graph,weights:fixture.weights,inputs,resolveOrt:require.resolve('onnxruntime-web')},transfer)
+  }).finally(()=>worker.terminate())
+}
+
+async function main() {
+  const { sequential, halfToNumber } = await import('../src/inference/threeStage/sequential.ts')
+  const { float32, transferList } = await import('../src/inference/threeStage/tensors.ts')
+  const { reconstruct, plan } = await import('../src/inference/threeStage/recipe.ts')
+  assert.equal(halfToNumber(0x3c00),1)
+  assert.equal(halfToNumber(0xc000),-2)
+  assert.equal(halfToNumber(0x0001),2**-24)
+  assert.equal(halfToNumber(0x7c00),Infinity)
+  assert.ok(Number.isNaN(halfToNumber(0x7e00)))
+  const original = () => ({x:float32([0,1,2,3],[4]),state:float32([1,1,1,1],[4])})
+  const ref=original()
+  const expected=await run(fixture.full,ref,transferList(ref))
+  const called=[]
+  const output=await sequential(fixture.stages,original(),async(step,inputs,transfer)=>{
+    called.push(step.stage)
+    return run(fixture.stages[step.stage-1].graph,inputs,transfer)
+  })
+  assert.deepEqual(called,[1,2,3])
+  assert.deepEqual([...new Float32Array(output.y.buffer)],[8,11,14,17])
+  for(const name of ['s1','y'])assert.deepEqual(new Uint8Array(output[name].buffer),new Uint8Array(expected[name].buffer))
+  // A second step receives the prior step's original state output, rather
+  // than silently starting over with the original state.
+  const continuation = state => ({x:float32([1,1,1,1],[4]),state})
+  const copyState = p => ({...p,dims:[...p.dims],buffer:p.buffer.slice(0)})
+  const secondRefInput=continuation(copyState(expected.s1))
+  const secondRef=await run(fixture.full,secondRefInput,transferList(secondRefInput))
+  const second=await sequential(fixture.stages,continuation(output.s1),async(step,feeds,transfer)=>
+    run(fixture.stages[step.stage-1].graph,feeds,transfer))
+  for(const name of ['s1','y'])assert.deepEqual(new Uint8Array(second[name].buffer),new Uint8Array(secondRef[name].buffer))
+  let later=0
+  await assert.rejects(sequential(fixture.stages,original(),async(step)=>{
+    later++;throw new Error('injected failure')
+  }),/injected failure/)
+  assert.equal(later,1)
+  await assert.rejects(sequential(fixture.stages,{x:float32([0,1,2,3],[4])},async()=>{}),/入力がありません/)
+  console.log('PASS: pinned ORT Web WASM sequential worker sessions, exact outputs, state routing, failure and FP16 conversion')
+  if(process.env.QWEN_GRAPH) {
+    const source=Uint8Array.from(fs.readFileSync(process.env.QWEN_GRAPH))
+    for(const stage of plan.stages) {
+      const graph=await reconstruct(source,stage)
+      assert.equal(graph.length,stage.graph_bytes)
+    }
+    source[0]^=1
+    await assert.rejects(reconstruct(source,plan.stages[0]),/SHA-256/)
+    console.log('PASS: three actual pinned graph hashes, modified source rejection')
+  }
+}
+main().catch(e=>{console.error(e);process.exitCode=1})

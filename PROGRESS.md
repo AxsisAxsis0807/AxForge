@@ -404,3 +404,7 @@ Chromium 156、Pages と同じ `/AxForge/` の本番配布物、Playwright の�
 5. 比較回を増やす場合は「低負荷検査を新規実行」を選び、前回・今回の時刻、同じキャッシュリビジョン、同じ入力、実ランタイムであることを確認する。端末解析ログが取得できる場合は保存時刻と照合する。
 
 経過時間は観測値、進捗バーは基礎検査の記録件数。残り時間は表示しない。HTTP キャッシュの温度や OS の資源回収、WASM 内の最適化はアプリの制御外で、モード間の時間差はこの端末・この試行での観測として扱う。
+
+# Experimental three-stage inference (PR #8)
+
+The isolated branch adds a pinned Qwen graph converter, local graph copy recipe, sequential Worker controller and gated experimental diagnostics for 1–2 tokens. See [tools/three_stage/PROGRESS.md](tools/three_stage/PROGRESS.md) for the exact graph hashes, numerical fixture and browser verification, initial regression retry and final regression pass, and unverified iPhone/real-model inference. No model weight file or derived ONNX binary is committed; old chat and model cache are preserved.
