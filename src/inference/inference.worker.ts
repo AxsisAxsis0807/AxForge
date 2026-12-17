@@ -3,7 +3,7 @@
 
 import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, type WasmRuntime, buildId, stages } from './protocol'
 import { createInitializationTrace } from './initializationTrace'
-import { clearCache, discoverRevision, downloadFile, readManifest, verifyManifest, writeManifest } from './storage'
+import { clearCache, readManifest, verifyManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const emit = (message: Update) => worker.postMessage(message)
@@ -120,35 +120,12 @@ function reserveModelSession() {
 }
 
 async function download(signal: AbortSignal) {
-  const { pinnedCacheFiles, plan } = await import('./threeStage/recipe')
-  const { revision, license, sizes } = await discoverRevision(signal, plan.revision)
-  const config = 'config.json'
-  const expectedSize = (path: string) => {
-    const size = sizes.get(path)
-    if (size === undefined || !Number.isSafeInteger(size) || size <= 0) {
-      throw new Error(`${path}: 固定リビジョンの配布サイズを確認できませんでした。`)
-    }
-    return size
-  }
-  pinnedCacheFiles.forEach(expectedSize)
-  const configSize = expectedSize(config)
-  const files: Record<string, number> = {
-    [config]: await downloadFile(revision, config, configSize, signal, (received, total) => {
-      emit({ type: 'progress', file: config, received, total })
-    }),
-  }
-  const { planFiles } = await openEngine()
-  const paths = [...new Set([...pinnedCacheFiles, ...await planFiles(revision, sizes)])].filter(path => path !== config)
-  const total = paths.map(expectedSize).reduce((sum, size) => sum + size, configSize)
-  let completed = files[config]
-  for (const path of paths) {
-    files[path] = await downloadFile(revision, path, expectedSize(path), signal, (received) => {
-      emit({ type: 'progress', file: path, received: completed + received, total })
-    })
-    completed += files[path]
-  }
-  await writeManifest({ revision, files, license }, signal)
-  emit({ type: 'progress', file: '完了', received: completed, total: completed })
+  const { recoverCache } = await import('./cacheRecovery')
+  await recoverCache('repair', signal, update => {
+    if (update.type !== 'transfer') return
+    const { path, loaded, completed, required } = update.value
+    emit({ type: 'progress', file: path, received: completed + loaded, total: required })
+  }, async (revision, sizes) => (await openEngine()).planFiles(revision, sizes))
 }
 
 async function execute(command: Command, id: string) {

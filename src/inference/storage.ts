@@ -19,6 +19,9 @@ function filename(revision: string, path: string) {
   return `${revision}-${path.replace('/', '~')}`
 }
 
+export const partialFilename = (revision: string, path: string) => '@partial-' + filename(revision, path)
+export const cacheFilename = filename
+
 function isMissing(error: unknown) {
   return error instanceof DOMException && error.name === 'NotFoundError'
 }
@@ -130,7 +133,7 @@ export async function discoverRevision(signal: AbortSignal, revision?: string) {
   }
 }
 
-async function validFile(file: File | undefined, path: string, expected: number) {
+export async function validFile(file: File | undefined, path: string, expected: number) {
   if (!file || file.size !== expected) return false
   if (!path.endsWith('.json')) return true
   try {
@@ -148,7 +151,7 @@ function writeAt(writer: FileSystemSyncAccessHandle, bytes: Uint8Array<ArrayBuff
 
 async function receive(
   revision: string, path: string, expected: number, partial: FileSystemFileHandle,
-  offset: number, signal: AbortSignal, report: (loaded: number, total?: number) => void,
+  offset: number, signal: AbortSignal, report: (loaded: number, total?: number, resumeAt?: number) => void,
 ) {
   const response = await fetch(modelUrl(revision, path), {
     signal, cache: 'no-store', headers: offset ? { Range: `bytes=${offset}-` } : undefined,
@@ -185,7 +188,7 @@ async function receive(
         let loaded = offset
         let lastReport = performance.now()
         let finalByte: number | undefined
-        report(loaded, expected)
+        report(loaded, expected, offset)
         while (true) {
           const chunk = await reader.read()
           signal.throwIfAborted()
@@ -219,7 +222,7 @@ async function receive(
           loaded = end
           if (isLast) finalByte = chunk.value[chunk.value.byteLength - 1]
           if (!isLast && performance.now() - lastReport > 200) {
-            report(loaded, expected)
+            report(loaded, expected, offset)
             lastReport = performance.now()
           }
         }
@@ -243,7 +246,7 @@ export async function downloadFile(
   path: string,
   expected: number | undefined,
   signal: AbortSignal,
-  report: (loaded: number, total?: number) => void,
+  report: (loaded: number, total?: number, resumeAt?: number) => void,
 ) {
   signal.throwIfAborted()
   if (expected === undefined || !Number.isSafeInteger(expected) || expected <= 0) {
@@ -254,7 +257,7 @@ export async function downloadFile(
 
   const folder = await directory(true)
   // The prefix keeps partial files out of the legacy cache and manifest inventory.
-  const partialName = '@partial-' + name
+  const partialName = partialFilename(revision, path)
   const partial = await folder.getFileHandle(partialName, { create: true })
   let file = await partial.getFile()
   if (!await validFile(file, path, expected)) {
