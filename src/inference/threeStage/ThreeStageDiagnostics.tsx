@@ -148,6 +148,15 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       <code className="break-all">{JSON.stringify(previous)}</code>
     </details>}
     {journal && <details>
+      <summary>Worker 工程別の実測時間</summary>
+      <p>起動要求から終了要求完了までの経過時間です。物理メモリの解放時間ではありません。</p>
+      {journal.events.filter(event => event.phase.endsWith(' · Worker 起動要求')).map(event => {
+        const label = event.phase.slice(0, -' · Worker 起動要求'.length)
+        const end = journal.events.find(candidate => candidate.at >= event.at && candidate.phase === label + ' · Worker 終了要求完了')
+        return <p key={label}>{label}: {end ? ((end.at - event.at) / 1000).toFixed(2) + ' 秒' : '終了記録なし'}</p>
+      })}
+    </details>}
+    {journal && <details>
       <summary>詳細工程ログ（{journal.events.length}件）</summary>
       {journal.events.map((event, index) => <p key={index}>{new Date(event.at).toISOString()} · {event.phase}
         {event.values && <> <code className="break-all">{JSON.stringify(event.values)}</code></>}</p>)}
