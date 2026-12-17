@@ -9,7 +9,7 @@ type StageRun = (step: Step, inputs: Packets, transfer: ArrayBuffer[]) => Promis
 // Each part must finish its run/release and its worker must be terminated before
 // the next one is constructed. The input map is consumed; only still-live
 // packets are retained. A failed run returns no partially updated model state.
-export async function sequential(steps: Step[], initial: Packets, run: StageRun, measure?: (value: StageMeasurement) => void, retainOutput: (name: string) => boolean = () => true) {
+export async function sequential(steps: Step[], initial: Packets, run: StageRun, measure?: (value: StageMeasurement) => void, retainOutput: (name: string) => boolean = () => true, omitDiscarded = false) {
   const live = new Map(Object.entries(initial))
   for (const name of Object.keys(initial)) delete initial[name]
   const result: Packets = {}
@@ -31,8 +31,9 @@ export async function sequential(steps: Step[], initial: Packets, run: StageRun,
     const transferBytes = bufferBytes(transfers)
     const retainedBytes = bufferBytes(retained)
     const outputs = await run(step, feeds, transfers)
-    if (Object.keys(outputs).length !== step.outputs.length) throw new Error(`Stage ${step.stage}: 出力の個数が不一致です。`)
-    for (const spec of step.outputs) {
+    const expected = step.outputs.filter(spec => !omitDiscarded || !spec.original_output || retainOutput(spec.name) || (future.get(spec.name) ?? 0) > step.stage)
+    if (Object.keys(outputs).length !== expected.length) throw new Error(`Stage ${step.stage}: 出力の個数が不一致です。`)
+    for (const spec of expected) {
       const packet = validatePacket(outputs[spec.name], spec)
       if (spec.original_output && retainOutput(spec.name)) result[spec.name] = packet
       if ((future.get(spec.name) ?? 0) > step.stage) live.set(spec.name, packet)
