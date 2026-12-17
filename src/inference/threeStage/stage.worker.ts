@@ -197,11 +197,14 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     tracker?.flush()
     try {
       weights?.close()
-      for (const tensor of new Set([...Object.values(feeds), ...Object.values(outputs ?? {})])) tensor.dispose()
+      try {
+        for (const tensor of new Set([...Object.values(feeds), ...Object.values(outputs ?? {})])) tensor.dispose()
+      } finally {
       if (session) {
         report('セッション解放開始')
         await session.release()
         report('セッション解放完了')
+      }
       }
     } finally {
       stopGpu?.()
