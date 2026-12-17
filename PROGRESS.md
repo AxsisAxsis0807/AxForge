@@ -436,3 +436,7 @@ Commits `57cc824649535979de865932a23a1eb960d6670b`, `b6ce88642d93e4ca716e568d1c0
 ## PR #8 — final-token state retention optimization
 
 Commits `3b8f5033167cd736a2735042eedec8c0ffcbdea5`, `3e5758a06a1ed44eb19813563aedc6eb9af67f03`, `47d1bb46fe8d2840db1daba4619cb6a76e0ca603`: consume the caller input map, optionally prune original outputs that are not needed by later stages, and avoid retaining final-token present state on the main thread. Intermediate token state remains validated and retained for continuation. Final-token state still undergoes worker/route static tensor validation, but no longer undergoes full nextState dynamic context validation; worker output allocation and transfer remain unchanged. Added fixture test for output parity and consumed map. Build/tests and real-device memory impact not verified. No merge or cache changes.
+
+## PR #8 — worker-side terminal state pruning
+
+Commits d539728, ad87fec, f0eedc8, 1732a03, b7eb0e9 extend decoder jobs with final-state discard and context length, validate terminal state metadata in the worker before skipping packet copies, permit omitted terminal outputs in sequential routing, and enable the path on the last token. Added fixture routing test. ORT still computes all graph outputs and may materialize them on CPU; only explicit packet copies and transfer are avoided. Fixture omission assumptions and actual pinned state metadata need validation. Build/tests not executed; no merge or cache changes.
