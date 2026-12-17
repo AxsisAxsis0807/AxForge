@@ -428,3 +428,7 @@ Commit `08051a93630f0b65cfdc52c93e812168e81ef716` records input token count and 
 ## PR #8 continuation — retained state display
 
 Commit `892cd0521b25e72773cb5c5bbba0fed25b3bda08` exposes per-token retained-state journal measurements in an expandable diagnostic view, including context length, tensor count, state MiB and logits MiB. Missing values are shown as unknown. No inference or cache changes. Build and device validation pending; no merge.
+
+## PR #8 continuation — stage transfer instrumentation batch
+
+Commits `57cc824649535979de865932a23a1eb960d6670b`, `b6ce88642d93e4ca716e568d1c0bb99c6c6f93e2`, `4816af02d6c6e31151abadf0dea5a71e3a3dceb6`: optional sequential stage measurement reports unique logical feed, transferred, retained and output buffer bytes; real decoder records these per token and stage; fixture test asserts stage order and measurement invariants. Transfer sizes are captured before ownership transfer detaches buffers. These measurements overlap and must not be summed as process peak RAM. No cache changes. Local git access failed DNS resolution for github.com; build and tests not executed in this session. No merge.
