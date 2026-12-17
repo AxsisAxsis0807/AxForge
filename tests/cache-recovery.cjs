@@ -25,7 +25,10 @@ const workerSource = `
       }
     }
     if (options?.unsupportedMove) {
-      FileSystemFileHandle.prototype.move = async () => { throw new DOMException('fixture', 'NotSupportedError') }
+      FileSystemFileHandle.prototype.move = async (directory, name) => {
+        if (directory.kind !== 'directory' || typeof name !== 'string') throw Error('wrong move signature')
+        throw new DOMException('fixture', 'NotSupportedError')
+      }
     }
     self.fetch = async (_url, options) => {
       range = options.headers?.Range

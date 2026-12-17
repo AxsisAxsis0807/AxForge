@@ -31,7 +31,7 @@ async function manifest(report?: Reporter) {
       if (missing.length) {
         throw new Error('固定リビジョンのキャッシュが不完全です: ' + [...new Set(missing)].join(', ') + '。既存ファイルは保持されています。')
       }
-      throw new Error('モデルをダウンロード / 修復から固定リビジョンの配布サイズを照合してください。')
+      throw new Error('不足分を復旧 / 再開から固定リビジョンの配布サイズを照合してください。')
     }
   }
   if (!saved) {

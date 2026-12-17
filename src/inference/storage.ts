@@ -304,17 +304,17 @@ export async function downloadFile(
   }
 
   signal.throwIfAborted()
-  // Chromium can rename within OPFS. Use an atomic writable stream on Safari.
-  const movable = partial as FileSystemFileHandle & { move?: (name: string) => Promise<void> }
+  // Use the directory-and-name overload exposed by WebKit and Chromium.
+  const movable = partial as FileSystemFileHandle & { move?: (destination: FileSystemDirectoryHandle, name: string) => Promise<void> }
   const existing = await cachedFile(revision, path)
   if (await validFile(existing, path, expected, digest, signal)) return expected
   let moved = false
   if (!existing && typeof movable.move === 'function') {
     try {
-      await movable.move(name)
+      await movable.move(folder, name)
       moved = true
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === 'NotSupportedError')) throw error
+      if (!(error instanceof TypeError || (error instanceof DOMException && error.name === 'NotSupportedError'))) throw error
     }
   }
   if (!moved) {
