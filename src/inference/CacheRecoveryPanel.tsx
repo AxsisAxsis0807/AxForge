@@ -142,7 +142,8 @@ export default function CacheRecoveryPanel({ disabled, onRunning, onRepaired }: 
   const required = entries.length && measured.length === entries.length ? measured.reduce((sum, entry) => sum + entry.expected!, 0) : undefined
   const saved = entries.reduce((sum, entry) => sum + entry.saved + entry.partial, 0)
   const current = action === 'repair' ? transfer : undefined
-  const completed = required === undefined ? 0 : entries.reduce((sum, entry) => sum + (entry.verified ? entry.expected! : 0), 0)
+  const completed = measured.reduce((sum, entry) =>
+    sum + (entry.verified ? entry.expected! : Math.min(entry.partial, entry.expected! - 1)), 0)
   const resume = current?.resumeAt ?? Math.max(0, ...entries.filter(entry => !entry.verified).map(entry => entry.partial))
   return <section className="download-progress grid min-w-0 gap-2" aria-label="固定モデルキャッシュ復旧">
     <strong>固定モデルキャッシュ復旧</strong>

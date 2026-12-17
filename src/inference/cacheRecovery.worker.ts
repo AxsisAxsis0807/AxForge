@@ -20,6 +20,7 @@ worker.onmessage = async ({ data }: MessageEvent<RecoveryAction | 'stop'>) => {
       if (!lock) throw new Error('他のタブまたは推論でモデルキャッシュを使用中です。')
       return task()
     })
+    if (data !== 'local' && !navigator.locks) throw new Error('モデルキャッシュの排他制御に必要な Web Locks を利用できません。')
     const manifest = data === 'local' ? await work() : await exclusive('axforge-qwen35-4b', () =>
       exclusive('axforge-qwen35-4b-session', work))
     report(controller.signal.aborted ? { type: 'stopped' } : { type: 'done', manifest })

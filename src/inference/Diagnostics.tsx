@@ -117,7 +117,6 @@ export default function Diagnostics() {
   const wait = waitOverride ?? (ultra ? 30 : 15)
   const [gpu, setGpu] = useState<Gpu>()
   const [manifest, setManifest] = useState<Manifest | null>(null)
-  const [progress, setProgress] = useState<Extract<Update, { type: 'progress' }>>()
   const [initializeMs, setInitializeMs] = useState<number>()
   const [metrics, setMetrics] = useState<Metrics>()
   const [error, setError] = useState('')
@@ -266,7 +265,6 @@ export default function Diagnostics() {
         case 'lock': setLocks((value) => ({ ...value, [data.name]: lockLabels[data.state] })); break
         case 'gpu': setGpu(data.gpu); break
         case 'cache': setManifest(data.manifest); break
-        case 'progress': setProgress(data); break
         case 'runtime':
           setRuntime(data.runtime)
           if (action?.action === 'load' && currentAttempt.current) {
@@ -393,7 +391,6 @@ export default function Diagnostics() {
 
   function reset() {
     setError('')
-    setProgress(undefined)
     stopWorker('', true, 'cancelled')
   }
 
@@ -402,8 +399,6 @@ export default function Diagnostics() {
   const attemptElapsed = attempt ? Math.max(0, (attempt.outcome ? attempt.recordedAt : clock) - attempt.steps[0].start) : 0
   const foregroundIdle = active.current?.elapsed ?? 0
   const stageElapsed = currentStep ? Math.max(0, (currentStep.end ?? clock) - currentStep.start) : 0
-  const downloadPercent = progress?.total && progress.total > 0
-    ? Math.min(100, Math.max(0, Math.floor(progress.received / progress.total * 100))) : undefined
 
   const rows = [
     ['モデル', modelId],
@@ -545,13 +540,6 @@ export default function Diagnostics() {
         </section>
       )}
       {error && <p role="alert" className="diagnostic-error">{error}</p>}
-      {progress && (
-        <div className="download-progress">
-          <strong>モデル取得: {downloadPercent === undefined ? '総容量未取得' : `${downloadPercent}%`}</strong>
-          <span>{progress.file} · {bytes(progress.received)}{progress.total ? ` / ${bytes(progress.total)}` : ''}</span>
-          {phase === 'downloading' && <progress aria-label="モデル取得進捗" max={progress.total || 1} value={progress.total ? progress.received : undefined} />}
-        </div>
-      )}
       <CacheRecoveryPanel disabled={phase !== 'idle' || busy} onRunning={setAutomaticRunning} onRepaired={setManifest} />
       <div className="diagnostic-actions">
         <label className="diagnostic-input">
@@ -595,7 +583,6 @@ export default function Diagnostics() {
           }}>モデル読み込みを中断</button>}
         <button disabled={(phase !== 'ready' || busy)} onClick={() => send({ action: 'release' })}>モデルを解放</button>
         <button disabled={phase !== 'idle' || busy || automaticRunning} onClick={() => {
-          setProgress(undefined)
           send({ action: 'clear' })
         }}>キャッシュを削除</button>
         <button disabled={automaticRunning || phase === 'downloading' || phase === 'clearing'} onClick={reset}>推論 Worker を再起動</button>
