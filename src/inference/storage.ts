@@ -189,3 +189,22 @@ export async function downloadFile(
     await reader.cancel().catch(() => {})
   }
 }
+
+/** Read-only inventory for the pinned revision; never writes a manifest. */
+export async function inventoryCachedRevision(revision: string): Promise<Manifest | null> {
+  if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error('不正なリビジョン')
+  const files: Record<string, number> = Object.create(null)
+  try {
+    const folder = await directory()
+    for await (const [name, handle] of folder.entries()) {
+      if (handle.kind !== 'file' || !name.startsWith(revision + '-')) continue
+      const path = name.slice(41).replace('~', '/')
+      if (!safePath.test(path)) continue
+      const size = (await (handle as FileSystemFileHandle).getFile()).size
+      if (Number.isSafeInteger(size) && size > 0) files[path] = size
+    }
+  } catch (error) {
+    if (!isMissing(error)) throw error
+  }
+  return Object.keys(files).length ? { revision, files } : null
+}
