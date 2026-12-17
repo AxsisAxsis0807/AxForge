@@ -432,3 +432,7 @@ Commit `892cd0521b25e72773cb5c5bbba0fed25b3bda08` exposes per-token retained-sta
 ## PR #8 continuation — stage transfer instrumentation batch
 
 Commits `57cc824649535979de865932a23a1eb960d6670b`, `b6ce88642d93e4ca716e568d1c0bb99c6c6f93e2`, `4816af02d6c6e31151abadf0dea5a71e3a3dceb6`: optional sequential stage measurement reports unique logical feed, transferred, retained and output buffer bytes; real decoder records these per token and stage; fixture test asserts stage order and measurement invariants. Transfer sizes are captured before ownership transfer detaches buffers. These measurements overlap and must not be summed as process peak RAM. No cache changes. Local git access failed DNS resolution for github.com; build and tests not executed in this session. No merge.
+
+## PR #8 — final-token state retention optimization
+
+Commits `3b8f5033167cd736a2735042eedec8c0ffcbdea5`, `3e5758a06a1ed44eb19813563aedc6eb9af67f03`, `47d1bb46fe8d2840db1daba4619cb6a76e0ca603`: consume the caller input map, optionally prune original outputs that are not needed by later stages, and avoid retaining final-token present state on the main thread. Intermediate token state remains validated and retained for continuation. Final-token state still undergoes worker/route static tensor validation, but no longer undergoes full nextState dynamic context validation; worker output allocation and transfer remain unchanged. Added fixture test for output parity and consumed map. Build/tests and real-device memory impact not verified. No merge or cache changes.
