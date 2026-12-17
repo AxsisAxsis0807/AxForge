@@ -1,3 +1,4 @@
+import CacheRecoveryPanel from '../CacheRecoveryPanel'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
 import { generateDiagnostic, runFixture, verifyCachedGraphs } from './controller'
@@ -36,6 +37,17 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   const [copyStatus, setCopyStatus] = useState('')
   const controller = useRef<AbortController | null>(null)
   const [running, setRunning] = useState(false)
+  const [repairing, setRepairing] = useState(false)
+  const blocked = running || repairing
+  function recoveryRunning(value: boolean) {
+    setRepairing(value)
+    if (value) {
+      setVerified(false)
+      setOnePass(undefined)
+      setConfirmed(false)
+    }
+    onRunning(value)
+  }
   useEffect(() => () => controller.current?.abort(), [])
   const totalSteps = journal ? ({ fixture: 4, verify: 1, 'real-one': 7, 'real-two': 11 } as const)[journal.check] : 0
   const finishedSteps = journal?.events.filter(e => e.phase.endsWith(' · 検査完了')).length ?? 0
@@ -122,27 +134,28 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   return <section className="grid min-w-0 gap-3" aria-label="三段階推論実験">
     <strong>三段階推論実験（12 / 12 / 8 層）</strong>
     <p>既存キャッシュの固定グラフを端末内で再構築し、1 ステージずつ実行・解放します。Safari を前面に保ち、端末をロックしないでください。実 4B は未検証で、処理が長時間かかったりページが終了したりする可能性があります。</p>
+    <CacheRecoveryPanel disabled={running} onRunning={recoveryRunning} onRepaired={() => void start('verify')} />
     <label className="grid gap-1">WASM ランタイム
-      <select value={backend} disabled={running} onChange={e => { setBackend(e.target.value as Backend); setConfirmed(false); setOnePass(undefined) }}>
+      <select value={backend} disabled={blocked} onChange={e => { setBackend(e.target.value as Backend); setConfirmed(false); setOnePass(undefined) }}>
         <option value="Asyncify">Asyncify（同期 OPFS 範囲読み込み）</option>
         <option value="JSPI">JSPI（Blob 範囲読み込み）</option>
       </select>
     </label>
     <div className="diagnostic-actions">
-      <button disabled={running} onClick={() => void start('fixture')}>1. 小型三分割テスト</button>
-      <button disabled={running} onClick={() => void start('verify')}>2. 既存キャッシュ・3 グラフ検証</button>
+      <button disabled={blocked} onClick={() => void start('fixture')}>1. 小型三分割テスト</button>
+      <button disabled={blocked} onClick={() => void start('verify')}>2. 既存キャッシュ・3 グラフ検証</button>
     </div>
     <p>小型比較: {fixturePass === backend ? '合格' : '未確認'} · グラフ検証: {verified ? '合格' : '未確認'}</p>
     <label className="grid gap-1">実 4B テスト文章
-      <textarea rows={3} disabled={running} value={prompt} onChange={e => { setPrompt(e.target.value); setConfirmed(false); setOnePass(undefined) }} />
+      <textarea rows={3} disabled={blocked} value={prompt} onChange={e => { setPrompt(e.target.value); setConfirmed(false); setOnePass(undefined) }} />
     </label>
     <label className="flex gap-2 items-center">
-      <input type="checkbox" disabled={running} checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
+      <input type="checkbox" disabled={blocked} checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
       ページが終了する可能性を確認し、実 4B を実行する
     </label>
     <div className="diagnostic-actions">
-      <button disabled={running || !realAllowed} onClick={() => void start('real-one')}>3. 実 4B 1 トークン</button>
-      <button disabled={running || !realAllowed || onePass?.backend !== backend || onePass.prompt !== prompt}
+      <button disabled={blocked || !realAllowed} onClick={() => void start('real-one')}>3. 実 4B 1 トークン</button>
+      <button disabled={blocked || !realAllowed || onePass?.backend !== backend || onePass.prompt !== prompt}
         onClick={() => void start('real-two')}>4. 実 4B 2 トークン（状態継続）</button>
       {running && <button onClick={() => controller.current?.abort()}>三段階推論を中断</button>}
       <button disabled={!journal && !previous} onClick={() => void copy()}>三段階診断結果をコピー</button>
@@ -197,6 +210,6 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     </details>}
     {copyStatus && <p role="status">{copyStatus}</p>}
     {copyText && <textarea aria-label="三段階診断コピー用" rows={6} readOnly value={copyText} />}
-    <p>RAM / GPU 物理使用量・物理解放時刻は計測不能です。モデルキャッシュの削除・再取得は行いません。</p>
+    <p>RAM / GPU 物理使用量・物理解放時刻は計測不能です。キャッシュの取得は復旧操作を選んだ場合に実行します。</p>
   </section>
 }

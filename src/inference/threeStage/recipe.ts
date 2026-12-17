@@ -21,6 +21,9 @@ export const embedding = {
   weight: 'onnx/embed_tokens_q4f16.onnx_data',
   output: 'inputs_embeds',
 }
+export const pinnedCacheFiles = [...new Set(['config.json', plan.source_graph, embedding.graph, embedding.weight,
+  ...plan.stages.flatMap(stage => stage.external_locations.map(path => 'onnx/' + path)),
+  'tokenizer.json', 'tokenizer_config.json'])]
 export async function hash(bytes: Uint8Array<ArrayBuffer>) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('')
 }

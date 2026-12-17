@@ -24,13 +24,21 @@ export function workerRunner(signal: AbortSignal, report: Reporter): Runner {
         signal.addEventListener('abort', onAbort, { once: true })
         window.addEventListener('pagehide', onPageHide, { once: true })
         if (signal.aborted) { onAbort(); return }
-        timeout = window.setTimeout(() => reject(new Error(label + ' の制限時間を超えました。')), job.kind === 'decoder' || job.kind === 'embedding' ? 30 * 60_000 : 120_000)
+        const armTimeout = () => {
+          window.clearTimeout(timeout)
+          timeout = window.setTimeout(() => reject(new Error(label + ' の制限時間を超えました。')),
+            job.kind === 'decoder' || job.kind === 'embedding' ? 30 * 60_000 : 120_000)
+        }
+        armTimeout()
         worker.onerror = event => { event.preventDefault(); reject(new Error(event.message || 'Worker エラー')) }
         worker.onmessageerror = () => reject(new Error('Worker 応答の読み取りに失敗しました。'))
         worker.onmessage = ({ data }: MessageEvent<WorkerMessage>) => {
           if (data.id !== id) return
           try {
-            if ('event' in data) report(label + ' · ' + data.event.phase, data.event.values)
+            if ('event' in data) {
+              if (job.kind === 'verify' && data.event.phase === 'キャッシュ検査') armTimeout()
+              report(label + ' · ' + data.event.phase, data.event.values)
+            }
             else if ('error' in data) reject(new Error(data.error))
             else resolve(data.result)
           } catch (error) { reject(error) }

@@ -3,7 +3,7 @@
 
 import { type Command, type Gpu, type LoadStage, type Phase, type Request, type Update, type WasmRuntime, buildId, stages } from './protocol'
 import { createInitializationTrace } from './initializationTrace'
-import { clearCache, discoverRevision, downloadFile, findCachedRevision, readManifest, verifyManifest, writeManifest } from './storage'
+import { clearCache, readManifest, verifyManifest } from './storage'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const emit = (message: Update) => worker.postMessage(message)
@@ -120,41 +120,12 @@ function reserveModelSession() {
 }
 
 async function download(signal: AbortSignal) {
-  const existing = await readManifest()
-  const metadata = existing
-    ? { ...existing, sizes: new Map(Object.entries(existing.files)) }
-    : await discoverRevision(signal, await findCachedRevision())
-  const { revision, license } = metadata
-  const sizes = new Map<string, number | undefined>(metadata.sizes)
-  const files: Record<string, number> = {}
-  const config = 'config.json'
-  files[config] = await downloadFile(revision, config, sizes.get(config), signal, (received, total) => {
-    emit({ type: 'progress', file: config, received, total })
-  })
-  const { planFiles } = await openEngine()
-  let paths: string[]
-  try {
-    paths = await planFiles(revision, sizes)
-  } catch (error) {
-    if (!existing) throw error
-    const pinned = await discoverRevision(signal, revision)
-    for (const [path, size] of pinned.sizes) if (!sizes.has(path)) sizes.set(path, size)
-    paths = await planFiles(revision, sizes)
-  }
-  const expected = paths.map((path) => sizes.get(path))
-  const total = expected.every((size) => typeof size === 'number')
-    ? expected.reduce<number>((sum, size) => sum + (size ?? 0), files[config])
-    : undefined
-  let completed = files[config]
-  for (const path of paths) {
-    files[path] = await downloadFile(revision, path, sizes.get(path), signal, (received) => {
-      emit({ type: 'progress', file: path, received: completed + received, total })
-    })
-    completed += files[path]
-  }
-  signal.throwIfAborted()
-  await writeManifest({ revision, files, license })
-  emit({ type: 'progress', file: '完了', received: completed, total: completed })
+  const { recoverCache } = await import('./cacheRecovery')
+  await recoverCache('repair', signal, update => {
+    if (update.type !== 'transfer') return
+    const { path, loaded, completed, required } = update.value
+    emit({ type: 'progress', file: path, received: completed + loaded, total: required })
+  }, async (revision, sizes) => (await openEngine()).planFiles(revision, sizes))
 }
 
 async function execute(command: Command, id: string) {
@@ -174,7 +145,10 @@ async function execute(command: Command, id: string) {
       controller = new AbortController()
       try {
         const signal = controller.signal
-        await withCacheLock(() => download(signal))
+        await withCacheLock(() => navigator.locks.request('axforge-qwen35-4b-session', { ifAvailable: true }, async lock => {
+          if (!lock) throw new Error('別のタブでモデルを読み込み済みです。')
+          await download(signal)
+        }))
       } catch (error) {
         if (!controller.signal.aborted) throw error
       } finally {

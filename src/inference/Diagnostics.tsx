@@ -1,3 +1,4 @@
+import CacheRecoveryPanel from './CacheRecoveryPanel'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Copy } from 'lucide-react'
 import AutoDiagnostics from './AutoDiagnostics'
@@ -116,7 +117,6 @@ export default function Diagnostics() {
   const wait = waitOverride ?? (ultra ? 30 : 15)
   const [gpu, setGpu] = useState<Gpu>()
   const [manifest, setManifest] = useState<Manifest | null>(null)
-  const [progress, setProgress] = useState<Extract<Update, { type: 'progress' }>>()
   const [initializeMs, setInitializeMs] = useState<number>()
   const [metrics, setMetrics] = useState<Metrics>()
   const [error, setError] = useState('')
@@ -265,7 +265,6 @@ export default function Diagnostics() {
         case 'lock': setLocks((value) => ({ ...value, [data.name]: lockLabels[data.state] })); break
         case 'gpu': setGpu(data.gpu); break
         case 'cache': setManifest(data.manifest); break
-        case 'progress': setProgress(data); break
         case 'runtime':
           setRuntime(data.runtime)
           if (action?.action === 'load' && currentAttempt.current) {
@@ -357,6 +356,7 @@ export default function Diagnostics() {
   }, [epoch, preferJspi])
 
   function send(command: Command) {
+    if (automaticRunning) return
     if (!worker.current) {
       setError('推論 Worker を再起動してください。')
       return
@@ -391,7 +391,6 @@ export default function Diagnostics() {
 
   function reset() {
     setError('')
-    setProgress(undefined)
     stopWorker('', true, 'cancelled')
   }
 
@@ -400,8 +399,6 @@ export default function Diagnostics() {
   const attemptElapsed = attempt ? Math.max(0, (attempt.outcome ? attempt.recordedAt : clock) - attempt.steps[0].start) : 0
   const foregroundIdle = active.current?.elapsed ?? 0
   const stageElapsed = currentStep ? Math.max(0, (currentStep.end ?? clock) - currentStep.start) : 0
-  const downloadPercent = progress?.total && progress.total > 0
-    ? Math.min(100, Math.max(0, Math.floor(progress.received / progress.total * 100))) : undefined
 
   const rows = [
     ['モデル', modelId],
@@ -543,22 +540,11 @@ export default function Diagnostics() {
         </section>
       )}
       {error && <p role="alert" className="diagnostic-error">{error}</p>}
-      {progress && (
-        <div className="download-progress">
-          <strong>モデル取得: {downloadPercent === undefined ? '総容量未取得' : `${downloadPercent}%`}</strong>
-          <span>{progress.file} · {bytes(progress.received)}{progress.total ? ` / ${bytes(progress.total)}` : ''}</span>
-          {phase === 'downloading' && <progress aria-label="モデル取得進捗" max={progress.total || 1} value={progress.total ? progress.received : undefined} />}
-        </div>
-      )}
+      <CacheRecoveryPanel disabled={phase !== 'idle' || busy} onRunning={setAutomaticRunning} onRepaired={setManifest} />
       <div className="diagnostic-actions">
-        <button disabled={!supported || (phase !== 'idle' || busy)} onClick={() => {
-          setProgress(undefined)
-          send({ action: 'download' })
-        }}>{manifest ? 'キャッシュを検査・修復' : 'モデルをダウンロード / 修復'}</button>
-        {phase === 'downloading' && <button onClick={() => send({ action: 'cancelDownload' })}>取得を中断</button>}
         <label className="diagnostic-input">
           初期化設定
-          <select value={mode} disabled={(phase !== 'idle' || busy)} onChange={(event) => {
+          <select value={mode} disabled={phase !== 'idle' || busy || automaticRunning} onChange={(event) => {
             const nextMode = event.target.value as LoadMode
             if ((nextMode === 'ultra-low-memory' || requestJspi) !== preferJspi) stopWorker('', true)
             setMode(nextMode)
@@ -568,7 +554,7 @@ export default function Diagnostics() {
         </label>
         <label className="diagnostic-input">
           WASM ランタイム
-          <select value={ultra ? 'auto' : requestJspi ? 'jspi' : 'asyncify'} disabled={ultra || phase !== 'idle' || busy}
+          <select value={ultra ? 'auto' : requestJspi ? 'jspi' : 'asyncify'} disabled={ultra || phase !== 'idle' || busy || automaticRunning}
             onChange={(event) => {
               stopWorker('', true)
               setRequestJspi(event.target.value === 'jspi')
@@ -588,7 +574,7 @@ export default function Diagnostics() {
             {onnxWaitMinutes.map((minutes) => <option key={minutes} value={minutes}>{minutes} 分</option>)}
           </select>
         </label>
-        <button disabled={!supported || !manifest || phase !== 'idle' || busy}
+        <button disabled={!supported || !manifest || phase !== 'idle' || busy || automaticRunning}
           onClick={() => send({ action: 'load', mode })}>モデルを読み込む</button>
         {(phase === 'loading' || (busy && attempt && !attempt.outcome)) &&
           <button onClick={() => {
@@ -596,11 +582,10 @@ export default function Diagnostics() {
             stopWorker('モデル読み込みを中断しました。', true, 'cancelled')
           }}>モデル読み込みを中断</button>}
         <button disabled={(phase !== 'ready' || busy)} onClick={() => send({ action: 'release' })}>モデルを解放</button>
-        <button disabled={(phase !== 'idle' || busy)} onClick={() => {
-          setProgress(undefined)
+        <button disabled={phase !== 'idle' || busy || automaticRunning} onClick={() => {
           send({ action: 'clear' })
         }}>キャッシュを削除</button>
-        <button disabled={phase === 'downloading' || phase === 'clearing'} onClick={reset}>推論 Worker を再起動</button>
+        <button disabled={automaticRunning || phase === 'downloading' || phase === 'clearing'} onClick={reset}>推論 Worker を再起動</button>
       </div>
       <label className="diagnostic-input">
         テスト文章（入力上限 {promptLimit} トークン、生成上限 {generationLimit} トークン）
