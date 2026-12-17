@@ -153,7 +153,7 @@ export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: 
       // After transfer, the previous token/state buffers must not be reused.
       state = {}
       const output = await sequential(plan.stages, initial, async (part, inputs, transfer) =>
-        (await run({ kind: 'decoder', stage: part.stage, inputs, backend }, transfer, `Token ${step + 1} · Stage ${part.stage}`)).packets!)
+        (await run({ kind: 'decoder', stage: part.stage, inputs, backend }, transfer, `Token ${step + 1} · Stage ${part.stage}`)).packets!, measurement => report('Stage テンソル容量計測', { token: step + 1, ...measurement }))
       const logits = output.logits
       if (!logits || !['float16', 'float32'].includes(logits.type) || logits.dims.length !== 3 || logits.dims[0] !== 1 || logits.dims[1] !== 1) {
         throw new Error('最終 logits の型または形状が不正です。')
