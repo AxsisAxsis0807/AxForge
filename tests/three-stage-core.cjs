@@ -92,12 +92,16 @@ async function main() {
   assert.deepEqual(new Uint8Array(pruned.y.buffer),new Uint8Array(expected.y.buffer))
   const omitted=await sequential(fixture.stages,original(),async(step,feeds,transfer)=>{
     const packets=await run(fixture.stages[step.stage-1].graph,feeds,transfer)
-    // Fixture state is terminal; simulate the worker omitting it.
-    if(step.stage===3) delete packets.s1
+    // s1 is needed by stage 2, so it must still be returned by stage 1.
+    // No fixture output can be omitted before its last consumer.
     return packets
   },undefined,name=>name==='y',true)
   assert.deepEqual(new Uint8Array(omitted.y.buffer),new Uint8Array(expected.y.buffer))
   assert.deepEqual(Object.keys(omitted),['y'])
+  const terminal = [{stage:1,inputs:[],outputs:[{name:'y',elem_type:1,shape:[1],original_output:true},{name:'state',elem_type:1,shape:[1],original_output:true}]}]
+  const terminalResult=await sequential(terminal,{},async()=>({y:float32([7],[1])}),undefined,name=>name==='y',true)
+  assert.deepEqual(Object.keys(terminalResult),['y'])
+  await assert.rejects(sequential(terminal,{},async()=>({}),undefined,name=>name==='y',true),/出力の個数/)
   let later=0
   await assert.rejects(sequential(fixture.stages,original(),async(step)=>{
     later++;throw new Error('injected failure')
