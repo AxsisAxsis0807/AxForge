@@ -145,7 +145,10 @@ async function execute(command: Command, id: string) {
       controller = new AbortController()
       try {
         const signal = controller.signal
-        await withCacheLock(() => download(signal))
+        await withCacheLock(() => navigator.locks.request('axforge-qwen35-4b-session', { ifAvailable: true }, async lock => {
+          if (!lock) throw new Error('別のタブでモデルを読み込み済みです。')
+          await download(signal)
+        }))
       } catch (error) {
         if (!controller.signal.aborted) throw error
       } finally {
