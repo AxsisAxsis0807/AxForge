@@ -440,3 +440,7 @@ Commits `3b8f5033167cd736a2735042eedec8c0ffcbdea5`, `3e5758a06a1ed44eb19813563ae
 ## PR #8 — worker-side terminal state pruning
 
 Commits d539728, ad87fec, f0eedc8, 1732a03, b7eb0e9 extend decoder jobs with final-state discard and context length, validate terminal state metadata in the worker before skipping packet copies, permit omitted terminal outputs in sequential routing, and enable the path on the last token. Added fixture routing test. ORT still computes all graph outputs and may materialize them on CPU; only explicit packet copies and transfer are avoided. Fixture omission assumptions and actual pinned state metadata need validation. Build/tests not executed; no merge or cache changes.
+
+## PR #8 — pinned shape and cleanup review
+
+Commits 5343453, 1bb57cf, 8d00a5f: inspected actual pinned recipe (64 FP16 present states; KV names present.N.key/value), validate dynamic total_sequence_length by recipe symbol rather than incorrect name prefix, add genuine terminal omission and missing-required-output test, attempt session release even on tensor disposal failure. Build/device verification pending; no merge.
