@@ -15,6 +15,7 @@ function readJournal(): Journal | undefined {
 function errorLabel(detail: string) {
   if (/QuotaExceededError/.test(detail)) return 'OPFS 容量不足'
   if (/HTTP \d{3}/.test(detail)) return '配布元からの取得失敗'
+  if (/公式ハッシュ/.test(detail)) return 'ファイル完全性の検証失敗'
   if (/Content-Range|再開位置/.test(detail)) return 'Range 応答の検証失敗'
   if (/サイズが一致|配布サイズを超え/.test(detail)) return 'ファイルサイズ不一致'
   if (/NetworkError|Failed to fetch|fetch failed|Load failed|network|disconnected/i.test(detail)) return '通信エラー（切断・通信制限の詳細は未確認）'
@@ -148,9 +149,10 @@ export default function CacheRecoveryPanel({ disabled, onRunning, onRepaired }: 
   return <section className="download-progress grid min-w-0 gap-2" aria-label="固定モデルキャッシュ復旧">
     <strong>固定モデルキャッシュ復旧</strong>
     <div role="status" className="grid gap-1">
-      <span>必須 {inventory ? entries.length : '未確認'} 件 · 検証済み {measured.length ? verified : '未確認'} 件 · 不足・不完全 {incomplete}{measured.length !== entries.length ? ' 件以上（残りは未確認）' : ' 件'}</span>
+      <span>必須 {inventory ? entries.length : '未確認'} 件 · サイズ・形式確認 {measured.length ? verified : '未確認'} 件 · 不足・不完全 {incomplete}{measured.length !== entries.length ? ' 件以上（残りは未確認）' : ' 件'}</span>
+      <span>公式ハッシュ一致 {entries.filter(entry => entry.integrity === 'verified').length} 件 · 不一致 {entries.filter(entry => entry.integrity === 'mismatch').length} 件 · 完全性未確認 {inventory ? entries.filter(entry => entry.integrity === 'unknown').length : '—'} 件</span>
       <span>保存済み容量（直近の調査） {inventory ? bytes(saved) : '未確認'} · 必要総容量 {required === undefined ? '未確認' : bytes(required)}</span>
-      <span>manifest {inventory?.manifest === 'present' ? '固定リビジョンの記録あり' : inventory?.manifest === 'other' ? '別リビジョン' : inventory?.manifest === 'missing' ? '欠落' : inventory?.manifest === 'invalid' ? '破損・形式不正' : '未確認'}</span>
+      <span>manifest {inventory?.manifest === 'present' ? '固定リビジョンの記録あり' : inventory?.manifest === 'other' ? '別リビジョン' : inventory?.manifest === 'missing' ? '欠落' : inventory?.manifest === 'invalid' ? '破損・形式不正' : inventory?.manifest === 'inconsistent' ? '実ファイルまたは必須一覧と不整合' : '未確認'}</span>
       {current && <span className="break-all">取得中 {current.path} · {bytes(current.loaded)} / {bytes(current.total)} · {percent(current.loaded, current.total)}%</span>}
       {current && <progress aria-label="ファイル取得進捗" max={current.total} value={current.loaded} />}
       <span>再開位置 {inventory || current ? bytes(resume) : '未確認'}{!current && resume > 0 ? '（保存済みの最長位置）' : ''}</span>
@@ -174,6 +176,7 @@ export default function CacheRecoveryPanel({ disabled, onRunning, onRepaired }: 
         {entry.path} · {entry.verified ? '検証済み' : !entry.saved || entry.expected !== undefined ? '不足・不完全' : '未確認'}
         {' · '}{bytes(entry.saved)} / {entry.expected === undefined ? '公式サイズ未確認' : bytes(entry.expected)}
         {entry.partial > 0 && ' · 途中 ' + bytes(entry.partial)}
+        {' · '}{entry.integrity === 'verified' ? '公式ハッシュ一致' : entry.integrity === 'mismatch' ? '完全性検証失敗' : '完全性未確認'}
       </li>)}</ul>
     </details>}
   </section>

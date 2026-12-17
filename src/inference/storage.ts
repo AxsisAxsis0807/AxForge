@@ -1,3 +1,4 @@
+import { hubDigest, isCacheDigest, matchesDigest, type CacheDigest } from './cacheIntegrity'
 import { modelId, type Manifest } from './protocol'
 
 const cacheDirectory = 'axforge-qwen35-4b-onnx-v1'
@@ -47,7 +48,11 @@ export async function readManifest(): Promise<Manifest | null> {
     const manifest = JSON.parse(await (await handle.getFile()).text()) as Manifest
     if (!manifest?.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files) ||
         !Object.keys(manifest.files).length) return null
-    if (!/^[a-f0-9]{40}$/.test(manifest.revision)) return null
+    if (!/^[a-f0-9]{40}$/.test(manifest.revision) ||
+        Object.entries(manifest.files).some(([path, size]) => !safePath.test(path) || !Number.isSafeInteger(size) || size <= 0)) return null
+    if (manifest.digests !== undefined &&
+        (!manifest.digests || typeof manifest.digests !== 'object' || Array.isArray(manifest.digests) ||
+          Object.entries(manifest.digests).some(([path, digest]) => !Object.hasOwn(manifest.files, path) || !isCacheDigest(digest)))) return null
     return manifest
   } catch (error) {
     if (isMissing(error) || error instanceof SyntaxError) return null
@@ -58,19 +63,26 @@ export async function readManifest(): Promise<Manifest | null> {
 export async function verifyManifest(
   manifest: Manifest,
   progress: (path: string, checked: number, total: number, milliseconds?: number) => void,
+  signal?: AbortSignal,
 ) {
   const folder = await directory()
   const entries = Object.entries(manifest.files)
   let checked = 0
   for (const [path, size] of entries) {
+    signal?.throwIfAborted()
     progress(path, checked, entries.length)
     const started = performance.now()
     const handle = await folder.getFileHandle(filename(manifest.revision, path)).catch((error) => {
       if (isMissing(error)) throw new Error(`${path}: ファイルがありません。キャッシュを検査・修復してください。`, { cause: error })
       throw error
     })
-    if (!Number.isSafeInteger(size) || size <= 0 || (await handle.getFile()).size !== size) {
+    const file = await handle.getFile()
+    if (!Number.isSafeInteger(size) || size <= 0 || file.size !== size) {
       throw new Error(`${path}: キャッシュのファイルサイズが一致しません。キャッシュを検査・修復してください。`)
+    }
+    const digest = manifest.digests?.[path]
+    if (digest && !await matchesDigest(file, digest, signal)) {
+      throw new Error(`${path}: 公式ハッシュと一致しません。キャッシュを修復してください。`)
     }
     progress(path, ++checked, entries.length, performance.now() - started)
   }
@@ -101,7 +113,7 @@ export async function clearCache() {
 }
 
 export async function writeManifest(manifest: Manifest, signal: AbortSignal) {
-  await verifyManifest(manifest, () => {})
+  await verifyManifest(manifest, () => {}, signal)
   signal.throwIfAborted()
   const handle = await (await directory(true)).getFileHandle(manifestName, { create: true })
   const writer = await handle.createWritable()
@@ -121,20 +133,32 @@ export async function discoverRevision(signal: AbortSignal, revision?: string) {
   const data = await response.json() as {
     sha?: string
     cardData?: { license?: unknown }
-    siblings?: { rfilename: string; size?: number }[]
+    siblings?: { rfilename: string; size?: number; blobId?: unknown; lfs?: { sha256?: unknown } | null }[]
   }
   if ((revision && data.sha !== revision) || !data.sha || !/^[a-f0-9]{40}$/.test(data.sha) || !Array.isArray(data.siblings)) {
     throw new Error('配布元のリビジョンまたはファイル一覧を確認できませんでした。')
   }
+  const digests = new Map<string, CacheDigest>()
+  const names = new Set<string>()
+  for (const sibling of data.siblings) {
+    if (!sibling || typeof sibling.rfilename !== 'string' || names.has(sibling.rfilename)) {
+      throw new Error('配布元のファイル一覧が不正です。')
+    }
+    names.add(sibling.rfilename)
+    const digest = hubDigest(sibling)
+    if (digest) digests.set(sibling.rfilename, digest)
+  }
   return {
+    digests,
     revision: data.sha,
     license: typeof data.cardData?.license === 'string' ? data.cardData.license : undefined,
     sizes: new Map(data.siblings.map(({ rfilename, size }) => [rfilename, size])),
   }
 }
 
-export async function validFile(file: File | undefined, path: string, expected: number) {
+export async function validFile(file: File | undefined, path: string, expected: number, digest?: CacheDigest, signal?: AbortSignal) {
   if (!file || file.size !== expected) return false
+  if (digest && !await matchesDigest(file, digest, signal)) return false
   if (!path.endsWith('.json')) return true
   try {
     const value = JSON.parse(await file.text())
@@ -153,12 +177,24 @@ async function receive(
   revision: string, path: string, expected: number, partial: FileSystemFileHandle,
   offset: number, signal: AbortSignal, report: (loaded: number, total?: number, resumeAt?: number) => void,
 ) {
-  const response = await fetch(modelUrl(revision, path), {
-    signal, cache: 'no-store', headers: offset ? { Range: `bytes=${offset}-` } : undefined,
+  const request = (start: number) => fetch(modelUrl(revision, path), {
+    signal, cache: 'no-store', redirect: 'follow', headers: start ? { Range: `bytes=${start}-` } : undefined,
   })
+  const checkpoint = offset
+  let response = await request(offset)
   try {
+    // A missing header may be a CORS filter. A 416 may reject an otherwise
+    // valid local checkpoint. Neither response can contribute bytes.
+    if (offset > 0 && (response.status === 416 ||
+        (response.status === 206 && !response.headers.has('content-range')))) {
+      await response.body?.cancel().catch(() => {})
+      response = await request(0)
+      offset = 0
+    }
+    if (response.url && new URL(response.url).protocol !== 'https:') {
+      throw new Error(`${path}: 配布先のリダイレクトが HTTPS ではありません。`)
+    }
     const range = response.headers.get('content-range')
-    const checkpoint = offset
     if (response.status === 206 && offset > 0) {
       const encoding = response.headers.get('content-encoding')
       const length = response.headers.get('content-length')
@@ -167,7 +203,6 @@ async function receive(
         throw new Error(`${path}: Content-Range または応答サイズが一致しません。`)
       }
     } else if (response.status === 200 && range === null) {
-      // Read the whole response and validate any saved prefix before appending.
       offset = 0
     } else {
       throw new Error(`${path} の取得に失敗しました (HTTP ${response.status})。`)
@@ -208,8 +243,9 @@ async function receive(
             if (writer.read(prefix, { at: loaded }) !== prefixLength) {
               throw new Error(`${path}: 保存済みの途中データを読み込めませんでした。`)
             }
-            if (prefix.some((byte, index) => byte !== chunk.value[index])) {
-              writer.truncate(0)
+            const mismatch = prefix.findIndex((byte, index) => byte !== chunk.value[index])
+            if (mismatch >= 0) {
+              writer.truncate(loaded + mismatch)
               writer.flush()
               throw new Error(`${path}: 保存済みの途中データが配布ファイルと一致しません。再取得してください。`)
             }
@@ -247,35 +283,55 @@ export async function downloadFile(
   expected: number | undefined,
   signal: AbortSignal,
   report: (loaded: number, total?: number, resumeAt?: number) => void,
+  digest?: CacheDigest,
 ) {
   signal.throwIfAborted()
   if (expected === undefined || !Number.isSafeInteger(expected) || expected <= 0) {
     throw new Error(`${path}: 配布サイズを確認できませんでした。`)
   }
   const name = filename(revision, path)
-  if (await validFile(await cachedFile(revision, path), path, expected)) return expected
+  if (await validFile(await cachedFile(revision, path), path, expected, digest, signal)) return expected
 
   const folder = await directory(true)
   // The prefix keeps partial files out of the legacy cache and manifest inventory.
   const partialName = partialFilename(revision, path)
   const partial = await folder.getFileHandle(partialName, { create: true })
   let file = await partial.getFile()
-  if (!await validFile(file, path, expected)) {
+  if (!await validFile(file, path, expected, digest, signal)) {
     await receive(revision, path, expected, partial, file.size < expected ? file.size : 0, signal, report)
     file = await partial.getFile()
-    if (!await validFile(file, path, expected)) throw new Error(`${path}: 保存したモデルファイルが不正です。`)
+    if (!await validFile(file, path, expected, digest, signal)) throw new Error(`${path}: 保存したモデルファイルが不正です（公式ハッシュまたは JSON の検証失敗）。`)
   }
 
   signal.throwIfAborted()
   // Chromium can rename within OPFS. Use an atomic writable stream on Safari.
   const movable = partial as FileSystemFileHandle & { move?: (name: string) => Promise<void> }
   const existing = await cachedFile(revision, path)
-  if (await validFile(existing, path, expected)) return expected
-  if (!existing && movable.move) {
-    await movable.move(name)
-  } else {
+  if (await validFile(existing, path, expected, digest, signal)) return expected
+  let moved = false
+  if (!existing && typeof movable.move === 'function') {
+    try {
+      await movable.move(name)
+      moved = true
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'NotSupportedError')) throw error
+    }
+  }
+  if (!moved) {
     const destination = await folder.getFileHandle(name, { create: true })
-    await file.stream().pipeTo(await destination.createWritable(), { signal })
+    const writer = await destination.createWritable()
+    try {
+      const chunkSize = 1024 * 1024
+      for (let at = 0; at < file.size; at += chunkSize) {
+        signal.throwIfAborted()
+        await writer.write(await file.slice(at, at + chunkSize).arrayBuffer())
+      }
+      signal.throwIfAborted()
+      await writer.close()
+    } catch (error) {
+      await writer.abort().catch(() => {})
+      throw error
+    }
     await folder.removeEntry(partialName)
   }
   report(expected, expected)

@@ -1,3 +1,4 @@
+import type { CacheDigest } from './cacheIntegrity'
 import type { InitializationSnapshot } from './initializationTrace'
 
 export const buildId = import.meta.env.VITE_BUILD_ID || 'local-dev'
@@ -19,7 +20,7 @@ export type Gpu = {
   storageQuota?: number
   storageUsage?: number
 }
-export type Manifest = { revision: string; license?: string; files: Record<string, number> }
+export type Manifest = { revision: string; license?: string; files: Record<string, number>; digests?: Record<string, CacheDigest> }
 export type Metrics = { firstTokenMs?: number; tokens: number; tokensPerSecond?: number }
 export type LoadMode = 'standard' | 'opfs' | 'no-folding' | 'ultra-low-memory'
 export type WasmRuntime = { backend: 'JSPI' | 'Asyncify'; fallback?: string }

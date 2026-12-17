@@ -1,8 +1,9 @@
 import { cachedFile, cacheFilename, discoverRevision, downloadFile, inventoryCacheFiles, partialFilename, readManifest, validFile, writeManifest } from './storage'
+import type { CacheDigest } from './cacheIntegrity'
 import type { Manifest } from './protocol'
 
-export type CacheEntry = { path: string; saved: number; partial: number; expected?: number; verified: boolean }
-export type CacheInventory = { revision: string; files: CacheEntry[]; manifest: 'missing' | 'invalid' | 'other' | 'present' }
+export type CacheEntry = { path: string; saved: number; partial: number; expected?: number; verified: boolean; integrity: 'unknown' | 'verified' | 'mismatch' }
+export type CacheInventory = { revision: string; files: CacheEntry[]; manifest: 'missing' | 'invalid' | 'other' | 'present' | 'inconsistent' }
 export type CacheTransfer = { path: string; loaded: number; total: number; resumeAt: number; completed: number; required: number }
 export type RecoveryAction = 'local' | 'inspect' | 'repair'
 export type RecoveryUpdate =
@@ -19,17 +20,35 @@ function knownSize(size: number | undefined) {
   return size !== undefined && Number.isSafeInteger(size) && size > 0 ? size : undefined
 }
 
-async function inventory(revision: string, paths: string[], sizes?: Map<string, number | undefined>): Promise<CacheInventory> {
+async function inventory(
+  revision: string, paths: string[], signal: AbortSignal,
+  sizes?: Map<string, number | undefined>, digests?: Map<string, CacheDigest>,
+  checked: CacheEntry[] = [], checkContent = true,
+): Promise<CacheInventory> {
   const stored = new Map((await inventoryCacheFiles()).map(({name, size}) => [name, size]))
   const manifest = await readManifest()
-  const files = await Promise.all(paths.map(async path => {
+  const previous = new Map(checked.map(entry => [entry.path, entry]))
+  const files: CacheEntry[] = []
+  for (const path of paths) {
+    signal.throwIfAborted()
     const expected = knownSize(sizes?.get(path))
     const saved = stored.get(cacheFilename(revision, path)) ?? 0
     const partial = stored.get(partialFilename(revision, path)) ?? 0
-    const verified = expected !== undefined && saved === expected && await validFile(await cachedFile(revision, path), path, expected)
-    return { path, expected, saved, partial, verified }
-  }))
-  return { revision, files, manifest: !manifest ? (stored.has('manifest.json') ? 'invalid' : 'missing') : manifest.revision === revision ? 'present' : 'other' }
+    const digest = digests?.get(path)
+    const prior = previous.get(path)
+    const canCheck = checkContent || prior?.verified === true
+    const verified = canCheck && expected !== undefined && saved === expected &&
+      (prior?.verified === true || await validFile(await cachedFile(revision, path), path, expected, digest, signal))
+    const integrity = canCheck && digest && saved === expected ? (verified ? 'verified' : 'mismatch') : 'unknown'
+    files.push({ path, expected, saved, partial, verified, integrity })
+  }
+  let status: CacheInventory['manifest'] = 'present'
+  if (!manifest) status = stored.has('manifest.json') ? 'invalid' : 'missing'
+  else if (manifest.revision !== revision) status = 'other'
+  else if (Object.entries(manifest.files).some(([path, size]) => stored.get(cacheFilename(revision, path)) !== size) ||
+      files.some(entry => !Object.hasOwn(manifest.files, entry.path) || entry.integrity === 'mismatch' ||
+        (entry.expected !== undefined && manifest.files[entry.path] !== entry.expected))) status = 'inconsistent'
+  return { revision, files, manifest: status }
 }
 
 export async function recoverCache(action: RecoveryAction, signal: AbortSignal, report: Report, planFiles?: Planner) {
@@ -37,8 +56,10 @@ export async function recoverCache(action: RecoveryAction, signal: AbortSignal, 
   const { revision } = plan
   let paths = pinnedCacheFiles
   let sizes: Map<string, number | undefined> | undefined
+  let digests: Map<string, CacheDigest> | undefined
+  let checked: CacheEntry[] = []
   const scan = async () => {
-    const value = await inventory(revision, paths, sizes)
+    const value = await inventory(revision, paths, signal, sizes, digests, checked)
     report({ type: 'inventory', value })
     return value
   }
@@ -47,7 +68,9 @@ export async function recoverCache(action: RecoveryAction, signal: AbortSignal, 
   try {
     const metadata = await discoverRevision(signal, revision)
     sizes = metadata.sizes
+    digests = metadata.digests
     const initial = await scan()
+    checked = initial.files
     if (action === 'inspect') return
     const requiredSize = (path: string) => {
       const size = knownSize(sizes?.get(path))
@@ -71,9 +94,10 @@ export async function recoverCache(action: RecoveryAction, signal: AbortSignal, 
         report({ type: 'transfer', value: { path, loaded: resumeAt, total, resumeAt, completed, required } })
         files[path] = await downloadFile(revision, path, total, signal, (loaded, _, position) => {
           report({ type: 'transfer', value: { path, loaded, total, resumeAt: position ?? resumeAt, completed, required } })
-        })
+        }, digests?.get(path))
         completed += files[path]
         entry.verified = true
+        entry.integrity = digests?.has(path) ? 'verified' : 'unknown'
         entry.saved = files[path]
         entry.partial = 0
         report({ type: 'inventory', value: snapshot })
@@ -88,17 +112,25 @@ export async function recoverCache(action: RecoveryAction, signal: AbortSignal, 
       if (!config.verified) {
         await downloadFile(revision, config.path, total, signal, (loaded, _, resumeAt) => {
           report({ type: 'transfer', value: { path: config.path, loaded, total, resumeAt: resumeAt ?? 0, completed, required } })
-        })
+        }, digests.get(config.path))
+        config.verified = true
       }
       paths = [...new Set([...paths, ...await planFiles(revision, sizes)])]
     }
-    await fetchFiles(await scan())
-    const manifest = { revision, files, license: metadata.license }
+    const snapshot = await scan()
+    checked = snapshot.files
+    await fetchFiles(snapshot)
+    const manifest = { revision, files, license: metadata.license,
+      digests: Object.fromEntries([...digests].filter(([path]) => Object.hasOwn(files, path))) }
     await writeManifest(manifest, signal)
     await scan()
     return manifest
   } catch (error) {
-    await scan().catch(() => {})
+    if (signal.aborted) {
+      await inventory(revision, paths, new AbortController().signal, sizes, digests, checked, false).then(value => {
+        report({ type: 'inventory', value })
+      }).catch(() => {})
+    } else await scan().catch(() => {})
     throw error
   }
 }
