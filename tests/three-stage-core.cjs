@@ -59,11 +59,19 @@ async function main() {
   const ref=original()
   const expected=await run(fixture.full,ref,transferList(ref))
   const called=[]
+  const measurements=[]
   const output=await sequential(fixture.stages,original(),async(step,inputs,transfer)=>{
     called.push(step.stage)
     return run(fixture.stages[step.stage-1].graph,inputs,transfer)
-  })
+  }, measurement => measurements.push(measurement))
   assert.deepEqual(called,[1,2,3])
+  assert.deepEqual(measurements.map(m=>m.stage),[1,2,3])
+  for(const m of measurements) {
+    assert.ok(m.feedBytes > 0 && m.outputBytes > 0)
+    assert.ok(m.transferBytes >= 0 && m.transferBytes <= m.feedBytes)
+    assert.ok(m.retainedBytes >= 0)
+  }
+  assert.equal(measurements[0].feedBytes,32)
   assert.deepEqual([...new Float32Array(output.y.buffer)],[8,11,14,17])
   for(const name of ['s1','y'])assert.deepEqual(new Uint8Array(output[name].buffer),new Uint8Array(expected[name].buffer))
   // A second step receives the prior step's original state output, rather
