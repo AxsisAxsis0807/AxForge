@@ -1,0 +1,234 @@
+/// <reference lib="webworker" />
+/// <reference types="@webgpu/types" />
+import type * as Ort from 'onnxruntime-web/webgpu'
+import { cachedFile, readManifest, verifyManifest } from '../storage'
+import { openExternalWeights } from '../externalWeights'
+import { createInitializationTrace } from '../initializationTrace'
+import { observeGpu } from '../gpuTrace'
+import { trackWeights } from '../weightProgress'
+import { embedding, hash, plan, reconstruct } from './recipe'
+import { type Job, type Reporter, type Request, type Result, type WorkerMessage } from './protocol'
+import { transferList, validatePacket, view, type Packet, type Packets, type PacketType } from './tensors'
+
+const worker = self as unknown as DedicatedWorkerGlobalScope
+let started = false
+const decode64 = (value: string) => Uint8Array.from(atob(value), c => c.charCodeAt(0))
+
+async function manifest() {
+  const saved = await readManifest()
+  if (!saved || saved.revision !== plan.revision) throw new Error('三段階方式は固定リビジョンの既存キャッシュのみ対応です。')
+  return saved
+}
+async function graphFile(path: string, max: number) {
+  const saved = await manifest()
+  const size = saved.files[path]
+  const file = await cachedFile(saved.revision, path)
+  if (!file || !Number.isSafeInteger(size) || size <= 0 || size > max || file.size !== size) {
+    throw new Error(`グラフキャッシュが不正です: ${path}`)
+  }
+  return new Uint8Array(await file.arrayBuffer())
+}
+async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' }>) {
+  // Tokenizer worker is separate from GPU sessions and only uses existing cache.
+  const saved = await manifest()
+  const ort = await import('../ortRuntime')
+  await ort.initializeOrt(false)
+  const { loadTokenizer } = await import('../engine')
+  const tokenizer = await loadTokenizer(saved.revision)
+  if (job.kind === 'decode') return { text: tokenizer.decode(job.ids, { skip_special_tokens: true }) }
+  const options = { tokenize: false, add_generation_prompt: true, enable_thinking: false } as const
+  const formatted = tokenizer.apply_chat_template([{ role: 'user', content: job.prompt }], options)
+  const input = tokenizer(formatted, { add_special_tokens: false })
+  try {
+    const length = input.input_ids.dims.at(-1) ?? 0
+    if (length < 1 || length > 128 || input.input_ids.dims[0] !== 1) throw new Error('入力はチャット形式で 1〜128 トークンにしてください。')
+    const ids = Array.from(input.input_ids.data, Number)
+    if (ids.some(id => !Number.isSafeInteger(id) || id < 0)) throw new Error('トークン ID が不正です。')
+    return { ids }
+  } finally {
+    input.input_ids.dispose()
+    input.attention_mask?.dispose()
+    input.token_type_ids?.dispose()
+  }
+}
+
+function ortTensor(Tensor: typeof Ort.Tensor, packet: Packet): Ort.Tensor {
+  const data = view(packet)
+  switch (packet.type) {
+    case 'float32': return new Tensor('float32', data as Float32Array, packet.dims)
+    case 'float16': return new Tensor('float16', data as Uint16Array, packet.dims)
+    case 'int64': return new Tensor('int64', data as BigInt64Array, packet.dims)
+    case 'int32': return new Tensor('int32', data as Int32Array, packet.dims)
+    case 'bool': return new Tensor('bool', data as Uint8Array, packet.dims)
+  }
+}
+async function packetFrom(tensor: Ort.Tensor): Promise<Packet> {
+  const data = await tensor.getData()
+  if (!ArrayBuffer.isView(data)) throw new Error('数値テンソル以外の出力は未対応です。')
+  // Own exactly one transferable CPU buffer, independent of ORT/WASM/GPU memory.
+  const copy = new Uint8Array(data.byteLength)
+  copy.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
+  return validatePacket({ type: tensor.type as PacketType, dims: [...tensor.dims], buffer: copy.buffer })
+}
+
+async function run(job: Job, report: Reporter): Promise<Result> {
+  if (job.kind === 'tokenize' || job.kind === 'decode') return tokenize(job)
+  if (job.kind === 'verify') {
+    const saved = await manifest()
+    await verifyManifest(saved, (path, checked, total) => report('キャッシュ検査', { path, checked, total }))
+    const source = await graphFile(plan.source_graph, 2 * 1024 * 1024)
+    const hashes: string[] = []
+    for (const stage of plan.stages) {
+      const graph = await reconstruct(source, stage)
+      hashes.push(await hash(graph))
+      report('分割グラフ検証済み', { stage: stage.stage, bytes: graph.byteLength, hash: hashes.at(-1) })
+    }
+    const embed = await graphFile(embedding.graph, 2 * 1024 * 1024)
+    if (await hash(embed) !== embedding.hash) throw new Error('埋め込みグラフの SHA-256 が一致しません。')
+    // Max referenced offset + length, from the pinned source graphs.
+    const required: Record<string, number> = {
+      'onnx/decoder_model_merged_q4f16.onnx_data': 2065635328,
+      'onnx/decoder_model_merged_q4f16.onnx_data_1': 367513600,
+      'onnx/embed_tokens_q4f16.onnx_data': 367513600,
+    }
+    for (const [path, minimum] of Object.entries(required)) {
+      if (!Number.isSafeInteger(saved.files[path]) || saved.files[path] < minimum) {
+        throw new Error(`既存外部重みが不足しています: ${path}`)
+      }
+    }
+    return { hashes }
+  }
+  const isFixture = job.kind === 'fixture'
+  const stage = job.kind === 'decoder' ? plan.stages.find(s => s.stage === job.stage) : undefined
+  if (job.kind === 'decoder' && !stage) throw new Error('分割番号が不正です。')
+  let graph: Uint8Array<ArrayBuffer>
+  let paths: string[] = []
+  report('グラフ準備')
+  if (job.kind === 'fixture') {
+    graph = decode64(job.graph)
+  } else if (job.kind === 'embedding') {
+    graph = await graphFile(embedding.graph, 2 * 1024 * 1024)
+    if (await hash(graph) !== embedding.hash) throw new Error('埋め込みグラフの SHA-256 が一致しません。')
+    paths = [embedding.weight]
+  } else {
+    graph = await reconstruct(await graphFile(plan.source_graph, 2 * 1024 * 1024), stage!)
+    paths = stage!.external_locations.map(path => 'onnx/' + path)
+  }
+  report('グラフハッシュ確認・準備完了', { bytes: graph.byteLength })
+  const trace = createInitializationTrace(snapshot => report('詳細計測', { trace: snapshot }))
+  const ort = await import('../ortRuntime')
+  ort.setOrtTrace(trace)
+  let device: GPUDevice | undefined
+  let stopGpu: (() => void) | undefined
+  let session: Ort.InferenceSession | undefined
+  let weights: Awaited<ReturnType<typeof openExternalWeights>> | undefined
+  let tracker: ReturnType<typeof trackWeights> | undefined
+  const feeds: Record<string, Ort.Tensor> = {}
+  let outputs: Awaited<ReturnType<Ort.InferenceSession['run']>> | undefined
+  const interval = setInterval(() => { trace.observeMemory(); trace.flush(); tracker?.flush() }, 1000)
+  try {
+    report('WASM 初期化', { requested: job.backend })
+    const runtime = await ort.initializeOrt(job.backend === 'JSPI', job.backend === 'JSPI')
+    report('WASM 初期化完了', { backend: runtime.backend })
+    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
+    if (!adapter || (!isFixture && !adapter.features.has('shader-f16'))) throw new Error('必要な WebGPU / shader-f16 が利用できません。')
+    device = await adapter.requestDevice({
+      requiredFeatures: isFixture ? [] : ['shader-f16'],
+      requiredLimits: {
+        maxBufferSize: adapter.limits.maxBufferSize,
+        maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+        maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
+      },
+    })
+    ort.env.webgpu.device = device
+    stopGpu = observeGpu(device, trace)
+    report('GPU デバイス初期化完了')
+    let externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>
+    if (job.kind === 'fixture') {
+      externalData = [{ path: 'weights.bin', data: decode64(job.weights) }]
+    } else {
+      const saved = await manifest()
+      const source = runtime.backend === 'JSPI' ? 'blob' : 'sync'
+      tracker = trackWeights(source, paths.reduce((n, p) => n + (saved.files[p] ?? 0), 0),
+        progress => report('重み範囲読み込み', { ...progress }))
+      weights = await openExternalWeights(saved, source, paths, tracker.read, trace)
+      externalData = weights.externalData
+    }
+    report('セッション作成開始', { referenceBytes: stage?.external_reference_bytes, backend: runtime.backend })
+    const start = performance.now()
+    session = await ort.InferenceSession.create(graph, {
+      executionProviders: ['webgpu'], externalData, preferredOutputLocation: 'cpu',
+      extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' },
+    })
+    report('セッション作成完了', { milliseconds: performance.now() - start })
+    tracker?.flush()
+    weights?.close()
+    weights = undefined
+    if (session.inputNames.length !== Object.keys(job.inputs).length ||
+        session.inputNames.some(name => !Object.hasOwn(job.inputs, name))) throw new Error('セッション入力の名前が一致しません。')
+    for (const name of session.inputNames) {
+      validatePacket(job.inputs[name], stage?.inputs.find(s => s.name === name))
+      feeds[name] = ortTensor(ort.Tensor, job.inputs[name])
+    }
+    report('推論開始')
+    outputs = await session.run(feeds)
+    report('推論完了・CPU 出力回収')
+    const packets: Packets = {}
+    for (const name of session.outputNames) {
+      const tensor = outputs[name]
+      if (job.kind === 'decoder' && name.startsWith('present')) {
+        const spec = stage!.outputs.find(s => s.name === name)
+        if (!spec || tensor.dims[0] !== 1 || (spec.shape.includes('total_sequence_length') && job.contextTokens !== undefined && tensor.dims[spec.shape.indexOf('total_sequence_length')] !== job.contextTokens)) {
+          throw new Error('継続状態の形状不一致: ' + name)
+        }
+        if (job.discardFinalState) {
+          const expected = spec.elem_type === 10 ? 'float16' : spec.elem_type === 1 ? 'float32' : undefined
+          if (tensor.type !== expected || tensor.dims.length !== spec.shape.length ||
+              spec.shape.some((d, i) => typeof d === 'number' && d !== tensor.dims[i])) throw new Error('継続状態の仕様不一致: ' + name)
+          continue
+        }
+      }
+      packets[name] = validatePacket(await packetFrom(tensor), stage?.outputs.find(s => s.name === name))
+    }
+    report('CPU 出力回収完了', { count: Object.keys(packets).length, bytes: Object.values(packets).reduce((n, p) => n + p.buffer.byteLength, 0) })
+    return { packets }
+  } finally {
+    clearInterval(interval)
+    tracker?.flush()
+    try {
+      try {
+        weights?.close()
+      } finally {
+      try {
+        for (const tensor of new Set([...Object.values(feeds), ...Object.values(outputs ?? {})])) tensor.dispose()
+      } finally {
+      if (session) {
+        report('セッション解放開始')
+        await session.release()
+        report('セッション解放完了')
+      }
+      }
+      }
+    } finally {
+      try { stopGpu?.() } finally {
+        try { device?.destroy() } finally {
+          try { trace.close() } finally { ort.setOrtTrace() }
+        }
+      }
+      report('GPU デバイス破棄要求完了')
+    }
+  }
+}
+
+worker.onmessage = async ({ data }: MessageEvent<Request>) => {
+  if (started) return
+  started = true
+  const { id, job } = data
+  const report: Reporter = (phase, values) => worker.postMessage({ id, event: { phase, values, at: Date.now() } } satisfies WorkerMessage)
+  try {
+    const result = await run(job, report)
+    worker.postMessage({ id, result } satisfies WorkerMessage, result.packets ? transferList(result.packets) : [])
+  } catch (error) {
+    worker.postMessage({ id, error: String(error) } satisfies WorkerMessage)
+  }
+}

@@ -404,3 +404,47 @@ Chromium 156、Pages と同じ `/AxForge/` の本番配布物、Playwright の�
 5. 比較回を増やす場合は「低負荷検査を新規実行」を選び、前回・今回の時刻、同じキャッシュリビジョン、同じ入力、実ランタイムであることを確認する。端末解析ログが取得できる場合は保存時刻と照合する。
 
 経過時間は観測値、進捗バーは基礎検査の記録件数。残り時間は表示しない。HTTP キャッシュの温度や OS の資源回収、WASM 内の最適化はアプリの制御外で、モード間の時間差はこの端末・この試行での観測として扱う。
+
+# Experimental three-stage inference (PR #8)
+
+The isolated branch adds a pinned Qwen graph converter, local graph copy recipe, sequential Worker controller and gated experimental diagnostics for 1–2 tokens. See [tools/three_stage/PROGRESS.md](tools/three_stage/PROGRESS.md) for the exact graph hashes, numerical fixture and browser verification, initial regression retry and final regression pass, and unverified iPhone/real-model inference. No model weight file or derived ONNX binary is committed; old chat and model cache are preserved.
+
+## PR #8 continuation — stage duration display
+
+Commit `36e81fb4e74353ce991ac0e21b791259296b04fe` adds an expandable per-Worker elapsed-time view to the experimental three-stage diagnostics. It pairs existing launch and termination-request journal events; missing termination events are explicitly shown. These are wall-clock journal intervals, not physical memory reclamation times. Existing inference, cache and journal format are unchanged. Typecheck, build, browser and iPhone tests have not been run for this change. No merge performed.
+
+## PR #8 continuation — diagnostic JSON export
+
+Commit `47b71d37a5256aa236adb0be87cdf9860f1762f7` adds a user-triggered JSON file export of the current and previous diagnostic journals, using the same payload as clipboard export. The browser handles saving; no upload, model-cache modification or automatic execution is introduced. Object URL is revoked after 60 seconds. Typecheck, build, browser download behavior and iPhone Safari saving remain unverified. No merge performed.
+
+## PR #8 continuation — diagnostic duration comparison
+
+Commit `67774578276be5177ed01eeb3a3b19ba5d8b5a9f` adds a comparison of successful current and previous journal durations when check type, backend and revision match. Displays both elapsed durations, signed difference and build identifiers. Input, device conditions and builds are not controlled; this is not a benchmark. No cache or inference changes. Build and device validation pending. No merge.
+
+## PR #8 continuation — retained state measurement
+
+Commit `08051a93630f0b65cfdc52c93e812168e81ef716` records input token count and requested output count before embedding, and records validated continuation-state tensor count, summed buffer bytes, logits bytes and context length after each token. These are logical buffer sizes, not total process RAM or GPU memory. No extra tensor copies or cache writes are introduced. Build and real-device validation pending; no merge.
+
+## PR #8 continuation — retained state display
+
+Commit `892cd0521b25e72773cb5c5bbba0fed25b3bda08` exposes per-token retained-state journal measurements in an expandable diagnostic view, including context length, tensor count, state MiB and logits MiB. Missing values are shown as unknown. No inference or cache changes. Build and device validation pending; no merge.
+
+## PR #8 continuation — stage transfer instrumentation batch
+
+Commits `57cc824649535979de865932a23a1eb960d6670b`, `b6ce88642d93e4ca716e568d1c0bb99c6c6f93e2`, `4816af02d6c6e31151abadf0dea5a71e3a3dceb6`: optional sequential stage measurement reports unique logical feed, transferred, retained and output buffer bytes; real decoder records these per token and stage; fixture test asserts stage order and measurement invariants. Transfer sizes are captured before ownership transfer detaches buffers. These measurements overlap and must not be summed as process peak RAM. No cache changes. Local git access failed DNS resolution for github.com; build and tests not executed in this session. No merge.
+
+## PR #8 — final-token state retention optimization
+
+Commits `3b8f5033167cd736a2735042eedec8c0ffcbdea5`, `3e5758a06a1ed44eb19813563aedc6eb9af67f03`, `47d1bb46fe8d2840db1daba4619cb6a76e0ca603`: consume the caller input map, optionally prune original outputs that are not needed by later stages, and avoid retaining final-token present state on the main thread. Intermediate token state remains validated and retained for continuation. Final-token state still undergoes worker/route static tensor validation, but no longer undergoes full nextState dynamic context validation; worker output allocation and transfer remain unchanged. Added fixture test for output parity and consumed map. Build/tests and real-device memory impact not verified. No merge or cache changes.
+
+## PR #8 — worker-side terminal state pruning
+
+Commits d539728, ad87fec, f0eedc8, 1732a03, b7eb0e9 extend decoder jobs with final-state discard and context length, validate terminal state metadata in the worker before skipping packet copies, permit omitted terminal outputs in sequential routing, and enable the path on the last token. Added fixture routing test. ORT still computes all graph outputs and may materialize them on CPU; only explicit packet copies and transfer are avoided. Fixture omission assumptions and actual pinned state metadata need validation. Build/tests not executed; no merge or cache changes.
+
+## PR #8 — pinned shape and cleanup review
+
+Commits 5343453, 1bb57cf, 8d00a5f: inspected actual pinned recipe (64 FP16 present states; KV names present.N.key/value), validate dynamic total_sequence_length by recipe symbol rather than incorrect name prefix, add genuine terminal omission and missing-required-output test, attempt session release even on tensor disposal failure. Build/device verification pending; no merge.
+
+## PR #8 — cleanup and continuation validation
+
+7a9584e: nested cleanup attempts ensure weight close failure does not skip session release and GPU cleanup attempts. 80e707d: validate past sequence length by pinned shape symbol. Source review only; build and tests remain pending. No merge.

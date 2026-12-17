@@ -1,0 +1,19 @@
+import type { Packet, Packets } from './tensors'
+export type Backend = 'Asyncify' | 'JSPI'
+export type Job =
+  | { kind: 'tokenize'; prompt: string }
+  | { kind: 'decode'; ids: number[] }
+  | { kind: 'embedding'; inputs: Packets; backend: Backend }
+  | { kind: 'decoder'; stage: number; inputs: Packets; backend: Backend; discardFinalState?: boolean; contextTokens?: number }
+  | { kind: 'fixture'; graph: string; weights: string; inputs: Packets; backend: Backend }
+  | { kind: 'verify' }
+export type Result = { packets?: Packets; ids?: number[]; text?: string; hashes?: string[] }
+export type JournalEvent = { phase: string; at: number; values?: Record<string, unknown> }
+export type WorkerMessage = { id: string; event: JournalEvent } | { id: string; result: Result } | { id: string; error: string }
+export type Request = { id: string; job: Job }
+export type Reporter = (phase: string, values?: Record<string, unknown>) => void
+export function getPacket(result: Result, name: string): Packet {
+  const packet = result.packets?.[name]
+  if (!packet) throw new Error(`出力がありません: ${name}`)
+  return packet
+}

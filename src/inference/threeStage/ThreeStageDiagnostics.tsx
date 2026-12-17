@@ -1,0 +1,202 @@
+import { useEffect, useRef, useState } from 'react'
+import { buildId } from '../protocol'
+import { generateDiagnostic, runFixture, verifyCachedGraphs } from './controller'
+import { plan } from './recipe'
+import type { Backend, JournalEvent } from './protocol'
+
+const journalKey = 'axforge-three-stage-v1'
+type Outcome = 'running' | 'success' | 'failed' | 'cancelled'
+type Check = 'fixture' | 'verify' | 'real-one' | 'real-two'
+type Journal = {
+  id: string; build: string; revision: string; check: Check; backend: Backend; started: number;
+  events: JournalEvent[]; outcome: Outcome; finished?: number; error?: string; result?: unknown
+}
+const names: Record<Check, string> = {
+  fixture: '小型モデルの比較', verify: '既存キャッシュの検証', 'real-one': '実 4B 1 トークン', 'real-two': '実 4B 2 トークン',
+}
+function load(): Journal | undefined {
+  try {
+    const raw = localStorage.getItem(journalKey)
+    if (!raw) return undefined
+    const value = JSON.parse(raw) as Journal
+    return value && Array.isArray(value.events) && typeof value.started === 'number' ? value : undefined
+  } catch { return undefined }
+}
+
+export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value: boolean) => void }) {
+  const [backend, setBackend] = useState<Backend>('Asyncify')
+  const [previous] = useState(load)
+  const [journal, setJournal] = useState<Journal>()
+  const [fixturePass, setFixturePass] = useState<Backend>()
+  const [verified, setVerified] = useState(false)
+  const [onePass, setOnePass] = useState<{ backend: Backend; prompt: string }>()
+  const [prompt, setPrompt] = useState('1 + 1 の答えを数字だけで答えてください。')
+  const [confirmed, setConfirmed] = useState(false)
+  const [copyText, setCopyText] = useState('')
+  const [copyStatus, setCopyStatus] = useState('')
+  const controller = useRef<AbortController | null>(null)
+  const [running, setRunning] = useState(false)
+  useEffect(() => () => controller.current?.abort(), [])
+  const totalSteps = journal ? ({ fixture: 4, verify: 1, 'real-one': 7, 'real-two': 11 } as const)[journal.check] : 0
+  const finishedSteps = journal?.events.filter(e => e.phase.endsWith(' · 検査完了')).length ?? 0
+  const realAllowed = fixturePass === backend && verified && confirmed && prompt.trim() !== ''
+  async function start(check: Check) {
+    if (controller.current) return
+    if (check === 'fixture') setFixturePass(undefined)
+    if (check === 'verify') setVerified(false)
+    if (check === 'real-one') setOnePass(undefined)
+    setConfirmed(false)
+    setCopyText('')
+    setCopyStatus('')
+    const abort = new AbortController()
+    controller.current = abort
+    setRunning(true)
+    onRunning(true)
+    let value: Journal = { id: crypto.randomUUID(), build: buildId, revision: plan.revision,
+      check, backend, started: Date.now(), events: [], outcome: 'running' }
+    let persisted = false
+    function save() {
+      // First event is inside the exclusive diagnostic lock. A rejected lock
+      // request must not overwrite another tab's active journal.
+      localStorage.setItem(journalKey, JSON.stringify(value))
+      persisted = true
+      setJournal(value)
+    }
+    function report(phase: string, values?: Record<string, unknown>) {
+      const replaceable = phase.endsWith(' · 詳細計測') || phase.endsWith(' · 重み範囲読み込み')
+      const events = replaceable ? value.events.filter(e => e.phase !== phase) : value.events
+      const updated = [...events, { phase, at: Date.now(), values }]
+      if (updated.length > 220) {
+        const discard = updated.findIndex(e => !e.phase.endsWith(' · 検査完了'))
+        if (discard >= 0) updated.splice(discard, 1)
+      }
+      value = { ...value, events: updated }
+      save()
+    }
+    setJournal(value)
+    try {
+      let result: unknown
+      if (check === 'fixture') result = await runFixture(backend, abort.signal, report)
+      else if (check === 'verify') result = await verifyCachedGraphs(abort.signal, report)
+      else result = await generateDiagnostic(prompt, check === 'real-one' ? 1 : 2, backend, abort.signal, report)
+      value = { ...value, outcome: 'success', result, finished: Date.now() }
+      save()
+      if (check === 'fixture') setFixturePass(backend)
+      if (check === 'verify') setVerified(true)
+      if (check === 'real-one') setOnePass({ backend, prompt })
+    } catch (error) {
+      value = { ...value, outcome: abort.signal.aborted ? 'cancelled' : 'failed', error: String(error), finished: Date.now() }
+      if (persisted) {
+        try { save() } catch { setJournal({ ...value, error: value.error + ' / 記録の保存に失敗しました。' }) }
+      } else setJournal(value)
+    } finally {
+      controller.current = null
+      setRunning(false)
+      onRunning(false)
+    }
+  }
+
+  function exportJournal() {
+    const text = JSON.stringify({ current: journal, previous, ram: '計測不能', userAgent: navigator.userAgent }, null, 2)
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'axforge-three-stage-' + (journal?.id ?? previous?.id ?? 'diagnostic') + '.json'
+    document.body.appendChild(link)
+    try { link.click() } finally {
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    }
+  }
+
+  async function copy() {
+    const text = JSON.stringify({ current: journal, previous, ram: '計測不能', userAgent: navigator.userAgent }, null, 2)
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopyStatus('三段階診断結果をコピーしました。')
+    } catch {
+      setCopyText(text)
+      setCopyStatus('診断結果を選択してコピーしてください。')
+    }
+  }
+  return <section className="grid min-w-0 gap-3" aria-label="三段階推論実験">
+    <strong>三段階推論実験（12 / 12 / 8 層）</strong>
+    <p>既存キャッシュの固定グラフを端末内で再構築し、1 ステージずつ実行・解放します。Safari を前面に保ち、端末をロックしないでください。実 4B は未検証で、処理が長時間かかったりページが終了したりする可能性があります。</p>
+    <label className="grid gap-1">WASM ランタイム
+      <select value={backend} disabled={running} onChange={e => { setBackend(e.target.value as Backend); setConfirmed(false); setOnePass(undefined) }}>
+        <option value="Asyncify">Asyncify（同期 OPFS 範囲読み込み）</option>
+        <option value="JSPI">JSPI（Blob 範囲読み込み）</option>
+      </select>
+    </label>
+    <div className="diagnostic-actions">
+      <button disabled={running} onClick={() => void start('fixture')}>1. 小型三分割テスト</button>
+      <button disabled={running} onClick={() => void start('verify')}>2. 既存キャッシュ・3 グラフ検証</button>
+    </div>
+    <p>小型比較: {fixturePass === backend ? '合格' : '未確認'} · グラフ検証: {verified ? '合格' : '未確認'}</p>
+    <label className="grid gap-1">実 4B テスト文章
+      <textarea rows={3} disabled={running} value={prompt} onChange={e => { setPrompt(e.target.value); setConfirmed(false); setOnePass(undefined) }} />
+    </label>
+    <label className="flex gap-2 items-center">
+      <input type="checkbox" disabled={running} checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
+      ページが終了する可能性を確認し、実 4B を実行する
+    </label>
+    <div className="diagnostic-actions">
+      <button disabled={running || !realAllowed} onClick={() => void start('real-one')}>3. 実 4B 1 トークン</button>
+      <button disabled={running || !realAllowed || onePass?.backend !== backend || onePass.prompt !== prompt}
+        onClick={() => void start('real-two')}>4. 実 4B 2 トークン（状態継続）</button>
+      {running && <button onClick={() => controller.current?.abort()}>三段階推論を中断</button>}
+      <button disabled={!journal && !previous} onClick={() => void copy()}>三段階診断結果をコピー</button>
+      <button disabled={!journal && !previous} onClick={exportJournal}>診断結果を JSON ファイルで保存</button>
+    </div>
+    {journal && <div role="status" className="grid gap-1">
+      <strong>{names[journal.check]} · {journal.outcome === 'running' ? '実行中' : journal.outcome === 'success' ? '成功' : journal.outcome === 'cancelled' ? '中断' : '失敗'}</strong>
+      <span>{journal.events.at(-1)?.phase ?? 'ロック取得待ち'}</span>
+      <progress aria-label="三段階工程完了率" max={totalSteps} value={finishedSteps} />
+      <span>{Math.floor(100 * finishedSteps / Math.max(1, totalSteps))}% · {finishedSteps} / {totalSteps} Worker 検査完了（時間・メモリの割合ではありません）</span>
+      {journal.error && <p role="alert">{journal.error}</p>}
+      {journal.result !== undefined && <code className="break-all">{JSON.stringify(journal.result)}</code>}
+    </div>}
+    {previous && <details>
+      <summary>前回の記録: {previous.outcome === 'running' ? '完了記録なし（原因不明・別タブ実行中の可能性あり）' : previous.outcome}</summary>
+      <p>{names[previous.check]} · {previous.events.at(-1)?.phase}</p>
+      <code className="break-all">{JSON.stringify(previous)}</code>
+    </details>}
+    {journal && previous && journal.check === previous.check && journal.backend === previous.backend &&
+      journal.revision === previous.revision && journal.outcome === 'success' && previous.outcome === 'success' &&
+      journal.finished !== undefined && previous.finished !== undefined && <details>
+      <summary>前回との所要時間比較</summary>
+      <p>同じ検査種類・ランタイム・モデルリビジョンの記録です。入力文章、端末状態、ビルドの違いは統制されていません。</p>
+      <p>前回: {((previous.finished - previous.started) / 1000).toFixed(2)} 秒</p>
+      <p>今回: {((journal.finished - journal.started) / 1000).toFixed(2)} 秒</p>
+      <p>差（今回 − 前回）: {((journal.finished - journal.started - previous.finished + previous.started) / 1000).toFixed(2)} 秒</p>
+      <p>ビルド: {previous.build} → {journal.build}</p>
+    </details>}
+    {journal && journal.events.some(event => event.phase === '継続状態サイズ計測') && <details>
+      <summary>トークン別の継続状態容量</summary>
+      <p>論理バッファ容量のみ。端末全体の RAM 使用量ではありません。</p>
+      {journal.events.filter(event => event.phase === '継続状態サイズ計測').map((event, index) => {
+        const v = event.values
+        const bytes = v?.stateBytes
+        const logits = v?.logitsBytes
+        return <p key={index}>Token {String(v?.token ?? '?')} · Context {String(v?.contextTokens ?? '?')} · 状態 {String(v?.stateTensors ?? '?')} 個 · {typeof bytes === 'number' ? (bytes / 1048576).toFixed(2) + ' MiB' : '不明'} · logits {typeof logits === 'number' ? (logits / 1048576).toFixed(2) + ' MiB' : '不明'}</p>
+      })}
+    </details>}
+    {journal && <details>
+      <summary>Worker 工程別の実測時間</summary>
+      <p>起動要求から終了要求完了までの経過時間です。物理メモリの解放時間ではありません。</p>
+      {journal.events.filter(event => event.phase.endsWith(' · Worker 起動要求')).map(event => {
+        const label = event.phase.slice(0, -' · Worker 起動要求'.length)
+        const end = journal.events.find(candidate => candidate.at >= event.at && candidate.phase === label + ' · Worker 終了要求完了')
+        return <p key={label}>{label}: {end ? ((end.at - event.at) / 1000).toFixed(2) + ' 秒' : '終了記録なし'}</p>
+      })}
+    </details>}
+    {journal && <details>
+      <summary>詳細工程ログ（{journal.events.length}件）</summary>
+      {journal.events.map((event, index) => <p key={index}>{new Date(event.at).toISOString()} · {event.phase}
+        {event.values && <> <code className="break-all">{JSON.stringify(event.values)}</code></>}</p>)}
+    </details>}
+    {copyStatus && <p role="status">{copyStatus}</p>}
+    {copyText && <textarea aria-label="三段階診断コピー用" rows={6} readOnly value={copyText} />}
+    <p>RAM / GPU 物理使用量・物理解放時刻は計測不能です。モデルキャッシュの削除・再取得は行いません。</p>
+  </section>
+}
