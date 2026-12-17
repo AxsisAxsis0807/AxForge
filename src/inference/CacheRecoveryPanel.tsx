@@ -222,8 +222,8 @@ export default function CacheRecoveryPanel({ disabled, onRunning, onRepaired }: 
       <progress aria-label="キャッシュ復旧の全体進捗" max={current?.required ?? progressTotal ?? 1} value={current ? current.completed + current.loaded : progressTotal === undefined ? undefined : completed} />
     </div>
     <div className="diagnostic-actions">
-      <button disabled={disabled || !!action} onClick={() => run('inspect')}>公式サイズとキャッシュを調査</button>
-      <button disabled={disabled || !!action} onClick={() => run('repair')}>不足分を復旧 / 再開</button>
+      <button disabled={disabled || !!action} onClick={() => run('inspect')}>2. 公式サイズとキャッシュを調査</button>
+      <button disabled={disabled || !!action} onClick={() => run('repair')}>3. 不足分を復旧 / 再開</button>
       {action && <button disabled={stopping} onClick={() => stopActive.current?.()}>{action === 'repair' ? '取得を中断' : '調査を中断'}</button>}
     </div>
     {scanError && <p role="status">{scanError}</p>}
