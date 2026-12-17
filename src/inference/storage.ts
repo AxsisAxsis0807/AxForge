@@ -173,14 +173,19 @@ function writeAt(writer: FileSystemSyncAccessHandle, bytes: Uint8Array<ArrayBuff
   if (writer.write(bytes, { at }) !== bytes.byteLength) throw new Error('モデルファイルの書き込みが途切れました。')
 }
 
+export type CachePhase = 'scan' | 'network' | 'hash' | 'write'
+export type ReportCachePhase = (phase: CachePhase) => void
+
 async function receive(
   revision: string, path: string, expected: number, partial: FileSystemFileHandle,
   offset: number, signal: AbortSignal, report: (loaded: number, total?: number, resumeAt?: number) => void,
+  phase?: ReportCachePhase,
 ) {
   const request = (start: number) => fetch(modelUrl(revision, path), {
     signal, cache: 'no-store', redirect: 'follow', headers: start ? { Range: `bytes=${start}-` } : undefined,
   })
   const checkpoint = offset
+  phase?.('network')
   let response = await request(offset)
   try {
     // A missing header may be a CORS filter. A 416 may reject an otherwise
@@ -211,6 +216,7 @@ async function receive(
 
     const reader = response.body.getReader()
     try {
+      phase?.('write')
       const writer = await partial.createSyncAccessHandle()
       try {
         signal.throwIfAborted()
@@ -225,10 +231,12 @@ async function receive(
         let finalByte: number | undefined
         report(loaded, expected, offset)
         while (true) {
+          phase?.('network')
           const chunk = await reader.read()
           signal.throwIfAborted()
           if (chunk.done) break
           if (!chunk.value.byteLength) continue
+          phase?.('write')
           const end = loaded + chunk.value.byteLength
           if (end > expected) {
             writer.truncate(checkpoint)
@@ -263,6 +271,7 @@ async function receive(
           }
         }
         if (loaded !== expected || finalByte === undefined) throw new Error(`${path}: 取得サイズが一致しません。`)
+        phase?.('write')
         writeAt(writer, Uint8Array.of(finalByte), expected - 1)
         writer.flush()
       } finally {
@@ -284,21 +293,26 @@ export async function downloadFile(
   signal: AbortSignal,
   report: (loaded: number, total?: number, resumeAt?: number) => void,
   digest?: CacheDigest,
+  phase?: ReportCachePhase,
 ) {
   signal.throwIfAborted()
   if (expected === undefined || !Number.isSafeInteger(expected) || expected <= 0) {
     throw new Error(`${path}: 配布サイズを確認できませんでした。`)
   }
+  phase?.('hash')
   const name = filename(revision, path)
   if (await validFile(await cachedFile(revision, path), path, expected, digest, signal)) return expected
 
+  phase?.('write')
   const folder = await directory(true)
   // The prefix keeps partial files out of the legacy cache and manifest inventory.
   const partialName = partialFilename(revision, path)
   const partial = await folder.getFileHandle(partialName, { create: true })
   let file = await partial.getFile()
+  phase?.('hash')
   if (!await validFile(file, path, expected, digest, signal)) {
-    await receive(revision, path, expected, partial, file.size < expected ? file.size : 0, signal, report)
+    await receive(revision, path, expected, partial, file.size < expected ? file.size : 0, signal, report, phase)
+    phase?.('hash')
     file = await partial.getFile()
     if (!await validFile(file, path, expected, digest, signal)) throw new Error(`${path}: 保存したモデルファイルが不正です（公式ハッシュまたは JSON の検証失敗）。`)
   }
@@ -308,6 +322,8 @@ export async function downloadFile(
   const movable = partial as FileSystemFileHandle & { move?: (destination: FileSystemDirectoryHandle, name: string) => Promise<void> }
   const existing = await cachedFile(revision, path)
   if (await validFile(existing, path, expected, digest, signal)) return expected
+  phase?.('write')
+  signal.throwIfAborted()
   let moved = false
   if (!existing && typeof movable.move === 'function') {
     try {
@@ -373,18 +389,19 @@ export async function listCachedRevisions() {
 }
 
 /** Inventory the entire model-cache folder, including legacy and partial names. */
-export async function inventoryCacheFiles() {
+export async function inventoryCacheFiles(signal?: AbortSignal) {
   const files: { name: string; size: number }[] = []
   async function visit(folder: FileSystemDirectoryHandle, prefix: string) {
     for await (const [name, handle] of folder.entries()) {
+      signal?.throwIfAborted()
       if (handle.kind === 'directory') await visit(handle as FileSystemDirectoryHandle, prefix + name + '/')
       else files.push({ name: prefix + name, size: (await (handle as FileSystemFileHandle).getFile()).size })
     }
   }
-  try {
-    await visit(await directory(), '')
-  } catch (error) {
+  const folder = await directory().catch(error => {
     if (!isMissing(error)) throw error
-  }
+  })
+  if (folder) await visit(folder, '')
+  signal?.throwIfAborted()
   return files.sort((left, right) => left.name.localeCompare(right.name))
 }

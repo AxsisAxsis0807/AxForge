@@ -54,6 +54,48 @@ async function main() {
     await read('@partial-' + name(large), '0123')
     await read('manifest.json', '{')
     let metadataBlocked = true
+    let holdMetadata = false
+    let releaseMetadata
+    let workerFault
+    // Inject a slow OPFS read for hash cancellation, or a Worker that stops
+    // answering after a real OPFS checkpoint. All other recovery code is the production build.
+    await context.route('**/assets/cacheRecovery.worker-*.js', async route => {
+      if (!workerFault) return route.continue()
+      const response = await route.fetch()
+      const prefix = workerFault === 'scan' ? `
+        navigator.storage.getDirectory = async () => { throw Error('fixture OPFS unavailable') }
+      ` : workerFault === 'hash' ? `
+        const readBlob = Blob.prototype.arrayBuffer
+        Blob.prototype.arrayBuffer = async function () {
+          await new Promise(resolve => setTimeout(resolve, 2400))
+          return readBlob.call(this)
+        }
+      ` : `
+        const fetchFile = self.fetch.bind(self)
+        let stalled = false
+        self.addEventListener('message', event => {
+          if (stalled && event.data === 'ping') event.stopImmediatePropagation()
+        })
+        self.fetch = async (url, options) => {
+          const response = await fetchFile(url, options)
+          if (!String(url).endsWith(${JSON.stringify('/' + large)})) return response
+          const getReader = response.body.getReader.bind(response.body)
+          response.body.getReader = () => {
+            const reader = getReader()
+            const read = reader.read.bind(reader)
+            let reads = 0
+            reader.read = () => {
+              if (++reads === 1) return read()
+              stalled = true
+              return new Promise(() => {})
+            }
+            return reader
+          }
+          return response
+        }
+      `
+      return route.fulfill({ response, body: prefix + '\n' + await response.text() })
+    })
     let fail = true
     let hold = false
     let verifyCalls = 0
@@ -63,6 +105,10 @@ async function main() {
       const url = new URL(route.request().url())
       if (url.pathname.includes('/api/models/')) {
         assert.ok(url.pathname.endsWith('/revision/' + revision))
+        if (holdMetadata) {
+          await new Promise(resolve => { releaseMetadata = resolve })
+          return route.abort().catch(() => {})
+        }
         if (metadataBlocked) return route.fulfill({ status: 403, headers })
         return route.fulfill({ headers, json: { sha: revision, siblings: Object.entries(assets).map(([rfilename, data]) => ({
           rfilename, size: Buffer.byteLength(data),
@@ -80,8 +126,9 @@ async function main() {
         return route.abort().catch(() => {})
       }
       if (!range) return route.fulfill({ body: assets[path], headers })
-      assert.equal(range, 'bytes=4-')
-      return route.fulfill({ status: 206, body: assets[path].slice(4), headers: { ...headers, 'Content-Range': 'bytes 4-9/10' } })
+      assert.match(range, /^bytes=[49]-$/)
+      const offset = Number(range[6])
+      return route.fulfill({ status: 206, body: assets[path].slice(offset), headers: { ...headers, 'Content-Range': `bytes ${offset}-9/10` } })
     })
     // Substitute only the production graph verifier. The recovery Worker, OPFS,
     // manifest publication, UI handoff, and controller lock run unchanged.
@@ -120,6 +167,37 @@ async function main() {
     await cache.getByText(/必要総容量 未確認/).waitFor()
     assert.equal(requests.length, 0)
     metadataBlocked = false
+    const inspect = cache.getByRole('button', { name: '公式サイズとキャッシュを調査' })
+    const lockAvailable = name => page.evaluate(name => navigator.locks.request(name, { ifAvailable: true }, lock => !!lock), name)
+    const assertLocksReleased = async () => {
+      await page.waitForFunction(button => ![...document.querySelectorAll('button')].find(el => el.textContent === button)?.disabled, '不足分を復旧 / 再開')
+      assert.equal(await lockAvailable('axforge-qwen35-4b'), true)
+      assert.equal(await lockAvailable('axforge-qwen35-4b-session'), true)
+    }
+
+    holdMetadata = true
+    await inspect.click()
+    await cache.getByText('処理状況 通信待機', { exact: true }).waitFor()
+    // A responsive Worker may wait on the same HTTP request beyond the watchdog window.
+    await wait(31_000)
+    assert.equal(await cache.getByRole('alert').count(), 0)
+    await cache.getByRole('button', { name: '調査を中断' }).click()
+    await cache.getByText('ユーザー操作でキャッシュ処理を中断しました。').waitFor()
+    releaseMetadata?.()
+    holdMetadata = false
+    await assertLocksReleased()
+
+    workerFault = 'hash'
+    await inspect.click()
+    await cache.getByText('処理状況 ハッシュ・形式検証', { exact: true }).waitFor()
+    await cache.getByRole('button', { name: '調査を中断' }).click()
+    await cache.getByText('ユーザー操作でキャッシュ処理を中断しました。').waitFor()
+    workerFault = undefined
+    await assertLocksReleased()
+    await inspect.click()
+    await cache.getByText('キャッシュ調査が完了しました。').waitFor()
+    await cache.getByText(/公式ハッシュ一致 1 件/).waitFor()
+
     await repair.click()
     await cache.getByRole('alert').filter({ hasText: 'HTTP 403' }).waitFor()
     assert.equal(await read('manifest.json'), '{')
@@ -127,7 +205,7 @@ async function main() {
     fail = false
     hold = true
     await repair.click()
-    await cache.getByText('再開位置 4 B', { exact: true }).waitFor()
+    await cache.getByText('取得開始位置 4 B', { exact: true }).waitFor()
     await cache.getByText(/取得中 .*onnx_data · 4 B \/ 10 B · 40%/).waitFor()
     const denominator = Object.values(assets).reduce((sum, entry) => sum + Buffer.byteLength(entry), 0)
     const durable = Buffer.byteLength(assets['config.json']) + Buffer.byteLength(assets[graph]) + Buffer.byteLength(assets[original]) + Buffer.byteLength(assets['onnx/embed_tokens_q4f16.onnx_data']) + 4
@@ -139,15 +217,42 @@ async function main() {
     const lock = await page.evaluate(() => navigator.locks.request('axforge-qwen35-4b', { ifAvailable: true }, lock => !!lock))
     assert.equal(lock, false)
     await cache.getByRole('button', { name: '取得を中断' }).click()
-    await cache.getByText(/ユーザー操作で取得を中断|キャッシュ Worker を終了/).waitFor()
+    await cache.getByText(/ユーザー操作でキャッシュ処理を中断|キャッシュ Worker を終了/).waitFor()
     paused?.()
     assert.equal(await read('@partial-' + name(large)), '0123')
+    assert.equal(verifyCalls, 0)
+    await assertLocksReleased()
+
+    hold = false
+    workerFault = 'stall'
+    await repair.click()
+    await cache.getByText('取得開始位置 4 B', { exact: true }).waitFor()
+    workerFault = undefined
+    // Keep an exclusive request queued behind the stalled Worker to exercise
+    // the bounded lock wait before the fresh OPFS scan can start.
+    await page.evaluate(() => {
+      void navigator.locks.request('axforge-qwen35-4b', () =>
+        new Promise(resolve => setTimeout(resolve, 1200)))
+    })
+    await cache.getByRole('alert').filter({ hasText: 'キャッシュ Worker 無応答' }).waitFor({ timeout: 40_000 })
+    await assertLocksReleased()
+    await cache.getByText(/最後に受信した取得進捗 .*onnx_data · 4 B \/ 10 B/).waitFor()
+    await cache.getByText(/再開位置 9 B/).waitFor()
+    assert.equal(await read('@partial-' + name(large)), '012345678')
+    assert.equal(await read(name(original)), assets[original])
     assert.equal(verifyCalls, 0)
 
     await page.reload()
     ;({ panel, cache, repair } = await open())
     await cache.getByText('前回のキャッシュ復旧記録').waitFor()
-    await cache.getByText(/再開位置 4 B/).waitFor()
+    await cache.getByText(/再開位置 9 B/).waitFor()
+    workerFault = 'scan'
+    await page.reload()
+    ;({ panel, cache, repair } = await open())
+    await cache.getByText(/OPFS の保存状態を確認できませんでした/).waitFor()
+    await cache.getByText('再開位置 未確認', { exact: true }).waitFor()
+    await cache.getByText('全体進捗 未確認', { exact: true }).waitFor()
+    workerFault = undefined
     hold = false
     // A previous Worker releases the Web Lock when the page leaves.
     for (let attempt = 0; attempt < 20; attempt++) {
@@ -159,14 +264,14 @@ async function main() {
     assert.equal(verifyCalls, 1)
     assert.equal(await read(name(large)), assets[large])
     assert.equal(await read(name(original)), assets[original])
-    assert.ok(requests.filter(request => request.path === large).every(request => request.range === 'bytes=4-'))
+    assert.deepEqual(requests.filter(request => request.path === large).map(request => request.range), ['bytes=4-', 'bytes=4-', 'bytes=4-', 'bytes=9-'])
     assert.equal(requests.some(request => request.path === original), false)
     assert.equal(await cache.getByText('全体進捗 100%', { exact: true }).count(), 1)
     await cache.getByText(/公式ハッシュ一致 2 件.*完全性未確認 6 件/).waitFor()
     const manifest = JSON.parse(await read('manifest.json'))
     assert.equal(manifest.digests[original].kind, 'git-blob-sha1')
     assert.equal(manifest.digests[large].hex, sha256(assets[large]))
-    console.log('PASS: UI recovery, HTTP retry, stop, reload/resume, exact progress, Web Lock, cache preservation and simulated verifier handoff')
+    console.log('PASS: UI recovery, HTTP retry, metadata and hash cancellation, Worker timeout, OPFS rescan, reload/resume, exact progress, Web Lock, cache preservation and simulated verifier handoff')
   } finally {
     await browser.close()
   }
