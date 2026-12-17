@@ -18,13 +18,18 @@ export function hubDigest(entry: { blobId?: unknown; lfs?: { sha256?: unknown } 
   return isCacheDigest(digest) ? digest : undefined
 }
 
-export async function matchesDigest(file: Blob, expected: CacheDigest, signal?: AbortSignal) {
+export async function matchesDigest(file: Blob, expected: CacheDigest, signal?: AbortSignal, progress?: () => void) {
   const hash = expected.kind === 'git-blob-sha1' ? sha1.create() : sha256.create()
   if (expected.kind === 'git-blob-sha1') hash.update(new TextEncoder().encode('blob ' + file.size + '\0'))
   const chunkSize = 1024 * 1024
+  let lastProgress = performance.now()
   for (let offset = 0; offset < file.size; offset += chunkSize) {
     signal?.throwIfAborted()
     hash.update(new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer()))
+    if (progress && performance.now() - lastProgress >= 1000) {
+      progress()
+      lastProgress = performance.now()
+    }
   }
   signal?.throwIfAborted()
   return bytesToHex(hash.digest()) === expected.hex

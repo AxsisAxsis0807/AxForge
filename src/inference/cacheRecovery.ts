@@ -78,7 +78,7 @@ export async function recoverCache(action: RecoveryAction, signal: AbortSignal, 
       return size
     }
     paths.forEach(requiredSize)
-    const files: Record<string, number> = {}
+    const files: Record<string, number> = Object.create(null)
     const fetchFiles = async (snapshot: CacheInventory) => {
       const required = snapshot.files.reduce((sum, entry) => sum + requiredSize(entry.path), 0)
       let completed = snapshot.files.reduce((sum, entry) => sum + (entry.verified ? requiredSize(entry.path) : 0), 0)

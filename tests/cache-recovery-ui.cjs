@@ -1,5 +1,6 @@
 // Run against a production preview built with --base=/AxForge/.
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const { chromium } = require('playwright')
 const { setTimeout: wait } = require('node:timers/promises')
 
@@ -23,6 +24,8 @@ const assets = {
   'tokenizer_config.json': '{}',
 }
 const name = path => revision + '-' + path.replace('/', '~')
+const sha256 = data => createHash('sha256').update(data).digest('hex')
+const gitBlob = data => createHash('sha1').update('blob ' + Buffer.byteLength(data) + '\0').update(data).digest('hex')
 const headers = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'Content-Range' }
 
 async function main() {
@@ -61,7 +64,11 @@ async function main() {
       if (url.pathname.includes('/api/models/')) {
         assert.ok(url.pathname.endsWith('/revision/' + revision))
         if (metadataBlocked) return route.fulfill({ status: 403, headers })
-        return route.fulfill({ headers, json: { sha: revision, siblings: Object.entries(assets).map(([rfilename, data]) => ({ rfilename, size: Buffer.byteLength(data) })) } })
+        return route.fulfill({ headers, json: { sha: revision, siblings: Object.entries(assets).map(([rfilename, data]) => ({
+          rfilename, size: Buffer.byteLength(data),
+          ...(rfilename === original ? { blobId: gitBlob(data) } :
+            rfilename === large ? { blobId: '0'.repeat(40), lfs: { sha256: sha256(data) } } : {}),
+        })) } })
       }
       const path = url.pathname.split('/resolve/' + revision + '/')[1]
       const range = route.request().headers().range
@@ -155,6 +162,10 @@ async function main() {
     assert.ok(requests.filter(request => request.path === large).every(request => request.range === 'bytes=4-'))
     assert.equal(requests.some(request => request.path === original), false)
     assert.equal(await cache.getByText('全体進捗 100%', { exact: true }).count(), 1)
+    await cache.getByText(/公式ハッシュ一致 2 件.*完全性未確認 6 件/).waitFor()
+    const manifest = JSON.parse(await read('manifest.json'))
+    assert.equal(manifest.digests[original].kind, 'git-blob-sha1')
+    assert.equal(manifest.digests[large].hex, sha256(assets[large]))
     console.log('PASS: UI recovery, HTTP retry, stop, reload/resume, exact progress, Web Lock, cache preservation and simulated verifier handoff')
   } finally {
     await browser.close()

@@ -80,8 +80,8 @@ export async function verifyManifest(
     if (!Number.isSafeInteger(size) || size <= 0 || file.size !== size) {
       throw new Error(`${path}: キャッシュのファイルサイズが一致しません。キャッシュを検査・修復してください。`)
     }
-    const digest = manifest.digests?.[path]
-    if (digest && !await matchesDigest(file, digest, signal)) {
+    const digest = manifest.digests && Object.hasOwn(manifest.digests, path) ? manifest.digests[path] : undefined
+    if (digest && !await matchesDigest(file, digest, signal, () => progress(path, checked, entries.length))) {
       throw new Error(`${path}: 公式ハッシュと一致しません。キャッシュを修復してください。`)
     }
     progress(path, ++checked, entries.length, performance.now() - started)

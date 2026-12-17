@@ -1,18 +1,26 @@
 // Run against npm run dev, with Playwright available on NODE_PATH.
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const { chromium } = require('playwright')
 
 const base = process.env.CACHE_TEST_URL || 'http://127.0.0.1:5173/'
 const revision = 'bb072268d0912bdc5cf4f41c8c6f53a03fd68624'
 const workerSource = `
-  import { downloadFile, inventoryCacheFiles, writeManifest } from 'STORAGE_MODULE';
-  self.onmessage = async ({data: { revision, path, response, action }}) => {
+  import { downloadFile, inventoryCacheFiles, verifyManifest, writeManifest } from 'STORAGE_MODULE';
+  self.onmessage = async ({data: { revision, path, response, action, options }}) => {
     const controller = new AbortController()
     let range
+    const ranges = []
+    const responses = Array.isArray(response) ? [...response] : [response]
+    if (options?.quota) {
+      FileSystemFileHandle.prototype.createWritable = async () => { throw new DOMException('fixture', 'QuotaExceededError') }
+    }
     self.fetch = async (_url, options) => {
       range = options.headers?.Range
-      if (!response) throw new Error('unexpected network request')
-      const { text, status = 200, headers, interrupt } = response
+      ranges.push(range)
+      const reply = responses.shift()
+      if (!reply) throw new Error('unexpected network request')
+      const { text, status = 200, headers, interrupt, url } = reply
       const body = new ReadableStream({
         start(stream) {
           stream.enqueue(new TextEncoder().encode(text))
@@ -26,16 +34,24 @@ const workerSource = `
           }, 100)
         },
       })
-      return new Response(body, { status, headers })
+      const result = new Response(body, { status, headers })
+      if (url) {
+        if (options.redirect !== 'follow') throw Error('redirect not followed')
+        Object.defineProperty(result, 'url', { value: url })
+      }
+      return result
     }
     try {
       let result
       if (action === 'inventory') result = await inventoryCacheFiles()
       else if (action === 'manifest') {
-        await writeManifest({ revision, files: path }, controller.signal)
+        await writeManifest({ revision, files: path, ...options }, controller.signal)
         result = true
-      } else result = await downloadFile(revision, path, 6, controller.signal, () => {})
-      self.postMessage({ result, range })
+      } else if (action === 'verify') {
+        await verifyManifest(path, () => {}, controller.signal)
+        result = true
+      } else result = await downloadFile(revision, path, options?.size ?? 6, controller.signal, () => {}, options?.digest)
+      self.postMessage({ result, range, ...(ranges.length > 1 ? { ranges } : {}) })
     } catch (error) {
       self.postMessage({ error: String(error), range })
     }
@@ -46,9 +62,10 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] })
   try {
     const page = await browser.newPage()
-    await page.goto(base)
+    await page.route('**/opfs-test.html', route => route.fulfill({ contentType: 'text/html', body: '<title>OPFS test</title>' }))
+    await page.goto(new URL('opfs-test.html', base).href)
     const folder = 'axforge-qwen35-4b-onnx-v1'
-    const call = (path, response, action) => page.evaluate(({ workerSource, revision, path, response, action }) =>
+    const call = (path, response, action, options) => page.evaluate(({ workerSource, revision, path, response, action, options }) =>
       new Promise((resolve, reject) => {
         const url = URL.createObjectURL(new Blob([workerSource.replace('STORAGE_MODULE', new URL('/src/inference/storage.ts', location.href).href)], { type: 'text/javascript' }))
         const worker = new Worker(url, { type: 'module' })
@@ -61,8 +78,8 @@ async function main() {
         const timer = setTimeout(() => finish(reject, new Error('cache Worker timed out')), 10000)
         worker.onmessage = ({ data }) => finish(resolve, data)
         worker.onerror = (error) => finish(reject, new Error(error.message))
-        worker.postMessage({ revision, path, response, action })
-      }), { workerSource, revision, path, response, action })
+        worker.postMessage({ revision, path, response, action, options })
+      }), { workerSource, revision, path, response, action, options })
     const name = path => revision + '-' + path.replace('/', '~')
     const file = (filename, contents) => page.evaluate(async ({ folder, filename, contents }) => {
       const root = await navigator.storage.getDirectory()
@@ -122,6 +139,8 @@ async function main() {
       assert.equal(await file(name(invalid)), null)
     }
 
+    assert.match((await call(invalid, { ...ranged('def'), headers: { 'Content-Range': 'bytes 3-5/6', 'Content-Length': '2' } })).error, /Content-Range/)
+    assert.equal(await file(partial(invalid)), 'abc')
     assert.match((await call(invalid, ranged('defg'))).error, /取得サイズ/)
     assert.equal(await file(partial(invalid)), 'abc')
     assert.match((await call(invalid, ranged('d'))).error, /取得サイズ/)
@@ -140,6 +159,65 @@ async function main() {
     const inventory = (await call(null, null, 'inventory')).result
     assert.ok(inventory.some(entry => entry.name === partial('unfinished.onnx') && entry.size === 4))
     assert.ok(inventory.some(entry => entry.name === name(existing) && entry.size === 6))
+    const sha256 = data => ({ kind: 'lfs-sha256', hex: createHash('sha256').update(data).digest('hex') })
+    const git = data => ({ kind: 'git-blob-sha1', hex: createHash('sha1').update('blob ' + Buffer.byteLength(data) + '\0').update(data).digest('hex') })
+
+    for (const [path, digest] of [['git.onnx', git('abcdef')], ['lfs.onnx', sha256('abcdef')]]) {
+      await file(name(path), 'ABCDEF')
+      assert.equal((await call(path, { text: 'abcdef' }, undefined, { digest })).result, 6)
+      await assertComplete(path)
+      const digests = { [path]: digest }
+      assert.equal((await call({ [path]: 6 }, undefined, 'manifest', { digests })).result, true)
+      const manifest = JSON.parse(await file('manifest.json'))
+      await file(name(path), 'xxxxxx')
+      assert.match((await call(manifest, undefined, 'verify')).error, /公式ハッシュ/)
+      assert.match((await call({ [path]: 6 }, undefined, 'manifest', { digests })).error, /公式ハッシュ/)
+      assert.deepEqual(JSON.parse(await file('manifest.json')), manifest)
+    }
+
+    const poisoned = 'poisoned.onnx'
+    const digest = sha256('abcdef')
+    await file(partial(poisoned), 'abx')
+    assert.match((await call(poisoned, ranged('def'), undefined, { digest })).error, /公式ハッシュ/)
+    assert.equal(await file(name(poisoned)), null)
+    assert.equal((await call(poisoned, { text: 'abcdef' }, undefined, { digest })).result, 6)
+    await assertComplete(poisoned)
+
+    const almost = 'almost.onnx'
+    assert.equal((await call(almost, { text: 'abcdef', interrupt: 'terminate' })).held, true)
+    assert.equal(await file(partial(almost)), 'abcde')
+    assert.equal(await file(name(almost)), null)
+    assert.equal((await call(almost, ranged('f', 'bytes 5-5/6'))).result, 6)
+    await assertComplete(almost)
+
+    for (const status of [206, 416]) {
+      const path = 'fallback-' + status + '.onnx'
+      await file(partial(path), 'abc')
+      const result = await call(path, [{ status, text: 'BAD' }, { text: 'abcdef' }])
+      assert.deepEqual(result.ranges, ['bytes=3-', undefined])
+      await assertComplete(path)
+    }
+    await file(partial('mismatch.onnx'), 'abx')
+    assert.match((await call('mismatch.onnx', { text: 'abcdef' })).error, /途中データが配布ファイルと一致/)
+    assert.equal(await file(partial('mismatch.onnx')), 'ab')
+    assert.equal(await file(name('mismatch.onnx')), null)
+
+    assert.equal((await call('secure-cdn.onnx', { text: 'abcdef', url: 'https://cdn.example.test/signed' })).result, 6)
+    assert.match((await call('insecure-cdn.onnx', { text: 'abcdef', url: 'http://cdn.example.test/signed' })).error, /HTTPS/)
+    assert.equal(await file(name('insecure-cdn.onnx')), null)
+
+    const quota = 'quota.onnx'
+    await file(name(quota), 'old')
+    await file(partial(quota), 'abcdef')
+    assert.match((await call(quota, undefined, undefined, { quota: true })).error, /QuotaExceededError/)
+    assert.equal(await file(name(quota)), 'old')
+    assert.equal(await file(partial(quota)), 'abcdef')
+    assert.equal((await call(quota)).result, 6)
+    await assertComplete(quota)
+
+    const multi = 'a'.repeat(1024 * 1024 + 257)
+    assert.equal((await call('multi.onnx', { text: multi }, undefined, { digest: sha256(multi), size: multi.length })).result, multi.length)
+    console.log('PASS: digests, same-size corruption, persisted manifest mismatch, withheld final byte, hidden Range, 416, prefix mismatch, quota and bounded multi-chunk read')
     console.log('PASS: OPFS download, legacy preservation, abort/disconnect/Worker termination, Range resume/fallback, invalid Content-Range body sizes, and manifest verification')
   } finally {
     await browser.close()
