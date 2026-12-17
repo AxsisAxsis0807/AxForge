@@ -416,3 +416,7 @@ Commit `36e81fb4e74353ce991ac0e21b791259296b04fe` adds an expandable per-Worker 
 ## PR #8 continuation — diagnostic JSON export
 
 Commit `47b71d37a5256aa236adb0be87cdf9860f1762f7` adds a user-triggered JSON file export of the current and previous diagnostic journals, using the same payload as clipboard export. The browser handles saving; no upload, model-cache modification or automatic execution is introduced. Object URL is revoked after 60 seconds. Typecheck, build, browser download behavior and iPhone Safari saving remain unverified. No merge performed.
+
+## PR #8 continuation — diagnostic duration comparison
+
+Commit `67774578276be5177ed01eeb3a3b19ba5d8b5a9f` adds a comparison of successful current and previous journal durations when check type, backend and revision match. Displays both elapsed durations, signed difference and build identifiers. Input, device conditions and builds are not controlled; this is not a benchmark. No cache or inference changes. Build and device validation pending. No merge.
