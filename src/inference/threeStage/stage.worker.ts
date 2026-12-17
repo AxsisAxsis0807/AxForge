@@ -175,7 +175,20 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     report('推論完了・CPU 出力回収')
     const packets: Packets = {}
     for (const name of session.outputNames) {
-      packets[name] = validatePacket(await packetFrom(outputs[name]), stage?.outputs.find(s => s.name === name))
+      const tensor = outputs[name]
+      if (job.kind === 'decoder' && name.startsWith('present')) {
+        const spec = stage!.outputs.find(s => s.name === name)
+        if (!spec || tensor.dims[0] !== 1 || (name.startsWith('present_key_values.') && tensor.dims[2] !== job.contextTokens && job.contextTokens !== undefined)) {
+          throw new Error('継続状態の形状不一致: ' + name)
+        }
+        if (job.discardFinalState) {
+          const expected = spec.elem_type === 10 ? 'float16' : spec.elem_type === 1 ? 'float32' : undefined
+          if (tensor.type !== expected || tensor.dims.length !== spec.shape.length ||
+              spec.shape.some((d, i) => typeof d === 'number' && d !== tensor.dims[i])) throw new Error('継続状態の仕様不一致: ' + name)
+          continue
+        }
+      }
+      packets[name] = validatePacket(await packetFrom(tensor), stage?.outputs.find(s => s.name === name))
     }
     report('CPU 出力回収完了', { count: Object.keys(packets).length, bytes: Object.values(packets).reduce((n, p) => n + p.buffer.byteLength, 0) })
     return { packets }
