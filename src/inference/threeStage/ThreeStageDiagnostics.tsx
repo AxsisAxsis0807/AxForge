@@ -142,8 +142,8 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       </select>
     </label>
     <div className="diagnostic-actions">
-      <button disabled={blocked} onClick={() => void start('fixture')}>1. 小型三分割テスト</button>
-      <button disabled={blocked} onClick={() => void start('verify')}>2. 既存キャッシュ・3 グラフ検証</button>
+      <button disabled={blocked} onClick={() => void start('fixture')}>4. 小型三分割テスト</button>
+      <button disabled={blocked} onClick={() => void start('verify')}>5. 既存キャッシュ・3 グラフ検証</button>
     </div>
     <p>小型比較: {fixturePass === backend ? '合格' : '未確認'} · グラフ検証: {verified ? '合格' : '未確認'}</p>
     <label className="grid gap-1">実 4B テスト文章
@@ -154,9 +154,9 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       ページが終了する可能性を確認し、実 4B を実行する
     </label>
     <div className="diagnostic-actions">
-      <button disabled={blocked || !realAllowed} onClick={() => void start('real-one')}>3. 実 4B 1 トークン</button>
+      <button disabled={blocked || !realAllowed} onClick={() => void start('real-one')}>6. 実 4B 1 トークン</button>
       <button disabled={blocked || !realAllowed || onePass?.backend !== backend || onePass.prompt !== prompt}
-        onClick={() => void start('real-two')}>4. 実 4B 2 トークン（状態継続）</button>
+        onClick={() => void start('real-two')}>7. 実 4B 2 トークン（状態継続）</button>
       {running && <button onClick={() => controller.current?.abort()}>三段階推論を中断</button>}
       <button disabled={!journal && !previous} onClick={() => void copy()}>三段階診断結果をコピー</button>
       <button disabled={!journal && !previous} onClick={exportJournal}>診断結果を JSON ファイルで保存</button>
