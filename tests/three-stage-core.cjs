@@ -83,6 +83,13 @@ async function main() {
   const second=await sequential(fixture.stages,continuation(output.s1),async(step,feeds,transfer)=>
     run(fixture.stages[step.stage-1].graph,feeds,transfer))
   for(const name of ['s1','y'])assert.deepEqual(new Uint8Array(second[name].buffer),new Uint8Array(secondRef[name].buffer))
+  // Final-token pruning must preserve the prediction and consume the input map.
+  const prunedInput=original()
+  const pruned=await sequential(fixture.stages,prunedInput,async(step,feeds,transfer)=>
+    run(fixture.stages[step.stage-1].graph,feeds,transfer),undefined,name=>name==='y')
+  assert.deepEqual(Object.keys(prunedInput),[])
+  assert.deepEqual(Object.keys(pruned),['y'])
+  assert.deepEqual(new Uint8Array(pruned.y.buffer),new Uint8Array(expected.y.buffer))
   let later=0
   await assert.rejects(sequential(fixture.stages,original(),async(step)=>{
     later++;throw new Error('injected failure')
