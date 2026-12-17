@@ -115,7 +115,7 @@ function nextState(outputs: Packets, total: number) {
   for (const stage of plan.stages) for (const spec of stage.inputs) {
     if (spec.name.startsWith('past_')) {
       const packet = validatePacket(state[spec.name], spec)
-      if (packet.dims[0] !== 1 || (spec.name.startsWith('past_key_values.') && packet.dims[2] !== total)) {
+      if (packet.dims[0] !== 1 || (spec.shape.includes('past_sequence_length') && packet.dims[spec.shape.indexOf('past_sequence_length')] !== total)) {
         throw new Error(`状態のコンテキスト長が不一致: ${spec.name}`)
       }
     }
