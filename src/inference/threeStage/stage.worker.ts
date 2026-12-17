@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
 import type * as Ort from 'onnxruntime-web/webgpu'
-import { cachedFile, readManifest, verifyManifest, findCachedRevision } from '../storage'
+import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision } from '../storage'
 import { openExternalWeights } from '../externalWeights'
 import { createInitializationTrace } from '../initializationTrace'
 import { observeGpu } from '../gpuTrace'
@@ -16,6 +16,17 @@ const decode64 = (value: string) => Uint8Array.from(atob(value), c => c.charCode
 
 async function manifest() {
   const saved = await readManifest()
+  if (!saved || saved.revision !== plan.revision) {
+    const inventory = await inventoryCachedRevision(plan.revision)
+    if (inventory) {
+      const required = [plan.source_graph, embedding.graph, embedding.weight,
+        ...plan.stages.flatMap(stage => stage.external_locations.map(path => 'onnx/' + path)),
+        'tokenizer.json', 'tokenizer_config.json']
+      const missing = required.filter(path => !inventory.files[path])
+      if (!missing.length) return inventory
+      throw new Error('固定リビジョンのキャッシュが不完全です: ' + [...new Set(missing)].join(', ') + '。既存ファイルは保持されています。')
+    }
+  }
   if (!saved) {
     const found = await findCachedRevision()
     throw new Error(`キャッシュ管理情報がありません、または不正です。保存ファイルのリビジョン: ${found ?? 'なし'} / 必要: ${plan.revision}。既存ファイルは保持されています。`)
