@@ -1,3 +1,4 @@
+import type { TokenCount } from './protocol'
 import { cachedFile, readManifest } from '../storage'
 import { fixture } from './fixture'
 import { checkedPackets } from './iframeProtocol'
@@ -8,13 +9,19 @@ import { checkedGraph, decodeBase64, graphSpec, maxGraphBytes } from './realStag
 import { elementTypes, transferList, type Packets } from './tensors'
 import { chunkLimit, weightPlan } from './weightRanges'
 
+function repliesBytes(value: unknown) {
+  if (!value || typeof value !== 'object') return undefined
+  return Object.values(value).reduce((bytes, packet) => bytes +
+    (packet?.buffer instanceof ArrayBuffer ? packet.buffer.byteLength : 0), 0)
+}
+
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }> |
   { kind: 'fixture'; stage: number; inputs: Packets; backend: Backend }
 export type StageCommand = { action: 'prepare' | 'begin'; target: number; graph: ArrayBuffer } |
   { action: 'chunk'; target: number; name: string; offset: number; buffer: ArrayBuffer } |
   { action: 'seal'; target: number } |
-  { action: 'infer'; target: number; packets: Packets; backend: Backend; contextTokens?: number; discardFinalState?: boolean } |
-  { action: 'cancel' }
+  { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; contextTokens?: number; discardFinalState?: boolean } |
+  { action: 'cancel' | 'probe' }
 type Command = (stage: number, id: number, fields: StageCommand, transfer?: ArrayBuffer[]) => Promise<Record<string, unknown>>
 
 function tensorBytes(specs: TensorSpec[], sequence: number, total: number) {
@@ -31,7 +38,7 @@ function tensorBytes(specs: TensorSpec[], sequence: number, total: number) {
   }, 0)
 }
 
-export function preflightModel(budget: MemoryBudget, tokens: number, count: 1 | 2) {
+export function preflightModel(budget: MemoryBudget, tokens: number, count: TokenCount) {
   const state = tensorBytes(plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_'))), tokens, tokens)
   budget.check('初期推論状態の確保', state, '親ページ')
   for (let step = 0; step < count; step++) {
@@ -137,10 +144,16 @@ export async function runStagedJob(
         report('重み転送実績・送信元参照解放', { context: origins[stage - 1], stage, readBytes, transferBytes: acknowledgedBytes })
       }
     }, stage)
+    const stateStarted = performance.now()
     const reply = await budget.phase('セッション・GPU・推論・解放', origins[stage - 1], inferenceBytes, () =>
       command(stage, id, { action: 'infer', target, packets: job.inputs, backend: job.backend,
-        contextTokens: total, discardFinalState: job.kind === 'decoder' && !!job.discardFinalState }, transfer), stage)
+        sentAt: performance.timeOrigin + performance.now(), contextTokens: total, discardFinalState: job.kind === 'decoder' && !!job.discardFinalState }, transfer), stage)
     completed = true
+    report('ステージ状態受領', { context: origins[stage - 1], stage,
+      millisecondsIncludingExecution: performance.now() - stateStarted,
+      messageDeliveryMilliseconds: typeof reply.sentAt === 'number'
+        ? Math.max(0, performance.timeOrigin + performance.now() - reply.sentAt) : undefined,
+      transferBytes: repliesBytes(reply.packets) })
     return { packets: checkedPackets(reply.packets, spec.outputs.filter(output =>
       !(job.kind === 'decoder' && job.discardFinalState && output.name.startsWith('present')))) }
   } finally {

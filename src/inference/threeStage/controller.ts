@@ -1,3 +1,4 @@
+import type { TokenCount } from './protocol'
 import { fixture, compareFixture, fixtureInputs } from './fixture'
 import { workerRunner } from './workerRunner'
 import { plan } from './recipe'
@@ -40,6 +41,17 @@ export async function verifyCachedGraphs(signal: AbortSignal, report: Reporter) 
   })
 }
 
+export async function verifyIframeCache(signal: AbortSignal, report: Reporter) {
+  return withDiagnosticLock(true, async () => {
+    const start = performance.now()
+    const result = await workerRunner(signal, report)({ kind: 'verify', exactRanges: true }, [], '固定キャッシュ')
+    if (result.hashes?.length !== 3 || result.stageBytes?.length !== 4) throw new Error('固定キャッシュの範囲検証が未完了です。')
+    report('固定キャッシュ・外部重み範囲確認', { completed: true, milliseconds: performance.now() - start,
+      revision: plan.revision, stageBytes: result.stageBytes })
+    return result.stageBytes
+  })
+}
+
 function startState() {
   const state: Packets = {}
   for (const stage of plan.stages) for (const spec of stage.inputs) {
@@ -75,21 +87,28 @@ function nextState(outputs: Packets, total: number) {
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }>
 export type ModelExecution = {
   run: (job: ModelJob, transfer: ArrayBuffer[], retainedBytes: number) => Promise<Result>
-  preflight: (inputTokens: number, count: 1 | 2) => void
+  preflight: (inputTokens: number, count: TokenCount) => void
 }
 
-export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution) {
+export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution) {
   return withDiagnosticLock(true, async () => {
     const run = workerRunner(signal, report)
-    const checked = await run({ kind: 'verify' }, [], '固定キャッシュ')
+    const preparationStart = performance.now()
+    const checked = await run({ kind: 'verify', exactRanges: !!execution }, [], '固定キャッシュ')
     if (checked.hashes?.length !== 3) throw new Error('分割グラフを検証できませんでした。')
     const tokenized = await run({ kind: 'tokenize', prompt }, [], 'トークナイザー')
     if (!tokenized.ids?.length) throw new Error('入力トークンを生成できませんでした。')
     report('入力トークン計測', { inputTokens: tokenized.ids.length, requestedOutputTokens: count })
+    report('モデル準備完了', { completed: true, milliseconds: performance.now() - preparationStart })
     execution?.preflight(tokenized.ids.length, count)
     const runModel = (job: ModelJob, transfer: ArrayBuffer[], label: string, retainedBytes: number) =>
       execution ? execution.run(job, transfer, retainedBytes) : run(job, transfer, label)
-    const { generated, started } = await generateTokens(tokenized.ids, count, backend, signal, report, runModel)
+    const { generated, started } = await generateTokens(tokenized.ids, count, backend, signal, (phase, values) => {
+      if (phase === '実 4B トークン計算完了' && values?.token === 1) {
+        report('初回トークン TTFT', { completed: true, milliseconds: performance.now() - preparationStart })
+      }
+      report(phase, values)
+    }, runModel)
     const decoded = await run({ kind: 'decode', ids: generated }, [], 'デコード')
     return { ids: generated, text: decoded.text ?? '', milliseconds: performance.now() - started }
   })
@@ -97,13 +116,14 @@ export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: 
 
 type TokenStageRunner = (job: ModelJob, transfer: ArrayBuffer[], label: string, retainedBytes: number) => Promise<Result>
 
-export async function generateTokens(initialIds: number[], count: 1 | 2, backend: Backend, signal: AbortSignal,
+export async function generateTokens(initialIds: number[], count: TokenCount, backend: Backend, signal: AbortSignal,
   report: Reporter, runModel: TokenStageRunner) {
   let ids = initialIds
   let state = startState()
   let past = 0
   const generated: number[] = []
   const started = performance.now()
+  let firstTokenAt = started
   for (let step = 0; step < count; step++) {
     signal.throwIfAborted()
     const length = ids.length
@@ -145,10 +165,16 @@ export async function generateTokens(initialIds: number[], count: 1 | 2, backend
     })
     generated.push(id)
     ids = [id]
-    report('実 4B トークン計算完了', { token: step + 1, id, contextTokens: past, milliseconds: performance.now() - started })
+    if (step === 0) firstTokenAt = performance.now()
+    report('実 4B トークン計算完了', { completed: true, token: step + 1, id, contextTokens: past, milliseconds: performance.now() - started })
     // This is a fixed-count diagnostic, not normal chat. The second step uses
     // exactly the previous output state; no context reset or EOS suppression.
   }
   state = {}
+  const continuationMilliseconds = performance.now() - firstTokenAt
+  if (count > 1 && continuationMilliseconds > 0) {
+    report('連続生成速度', { completed: true, tokens: count - 1, milliseconds: continuationMilliseconds,
+      tokensPerSecond: (count - 1) * 1000 / continuationMilliseconds })
+  }
   return { generated, started }
 }

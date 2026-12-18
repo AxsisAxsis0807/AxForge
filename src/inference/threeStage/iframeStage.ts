@@ -78,7 +78,7 @@ function accept(event: MessageEvent<unknown>) {
         const cancelling = request.action === 'cancel'
         if (cancelling) realRun = request.runId
         if (!cancelling) {
-          if ((request.action === 'prepare' || request.action === 'begin') && request.runId <= realRun) return
+          if ((request.action === 'prepare' || request.action === 'begin' || request.action === 'probe') && request.runId <= realRun) return
           realBusy = true
           realRun = request.runId
           eventRequest = request
@@ -87,7 +87,7 @@ function accept(event: MessageEvent<unknown>) {
           const result = await real.execute(request)
           if (abort.signal.aborted) return
           port.postMessage({ version: request.version, stage, requestId: request.requestId, runId: request.runId,
-            kind: 'real-result', ...result }, [
+            kind: 'real-result', sentAt: performance.timeOrigin + performance.now(), ...result }, [
             ...('graph' in result && result.graph ? [result.graph] : []),
             ...('packets' in result && result.packets ? transferList(result.packets) : []),
           ])

@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
 import { CrossSiteIframeBackend, type StageStatus } from './iframeBackend'
 import { stageIds } from './iframeProtocol'
-import type { Backend, JournalEvent } from './protocol'
+import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
+import type { Backend, JournalEvent, TokenCount } from './protocol'
 
 export default function IframeDiagnostics({ disabled, onRunning }: {
   disabled: boolean
@@ -19,7 +20,13 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const [prompt, setPrompt] = useState('1 + 1 の答えを数字だけで答えてください。')
   const [confirmed, setConfirmed] = useState(false)
   const [smallPass, setSmallPass] = useState(false)
-  const [onePass, setOnePass] = useState(false)
+  const [environments, setEnvironments] = useState<Record<string, unknown>[]>([])
+  const [cachePass, setCachePass] = useState(false)
+  const [passed, setPassed] = useState(0)
+  const [previous] = useState(readIframeCheckpoint)
+  const [persistence, setPersistence] = useState(true)
+  const checkpoint = useRef<IframeCheckpoint | undefined>(undefined)
+  const saveTimer = useRef<number | undefined>(undefined)
   const [lastCompleted, setLastCompleted] = useState('未実行')
   const [error, setError] = useState('')
   const [log, setLog] = useState<JournalEvent[]>([])
@@ -35,33 +42,54 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     if (status.error) {
       setPhase('異常終了・解放済み')
       setSmallPass(false)
-      setOnePass(false)
+      setPassed(0)
     }
     const previous = latestStatus.current.get(status.stage)
     latestStatus.current.set(status.stage, status)
     if (status.state !== previous?.state || status.milliseconds !== previous.milliseconds) {
-      report('Stage ' + status.stage + ' · ' + status.state, status)
+      report('Stage ' + status.stage + ' · ' + status.state, { ...status, context: status.origin, completed: status.state === '待機中' })
     }
   }))
   useEffect(() => {
     mounted.current = true
+    const pageHide = () => flush()
+    window.addEventListener('pagehide', pageHide)
     return () => {
       mounted.current = false
+      window.removeEventListener('pagehide', pageHide)
+      flush()
       backend.stop()
     }
   }, [backend])
   const connected = stages.length === 3 && stages.every(stage => stage.state === '待機中')
   const live = stages.some(stage => !stage.state.endsWith('解放済み'))
 
+  function flush() {
+    window.clearTimeout(saveTimer.current)
+    saveTimer.current = undefined
+    if (checkpoint.current && !saveIframeCheckpoint(checkpoint.current) && mounted.current) setPersistence(false)
+  }
+
   function report(phase: string, values?: Record<string, unknown>) {
-    if (values?.completed === true) setLastCompleted(phase)
-    setLog(current => [...current.slice(-199), { at: Date.now(), phase, values }])
+    const completed = values?.completed === true || phase.includes('待機中') || phase.endsWith('転送実績・送信元参照解放')
+    if (completed) setLastCompleted(phase)
+    const entry = { at: Date.now(), phase, values }
+    setLog(current => [...current.slice(-299), entry])
+    const active = checkpoint.current
+    if (active && (completed || phase.endsWith('開始') || phase.includes('エラー') || phase === '失敗')) {
+      // Persist bounded metadata only. Detailed runtime events stay in the current session.
+      const keys = ['stage', 'context', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'error']
+      const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
+        .map(key => [key, values?.[key]]))
+      active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
+      if (saveTimer.current === undefined) saveTimer.current = window.setTimeout(flush, 1000)
+    }
   }
 
   const budgetBytes = Math.floor(Number(budgetMiB) * 1024 * 1024)
   const budgetSet = Number.isSafeInteger(budgetBytes) && budgetBytes > 0
 
-  async function start(kind: 'connect' | 'run' | 'supply' | 'real-one' | 'real-two') {
+  async function start(kind: 'connect' | 'run' | 'environment' | 'supply' | 'cache' | TokenCount) {
     if (operation.current) return
     operation.current = true
     stopping.current = false
@@ -70,32 +98,50 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     setBusy(true)
     onRunning(true)
     setLastCompleted('未実行')
-    if (kind === 'connect' || kind === 'supply') setSmallPass(false)
-    if (kind !== 'run') setOnePass(false)
-    setPhase(kind === 'connect' ? '接続・初期化中' : kind === 'run' || kind === 'supply' ? '小型モデル比較中' : '実 4B 推論中')
+    checkpoint.current = { build: buildId, operation: String(kind), started: Date.now(), outcome: 'running', checkpoints: [] }
+    flush()
+    if (kind === 'connect' || kind === 'environment') setEnvironments([])
+    if (typeof kind !== 'number' && kind !== 'run') {
+      setCachePass(false)
+      setPassed(0)
+      if (kind !== 'cache') setSmallPass(false)
+    }
+    if (typeof kind === 'number') setPassed(kind === 1 ? 0 : kind / 2)
+    setPhase(kind === 'connect' ? '接続・初期化中' : kind === 'environment' ? '実行環境確認中' :
+      kind === 'cache' ? '固定キャッシュ確認中' : typeof kind === 'number' ? '実 4B 推論中' : '小型モデル比較中')
     try {
       if (kind === 'connect') {
         await backend.connect(urls)
         setPhase('3 ステージ接続済み')
+      } else if (kind === 'environment') {
+        setEnvironments(await backend.checkEnvironment(report))
+        setPhase('実行環境確認完了')
+      } else if (kind === 'cache') {
+        await backend.checkCache(report, environments)
+        setCachePass(true)
+        setPhase('固定キャッシュ確認完了')
       } else if (kind === 'run') {
-        const result = await backend.run(report)
-        setOutput(result)
+        setOutput(await backend.run(report))
         setPhase('小型比較合格')
       } else {
         const result = await backend.runStaged(report, budgetBytes, runtime,
-          kind === 'supply' ? undefined : prompt, kind === 'real-two' ? 2 : 1)
+          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
-        if (kind === 'real-one') setOnePass(true)
+        else setPassed(kind)
         setPhase(kind === 'supply' ? '重み供給・分散初期化合格' : '実 4B 推論完了')
       }
+      checkpoint.current.outcome = 'passed'
     } catch (cause) {
+      checkpoint.current.outcome = stopping.current ? 'stopped' : 'failed'
+      checkpoint.current.error = String(cause)
       if (mounted.current && !stopping.current) {
         setError(String(cause))
         setPhase('失敗')
         report('失敗', { error: String(cause) })
       }
     } finally {
+      flush()
       operation.current = false
       if (mounted.current) {
         setBusy(false)
@@ -107,8 +153,10 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   async function stop() {
     stopping.current = true
     setSmallPass(false)
-    setOnePass(false)
+    setPassed(0)
     setConfirmed(false)
+    setEnvironments([])
+    setCachePass(false)
     const failure = await backend.stop()
     if (failure) {
       setError(String(failure))
@@ -121,7 +169,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   }
 
   async function copy() {
-    const text = JSON.stringify({ build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, ram: '未計測', lastCompleted, log }, null, 2)
+    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, ram: '未計測', lastCompleted, log }, null, 2)
     try {
       await navigator.clipboard.writeText(text)
       setCopyStatus('iframe 診断ログをコピーしました。')
@@ -131,6 +179,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     }
   }
 
+  const canGenerate = connected && smallPass && cachePass && confirmed && budgetSet && !!prompt.trim() && !disabled && !busy
   return <section className="grid gap-2" aria-label="別サイト iframe 診断">
     <p>各ステージの iframe URL を設定し、小型モデルで出力を比較します。ブラウザーのプロセス分離や物理 RAM の解放時刻はこの診断では計測できません。</p>
     {stageIds.map(stage => {
@@ -150,33 +199,42 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     <div className="diagnostic-actions">
       <button disabled={disabled || busy || live || urls.some(url => !url.trim())} onClick={() => void start('connect')}>9. 3 ステージ接続・再接続</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('run')}>10. iframe 小型三分割テスト</button>
+      <button disabled={disabled || busy || !connected} onClick={() => void start('environment')}>9a. iframe 実行環境を確認</button>
       <button disabled={!live && !busy} onClick={stop}>11. iframe 停止・解放</button>
-      <button disabled={!log.length} onClick={() => void copy()}>12. iframe 診断ログをコピー</button>
+      <button disabled={!log.length && !previous} onClick={() => void copy()}>12. iframe 診断ログをコピー</button>
     </div>
     <label>13. 管理対象メモリ予算 (MiB)
       <input type="number" min="0.001" step="any" value={budgetMiB} disabled={busy || disabled}
-        onChange={event => { setBudgetMiB(event.target.value); setSmallPass(false); setOnePass(false) }} />
+        onChange={event => { setBudgetMiB(event.target.value); setSmallPass(false); setCachePass(false); setPassed(0) }} />
     </label>
     <label>iframe の WASM ランタイム
       <select value={runtime} disabled={busy || disabled} onChange={event => {
-        setRuntime(event.target.value as Backend); setSmallPass(false); setOnePass(false)
+        setRuntime(event.target.value as Backend); setSmallPass(false); setCachePass(false); setPassed(0)
       }}>
         <option>Asyncify</option><option>JSPI</option>
       </select>
     </label>
     <p>実 RAM は未計測です。予算は管理対象バッファと既知の処理量の見積もりに適用します。実4Bでは各工程に必要な範囲を実行側の一時 OPFS に書き込み、終了時に削除します。</p>
     <label>実4B の入力
-      <textarea value={prompt} disabled={busy || disabled} onChange={event => { setPrompt(event.target.value); setOnePass(false) }} />
+      <textarea value={prompt} disabled={busy || disabled} onChange={event => { setPrompt(event.target.value); setPassed(0) }} />
     </label>
     <label><input type="checkbox" checked={confirmed} disabled={busy || disabled}
       onChange={event => setConfirmed(event.target.checked)} /> 重みの一時保存と実4B処理を許可する</label>
     <div className="diagnostic-actions">
-      <button disabled={disabled || busy || !connected || !budgetSet} onClick={() => void start('supply')}>14. 小型重み供給・分散初期化テスト</button>
-      <button disabled={disabled || busy || !connected || !smallPass || !confirmed || !prompt.trim()} onClick={() => void start('real-one')}>15. iframe 実 4B 1 トークン</button>
-      <button disabled={disabled || busy || !connected || !smallPass || !onePass || !confirmed || !prompt.trim()} onClick={() => void start('real-two')}>16. iframe 実 4B 2 トークン</button>
+      <button disabled={disabled || busy || !connected || !budgetSet || environments.length !== 3}
+        onClick={() => void start('supply')}>14. 小型重み供給・分散初期化テスト</button>
+      <button disabled={disabled || busy || !connected || !smallPass}
+        onClick={() => void start('cache')}>14a. 固定キャッシュと一時 OPFS 容量を確認</button>
+      {([1, 2, 4, 8, 16] as const).map((count, index) => <button key={count}
+        disabled={!canGenerate || (count > 1 && passed < count / 2)}
+        onClick={() => void start(count)}>{15 + index}. iframe 実 4B {count} トークン</button>)}
     </div>
     <p role="status">{phase}{output && <> · 出力 {Array.isArray(output) ? output.join(', ') : JSON.stringify(output)}</>}</p>
     {lastCompleted !== '未実行' && <p>最後に完了した工程 {lastCompleted}</p>}
+    {environments.length > 0 && <p>実行環境確認済み。shader-f16 対応 {environments.filter(value => value.shaderF16).length} / 3。</p>}
+    {previous && <p>前回の記録 {previous.outcome === 'running' ? '終了記録なし（原因未確認）' : previous.outcome}
+      {' · '}{[...previous.checkpoints].reverse().find(entry => entry.values?.completed === true)?.phase ?? '完了工程の記録なし'}</p>}
+    {!persistence && <p role="status">永続診断ログの保存に失敗しました。</p>}
     {error && <p role="alert">{error}</p>}
     {copyStatus && <p role="status">{copyStatus}</p>}
     {copyText && <textarea aria-label="iframe 診断ログ" rows={6} readOnly value={copyText} />}

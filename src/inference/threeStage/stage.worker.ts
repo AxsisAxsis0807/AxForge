@@ -95,20 +95,59 @@ async function packetFrom(tensor: Ort.Tensor): Promise<Packet> {
   return validatePacket({ type: tensor.type as PacketType, dims: [...tensor.dims], buffer: copy.buffer })
 }
 
+async function probe(report: Reporter): Promise<Result> {
+  report('Worker 起動確認', { completed: true, secureContext: self.isSecureContext })
+  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
+  const shaderF16 = adapter?.features.has('shader-f16') ?? false
+  report('WebGPU 利用確認', { completed: !!adapter, shaderF16, maxBufferSize: adapter?.limits.maxBufferSize })
+  const root = await navigator.storage.getDirectory()
+  const name = 'axforge-iframe-probe-' + crypto.randomUUID()
+  try {
+    const file = await root.getFileHandle(name, { create: true })
+    const handle = await file.createSyncAccessHandle()
+    try {
+      const written = handle.write(new Uint8Array([42]), { at: 0 })
+      handle.flush()
+      const data = new Uint8Array(1)
+      if (written !== 1 || handle.read(data, { at: 0 }) !== 1 || data[0] !== 42) throw new Error('一時 OPFS の読み書きが一致しません。')
+    } finally { handle.close() }
+  } finally {
+    await root.removeEntry(name).catch(error => { if (error?.name !== 'NotFoundError') throw error })
+  }
+  const { quota, usage } = await navigator.storage.estimate()
+  const environment = { secureContext: self.isSecureContext, webgpu: !!adapter, shaderF16, opfs: true,
+    locks: !!navigator.locks, quota, usage, crossOriginIsolated: self.crossOriginIsolated,
+    jspi: 'Suspending' in WebAssembly && 'promising' in WebAssembly }
+  report('一時 OPFS 利用・解放確認', { completed: true, ...environment })
+  return { environment }
+}
+
 async function run(job: Job, report: Reporter): Promise<Result> {
+  if (job.kind === 'probe') return probe(report)
   if (job.kind === 'tokenize' || job.kind === 'decode') return tokenize(job)
   if (job.kind === 'verify') {
     const saved = await manifest(report)
     await verifyManifest(saved, (path, checked, total) => report('キャッシュ検査', { path, checked, total }))
     const source = await graphFile(plan.source_graph, 2 * 1024 * 1024)
     const hashes: string[] = []
+    const stageBytes: number[] = []
+    function checkRanges(graph: Uint8Array, names: string[]) {
+      const { ranges, bytes } = weightPlan(graph, names)
+      for (const range of ranges) {
+        const size = saved.files['onnx/' + range.name]
+        if (!Number.isSafeInteger(size) || range.offset + range.length > size) throw new Error('固定外部重み範囲が不正です: ' + range.name)
+      }
+      return bytes
+    }
     for (const stage of plan.stages) {
       const graph = await reconstruct(source, stage)
       hashes.push(await hash(graph))
+      if (job.exactRanges) stageBytes.push(checkRanges(graph, stage.external_locations))
       report('分割グラフ検証済み', { stage: stage.stage, bytes: graph.byteLength, hash: hashes.at(-1) })
     }
     const embed = await graphFile(embedding.graph, 2 * 1024 * 1024)
     if (await hash(embed) !== embedding.hash) throw new Error('埋め込みグラフの SHA-256 が一致しません。')
+    if (job.exactRanges) stageBytes.unshift(checkRanges(embed, [embedding.weight.split('/').at(-1)!]))
     // Max referenced offset + length, from the pinned source graphs.
     const required: Record<string, number> = {
       'onnx/decoder_model_merged_q4f16.onnx_data': 2065635328,
@@ -123,7 +162,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     const missing = pinnedCacheFiles.filter(path => !Object.hasOwn(saved.files, path))
     if (missing.length) throw new Error('固定リビジョンのキャッシュが不完全です: ' + missing.join(', '))
     report('外部重み範囲検証完了', { revision: saved.revision, files: Object.keys(required).length })
-    return { hashes }
+    return { hashes, stageBytes: job.exactRanges ? stageBytes : undefined }
   }
   const isFixture = job.kind === 'fixture'
   const prepared = job.prepared
@@ -131,6 +170,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
   if (job.kind === 'decoder' && !stage) throw new Error('分割番号が不正です。')
   let graph: Uint8Array<ArrayBuffer>
   let paths: string[] = []
+  report('Worker 起動確認', { completed: true })
   report('グラフ準備')
   if (prepared) {
     graph = new Uint8Array(prepared.graph)
@@ -160,11 +200,14 @@ async function run(job: Job, report: Reporter): Promise<Result> {
   let outputs: Awaited<ReturnType<Ort.InferenceSession['run']>> | undefined
   const interval = setInterval(() => { trace.observeMemory(); trace.flush(); tracker?.flush() }, 1000)
   try {
+    const wasmStarted = performance.now()
     report('WASM 初期化', { requested: job.backend })
     const runtime = await ort.initializeOrt(job.backend === 'JSPI', job.backend === 'JSPI')
-    report('WASM 初期化完了', { backend: runtime.backend })
+    report('WASM 初期化完了', { backend: runtime.backend, completed: true, milliseconds: performance.now() - wasmStarted })
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
     if (!adapter || (!isFixture && !adapter.features.has('shader-f16'))) throw new Error('必要な WebGPU / shader-f16 が利用できません。')
+    report('WebGPU 利用確認', { completed: true, shaderF16: adapter.features.has('shader-f16') })
+    const gpuStarted = performance.now()
     device = await adapter.requestDevice({
       requiredFeatures: isFixture ? [] : ['shader-f16'],
       requiredLimits: {
@@ -175,7 +218,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     })
     ort.env.webgpu.device = device
     stopGpu = observeGpu(device, trace)
-    report('GPU デバイス初期化完了')
+    report('GPU デバイス初期化完了', { completed: true, milliseconds: performance.now() - gpuStarted })
     let externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>
     if (prepared) {
       weights = await openStagedWeights(weightPlan(graph, paths).ranges, runtime.backend === 'JSPI' ? 'blob' : 'sync', prepared.maxRead)
@@ -196,7 +239,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
       executionProviders: ['webgpu'], externalData, preferredOutputLocation: 'cpu',
       extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' },
     })
-    report('セッション作成完了', { milliseconds: performance.now() - start })
+    report('セッション作成完了', { completed: true, milliseconds: performance.now() - start })
     tracker?.flush()
     weights?.close()
     weights = undefined
@@ -212,8 +255,9 @@ async function run(job: Job, report: Reporter): Promise<Result> {
       feeds[name] = ortTensor(ort.Tensor, job.inputs[name])
     }
     report('推論開始')
+    const inferenceStarted = performance.now()
     outputs = await session.run(feeds)
-    report('推論完了・CPU 出力回収')
+    report('推論完了・CPU 出力回収', { completed: true, milliseconds: performance.now() - inferenceStarted, target: job.kind })
     const packets: Packets = {}
     for (const name of session.outputNames) {
       const tensor = outputs[name]
@@ -234,6 +278,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     report('CPU 出力回収完了', { count: Object.keys(packets).length, bytes: Object.values(packets).reduce((n, p) => n + p.buffer.byteLength, 0) })
     return { packets }
   } finally {
+    const releaseStarted = performance.now()
     clearInterval(interval)
     tracker?.flush()
     try {
@@ -256,7 +301,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
           try { trace.close() } finally { ort.setOrtTrace() }
         }
       }
-      report('GPU デバイス破棄要求完了')
+      report('GPU デバイス破棄要求完了', { completed: true, milliseconds: performance.now() - releaseStarted })
     }
   }
 }

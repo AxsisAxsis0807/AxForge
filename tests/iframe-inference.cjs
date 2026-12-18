@@ -12,9 +12,16 @@ const parentOrigin = new URL(base).origin
 const dist = resolve(__dirname, '../dist')
 const contentTypes = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.wasm': 'application/wasm' }
 
-async function stageServer() {
+async function stageServer(host, crossSite) {
+  const fetchSites = new Set()
+  const { stageHeaders } = await import('../tools/iframe/package-stage.mjs')
+  const stagePolicy = stageHeaders('https://example.com')
+  const headers = crossSite ? { ...stagePolicy,
+    'Content-Security-Policy': stagePolicy['Content-Security-Policy'].replace('https://example.com', parentOrigin) } : {}
+
   const server = createServer(async (request, response) => {
     const path = new URL(request.url, 'http://localhost').pathname
+    if (path.endsWith('/iframe-stage.html')) fetchSites.add(request.headers['sec-fetch-site'])
     const file = resolve(dist, path.slice(basePath.length))
     if (path === '/blank') return response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html>')
     if (path === '/stale-heartbeat') {
@@ -34,13 +41,13 @@ async function stageServer() {
     try {
       if (!path.startsWith(basePath) || !file.startsWith(dist + sep)) return response.writeHead(404).end()
       const bytes = await readFile(file)
-      response.writeHead(200, { 'content-type': contentTypes[extname(file)] || 'application/octet-stream' }).end(bytes)
+      response.writeHead(200, { ...headers, 'content-type': contentTypes[extname(file)] || 'application/octet-stream' }).end(bytes)
     } catch {
       response.writeHead(404).end()
     }
   })
-  await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject))
-  return { server, origin: 'http://127.0.0.1:' + server.address().port }
+  await new Promise((resolve, reject) => server.listen(0, host === 'localhost' ? '127.0.0.1' : host === '[::1]' ? '::1' : host, resolve).once('error', reject))
+  return { server, fetchSites, origin: 'http://' + host + ':' + server.address().port }
 }
 
 async function open(page) {
@@ -155,13 +162,17 @@ async function main() {
   const stages = []
   let browser
   try {
-    for (const stage of [1, 2, 3]) stages.push(await stageServer())
+    const crossSite = process.env.TEST_CROSS_SITE === '1'
+    const hosts = crossSite ? ['localhost', '[::1]', 'localhost'] : ['127.0.0.1', '127.0.0.1', '127.0.0.1']
+    for (const host of hosts) stages.push(await stageServer(host, crossSite))
     browser = await chromium.launch({
       executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium',
       args: ['--no-sandbox', '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface'],
     })
     const context = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] })
-    await checkProtocol(context, stages[0].origin, stages[1].origin)
+    // The exact-origin policy test needs to load the child under a disallowed parent,
+    // so run it separately from the configuration that blocks embedding at the HTTP layer.
+    if (!crossSite) await checkProtocol(context, stages[0].origin, stages[1].origin)
     const page = await context.newPage()
     const panel = await open(page)
     const workerButton = panel.getByRole('button', { name: '4. 小型三分割テスト' })
@@ -178,7 +189,7 @@ async function main() {
     await connect.click()
     await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
     assert.equal(await frames.count(), 3)
-    for (const { origin } of stages) await iframePanel.getByText(new RegExp('待機中.*' + origin)).waitFor()
+    for (const { origin } of stages) await iframePanel.getByText(origin).filter({ hasText: '待機中' }).waitFor()
     for (let i = 0; i < 2; i++) {
       await run.click()
       await iframePanel.getByText('小型比較合格 · 出力 8, 11, 14, 17', { exact: true }).waitFor({ timeout: 45_000 })
@@ -219,9 +230,19 @@ async function main() {
 
     await connect.click()
     await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
+    const environment = iframePanel.getByRole('button', { name: /^9a\./ })
+    await environment.click()
+    await iframePanel.getByText('実行環境確認完了', { exact: true }).waitFor()
+    if (crossSite) {
+      assert.ok(stages.every(stage => stage.fetchSites.has('cross-site')))
+      console.log('PASS: browser classified iframe requests as cross-site and the stage CSP allowed the trusted parent')
+    }
     const budget = iframePanel.getByRole('spinbutton', { name: /メモリ予算/ })
     const supply = iframePanel.getByRole('button', { name: /^14\./ })
     const ranStaged = () => iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ }).waitFor({ timeout: 45_000 })
+    assert.equal(await iframePanel.getByRole('button', { name: /^15\./ }).isDisabled(), true)
+    assert.equal(await iframePanel.getByRole('button', { name: /^16\./ }).isDisabled(), true)
+    assert.equal(await iframePanel.getByRole('button', { name: /^19\./ }).isDisabled(), true)
     await budget.fill('0.001')
     await supply.click()
     await iframePanel.getByRole('alert').filter({ hasText: '管理対象メモリが予算を超えます' }).waitFor()
@@ -331,6 +352,11 @@ async function main() {
     await workerButton.click()
     await page.waitForFunction(() => JSON.parse(localStorage.getItem('axforge-three-stage-v1'))?.outcome === 'success')
     console.log('PASS: connect timeout, cleanup and ability to run Sequential Worker again')
+    await page.reload()
+    const reopened = await open(page)
+    await reopened.getByRole('button', { name: '8. Cross-Site Iframe Backend を選択' }).click()
+    await reopened.getByRole('region', { name: '別サイト iframe 診断' }).getByText(/前回の記録/).waitFor()
+    console.log('PASS: bounded iframe checkpoint is available after page reload')
   } finally {
     await browser?.close()
     await Promise.all(stages.map(({ server }) => new Promise(resolve => server.close(resolve))))

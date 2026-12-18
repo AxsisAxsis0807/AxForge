@@ -1,4 +1,5 @@
-import { generateDiagnostic, runFixture } from './controller'
+import type { TokenCount } from './protocol'
+import { generateDiagnostic, runFixture, verifyIframeCache } from './controller'
 import { checkedPackets, iframeVersion, isEnvelope, stageIds, stageUrl, type ReplyKind, type RequestKind, type StageId } from './iframeProtocol'
 import { runStagedJob, preflightModel, type StageCommand } from './stagedInference'
 import { MemoryBudget } from './memoryBudget'
@@ -278,7 +279,53 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: 1 | 2 = 1) {
+  async checkEnvironment(report: Reporter) {
+    if (this.state !== 'ready') throw new Error('3 ステージに接続してください。')
+    const operation = this.operation = new AbortController()
+    this.state = 'running'
+    try {
+      const environments = []
+      for (const [index, client] of this.stages.entries()) {
+        operation.signal.throwIfAborted()
+        const reply = await client.command(++this.runId, { action: 'probe' }, [], report)
+        const value = reply.environment as Record<string, unknown> | undefined
+        if (!value?.secureContext || !value.webgpu || !value.opfs || !value.locks) {
+          throw new Error('Stage ' + (index + 1) + ' の WebGPU、OPFS、Web Locks または Secure Context を利用できません。')
+        }
+        environments.push(value)
+      }
+      return environments
+    } finally {
+      if (this.operation === operation) {
+        this.operation = undefined
+        this.state = 'ready'
+      }
+    }
+  }
+
+  async checkCache(report: Reporter, environments: Record<string, unknown>[]) {
+    if (this.state !== 'ready' || environments.length !== 3) throw new Error('先に iframe の実行環境を確認してください。')
+    if (environments.some(value => value.shaderF16 !== true)) throw new Error('実4B に必要な shader-f16 を使えないステージがあります。')
+    const operation = this.operation = new AbortController()
+    this.state = 'running'
+    try {
+      const bytes = await verifyIframeCache(operation.signal, report)
+      for (const [index, { quota, usage }] of environments.entries()) {
+        const required = index === 0 ? Math.max(bytes[0], bytes[1]) : bytes[index + 1]
+        const available = typeof quota === 'number' && typeof usage === 'number' ? quota - usage : undefined
+        report('一時 OPFS 容量見積もり', { completed: true, stage: index + 1, context: this.stages[index]?.origin,
+          requiredBytes: required, availableBytes: available, estimated: true })
+        if (available !== undefined && available < required) throw new Error('Stage ' + (index + 1) + ' の一時 OPFS 容量の見積もりが不足しています。')
+      }
+    } finally {
+      if (this.operation === operation) {
+        this.operation = undefined
+        this.state = 'ready'
+      }
+    }
+  }
+
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1) {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')

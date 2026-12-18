@@ -46,6 +46,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     offset: number
     index: number
     sealed: boolean
+    writeMilliseconds: number
     ioBusy: boolean
     unlock: () => void
     lock: Promise<unknown>
@@ -117,6 +118,10 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
 
   async function execute(request: Record<string, unknown> & { runId: number }) {
     signal.throwIfAborted()
+    if (request.action === 'probe') {
+      if (transaction || cleanupInProgress) throw new Error('一時 OPFS は処理中です。')
+      return workerRunner(signal, report)({ kind: 'probe' }, [], 'iframe Stage ' + stage)
+    }
     if (request.action === 'cancel') {
       await cancel()
       return {}
@@ -125,6 +130,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     const target = request.target
     if (typeof target !== 'number') throw new Error('推論ステージが不正です。')
     if (request.action === 'prepare') {
+      const started = performance.now()
       if (transaction || cleanupInProgress) throw new Error('別の初期化工程が進行中です。')
       const spec = graphSpec(target)
       const source = request.graph
@@ -133,6 +139,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       }
       const graph = spec.part ? await reconstruct(new Uint8Array(source), spec.part) : (await checkedGraph(source, target)).graph
       const weights = weightPlan(graph, spec.names)
+      report('分割グラフ準備完了', { completed: true, milliseconds: performance.now() - started, bytes: graph.byteLength, target })
       return { graph: graph.buffer, bytes: weights.bytes }
     }
     if ((Math.abs(target) || 1) !== stage) throw new Error('実行側 iframe のステージ不一致。')
@@ -158,7 +165,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         signal.throwIfAborted()
         if (generation !== epoch) throw new DOMException('外部重み供給を停止しました。', 'AbortError')
         const active = transaction = { target, id: request.runId, graph: graph.buffer, weights, writer, offset: 0, index: 0,
-          sealed: false, ioBusy: false, unlock, lock, abort: new AbortController() }
+          sealed: false, writeMilliseconds: 0, ioBusy: false, unlock, lock, abort: new AbortController() }
         await io(active, { kind: 'open' })
         const { usage, quota } = await navigator.storage.estimate()
         if (typeof usage === 'number' && typeof quota === 'number' && weights.bytes > quota - usage) {
@@ -187,14 +194,18 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
           throw new Error('外部重みチャンクの範囲またはサイズが不正です。')
         }
         const bytes = buffer.byteLength
+        const started = performance.now()
         await io(active, { kind: 'write', offset: range.packedOffset + active.offset, buffer }, [buffer])
+        active.writeMilliseconds += performance.now() - started
         active.offset += bytes
         if (active.offset === range.length) { active.index++; active.offset = 0 }
         return { name, offset, bytes }
       }
       if (request.action === 'seal') {
         if (active.sealed || active.index !== active.weights.ranges.length) throw new Error('外部重みが未完了です。')
+        const started = performance.now()
         await io(active, { kind: 'seal' })
+        report('一時 OPFS 書き込み完了', { completed: true, milliseconds: active.writeMilliseconds + performance.now() - started, bytes: active.weights.bytes })
         active.writer.terminate()
         active.sealed = true
         return {}
@@ -204,9 +215,13 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       const { backend } = request
       const spec = graphSpec(target)
       const inputs = checkedPackets(request.packets, spec.inputs)
+      report('ステージ状態受領・実行側', { completed: true,
+        messageDeliveryMilliseconds: typeof request.sentAt === 'number'
+          ? Math.max(0, performance.timeOrigin + performance.now() - request.sentAt) : undefined,
+        bytes: transferList(inputs).reduce((sum, buffer) => sum + buffer.byteLength, 0) })
       const contextTokens = request.contextTokens
       if (target > 0 && (typeof contextTokens !== 'number' || !Number.isSafeInteger(contextTokens) ||
-          contextTokens < 1 || contextTokens > 129 || typeof request.discardFinalState !== 'boolean')) {
+          contextTokens < 1 || contextTokens > 143 || typeof request.discardFinalState !== 'boolean')) {
         throw new Error('推論のコンテキスト長が不正です。')
       }
       const job: Extract<Job, { kind: 'embedding' | 'decoder' | 'fixture' }> = spec.small

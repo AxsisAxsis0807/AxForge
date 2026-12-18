@@ -19,6 +19,9 @@ jobs:
     timeout-minutes: 15
     env:
       ONNXRUNTIME_NODE_INSTALL: skip
+      VITE_IFRAME_STAGE_1_URL: ${{ vars.AXFORGE_IFRAME_STAGE_1_URL }}
+      VITE_IFRAME_STAGE_2_URL: ${{ vars.AXFORGE_IFRAME_STAGE_2_URL }}
+      VITE_IFRAME_STAGE_3_URL: ${{ vars.AXFORGE_IFRAME_STAGE_3_URL }}
     steps:
       - uses: actions/checkout@v6
         with:
