@@ -61,14 +61,15 @@ async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' }>, repo
   const saved = await manifest()
   if (job.governor) {
     const { limit, reserve } = job.governor
-    const fileBytes = (saved.files['tokenizer.json'] ?? 0) + (saved.files['tokenizer_config.json'] ?? 0)
+    const fileBytes = (saved.files['tokenizer.json'] ?? 0) + (saved.files['tokenizer_config.json'] ?? 0) +
+      (saved.files['chat_template.jinja'] ?? 0)
     new MemoryBudget(limit, report, reserve).check('トークナイザー JSON 読込',
       { filePayloadEstimate: fileBytes, decodedTextEstimate: 2 * fileBytes }, '親 Worker')
   }
   const ort = await import('../ortRuntime')
   await ort.initializeOrt(false)
   const { loadTokenizer } = await import('../engine')
-  const tokenizer = await loadTokenizer(saved.revision)
+  const tokenizer = await loadTokenizer(saved.revision, Object.hasOwn(saved.digests ?? {}, 'chat_template.jinja'))
   if (job.kind === 'decode') return { text: tokenizer.decode(job.ids, { skip_special_tokens: true }) }
   const options = { tokenize: false, add_generation_prompt: true, enable_thinking: false } as const
   const formatted = tokenizer.apply_chat_template([{ role: 'user', content: job.prompt }], options)
