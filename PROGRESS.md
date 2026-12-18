@@ -707,3 +707,57 @@ ChatGPT に変更箇所を対象として最終確認を依頼した。レビュ
 自己レビューで、Worker の強制終了直後は書き込みハンドルが解放されるまで競合することを確認した。Writer の明示的な終了 ACK を待って削除し、解放を確認できない場合は iframe を切断して診断に明記する。次の実機確認では、小型分散試験の後、固定キャッシュを検証し、予算と一時 OPFS 容量を確認して1トークン、次に2トークンを既存 Worker の結果と比較する。
 
 補助の `tests/inference-initialization.cjs` も Chromium 156／ソフトウェア WebGPU で合格。通常チャット統合と公開配信設定の変更は行っていない。
+
+## 別サイト iframe 推論基盤（第3回）
+
+開始点は `cc956049b30580090d1b92683b83ef38fcef18d9`。作業ブランチは `feat/cross-site-iframe-inference`。実装チェックポイントは `3016f1b`。既存の Draft を使い、公開中の main は変更しない。[Draft PR #13](https://github.com/AxsisAxsis0807/AxForge/pull/13)
+
+### 重大箇所の監査と修正
+
+- 以前は iframe の接続成功だけでは、埋め込み内の Worker、WebGPU、同期 OPFS、Web Locks の可用性が分からなかった。手順9aで実行側 Worker を起動し、WebGPU アダプターと `shader-f16`、Secure Context、1バイトの一時 OPFS 読み書き・削除、Web Locks、概算クォータ、JSPI と分離状態を確認する。固定モデルの手順では `shader-f16` が不足するステージを拒否する。
+- 正常な小型実行から実4Bの開始までに、固定キャッシュと実行側の容量の独立した確認を追加した。手順14aで従来の manifest・保存済み公式ハッシュ・グラフを検証し、各グラフの外部参照を固定ファイルの実サイズと照合する。ステージ側の必要一時容量は参照範囲の和集合から計算する。ブラウザーの空き領域は概算で、実転送のエラーも従来どおり中断する。
+- 既存の同一ポート専用通信、origin／送信元・実行 ID・要求 ID 検証、重い処理の排他、ACK 待ち、予算制限、段階解放を監査した。親とステージ URL が同一 origin の接続は拒否する。グラフの準備側と実行側は異なるステージ origin を使う。OPFS のパーティションをまたいでキャッシュを共有する経路は使わず、従来と同じ範囲転送を維持した。
+- 以前の iframe ログはリロードで消えていた。ビルド、現在の操作、最後の進捗を最大32件のメタデータに絞り、工程の開始・終了時にまとめて保存する。保存は開始・終了・ページ離脱と約1秒の間隔で行う。突然終了した場合は最後に保存できた記録を表示し、原因は未確認とする。
+- 手順11で停止、12でログをコピー。13・14・15・16は維持し、9a、14a、17〜19を追加した。実4Bの1→2→4→8→16は各前段の成功後に手動で進める。同じ固定レシピの KV・Linear Attention 状態と位置情報を引き継ぎ、最終トークンでは継続状態を返送しない。
+
+### 公開先の構成と設定
+
+| 役割 | 配信先と設定 |
+| --- | --- |
+| 親 | 現行 GitHub Pages の `https://axsisaxsis0807.github.io/AxForge/` を再利用する構成。親ビルドの `AXFORGE_IFRAME_STAGE_1_URL`〜`AXFORGE_IFRAME_STAGE_3_URL` を GitHub Actions の公開用変数に設定できる。入力欄でも上書き可能。Draft の Push で現行サイトを上書きする処理はない。 |
+| ステージ | 親と異なる、相互にも別サイトとなる承認済み HTTPS ホストを2つ用意する。それぞれに同じ版の `axforge-iframe-stage` を置く。例として Stage 1 と3をホストA、Stage 2をホストBに指定すると、各処理で準備と実行を異なる origin に分けられる。公開先は未確定。 |
+| 成果物 | `Build Cross-Site Iframe trial artifacts` の Actions から親とステージを取得する。ステージは相対アセット、`.nojekyll`、対応ホスト用の `_headers` を含む。親の許可 origin は `AXFORGE_IFRAME_PARENT_ORIGINS`（既定は現在の Pages origin）で指定する。設定にパスとワイルドカードは使わない。 |
+
+第一候補は、すでに使用を承認された別所有者・別 Organization の GitHub Pages を2つ使う方法。公開リポジトリの GitHub Free、HTTPS、Web UI での管理が利用でき、GitHub 規約の一般最低年齢は13歳（居住地の条件も適用）。同一の `axsisaxsis0807.github.io` の別パスは同一サイト。Public Suffix List 上は `github.io` がサフィックスになり、異なる既定 Pages 所有者ホストは別サイトになる。既存接続で確認できたリポジトリは同じ所有者だった。別ホストの用意には利用者の承認が必要で、アカウント・リポジトリを追加していない。iPhone からの GitHub Web UI 操作と実際の配信継続性は未検証。[GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages) · [GitHub 利用規約](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#b-account-terms) · [Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat)
+
+Cloudflare Pages は無料枠・HTTPS・`_headers` を提供するが、現行 Asyncify WASM は 26,861,777 B で単一アセット上限 25 MiB を超える。このビルドの配信候補としては採用しない。アカウント条件やカード不要を確認済みとは扱わない。[Cloudflare Pages の上限](https://developers.cloudflare.com/pages/platform/limits/#file-size) · [カスタムヘッダー](https://developers.cloudflare.com/pages/configuration/headers/)
+
+デプロイ時はステージの HTML／Worker／WASM を同じ HTTPS origin から配信する。WASM は `application/wasm`、JS は JavaScript の MIME を使う。HTTP ヘッダーが設定できる場合は生成した CSP の `frame-ancestors` を親 origin に限定する。GitHub Pages はこの `_headers` を適用しないため、ステージのアプリ側の exact-origin/source 照合で信頼境界を維持する。ホストの `X-Frame-Options` や CSP が埋め込みを禁止している場合は、許可されたホスト設定を確認する。親に CSP を追加する場合はステージを `frame-src` に列挙する。WebGPU は Secure Context で実際の Worker アダプターを調べ、未定義の Permission Policy 指定で権限を仮定しない。既存 ORT は単一 WASM スレッドであり、この経路に COOP／COEP や SharedArrayBuffer は必須ではない。親とステージ間で重みを fetch せず MessagePort に渡すため、この通信に CORS の許可は不要。親の Hugging Face キャッシュ取得は既存の CDN CORS 条件に従う。[WebGPU](https://gpuweb.github.io/gpuweb/) · [CSP frame-ancestors](https://developer.mozilla.org/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/frame-ancestors) · [WebKit ストレージポリシー](https://webkit.org/blog/14403/updates-to-storage-policy/)
+
+### iPhone での確認手順
+
+1. 承認済みホストにステージ成果物を配置し、各 `https://<host>/<path>/iframe-stage.html` を控える。診断入りの親ビルドを承認済み Pages へ公開する。現行 Pages を置き換える場合は既存の main 用公開手順を使い、代替の承認済み親リポジトリを使う場合は `--base=/<リポジトリ名>/` でビルドし、ステージ側にその親 origin を登録する。初回は Safari を前面に保ち、iOS／Safari、ビルド、3つの URL を控える。
+2. 「推論検証」→「1. 三段階推論実験」→8で iframe 方式を選択。各 URL を入力し、9で接続する。9aで Worker、WebGPU、OPFS を確認する。接続直後のタイムアウトは公開 URL、CSP、許可した親 origin を確認し、OPFS の拒否は該当 iframe origin と失敗工程をログに残す。
+3. 10で基礎試験、13で見積もりに使う予算とランタイムを指定し、14で小型分散試験を実行する。13の値は実 RAM に換算しない。実4Bの固定キャッシュが足りない場合は親の既存復旧（2・3）を使い、14aで固定キャッシュと一時容量を確認する。公式データが取得できない場合は結果を未確認として止める。
+4. 一時保存に同意して15で1トークン、成功後に16で2トークン。出力・段階ログを保存し、同じ入力で既存 Worker の6・7を可能な場合だけ実行して比較する。1と2の実機成功後、必要な場合に限り17→18→19で4・8・16トークンを一段ずつ試す。停止は11、ログは12。ページ終了時は再度診断を開いて直近の記録を読む。
+
+### 計測と常駐案
+
+グラフ再構築、重み供給、Writer の応答（書き込み・flush とメッセージ往復を含む）、WASM、GPU デバイス確保、セッション作成、`session.run`、状態のメッセージ配送、解放を個別に記録する。TTFT はキャッシュ再検証開始から最初のトークン ID 確定まで。後続 tokens/sec は最初の ID 以降の経過で、セッション再初期化も含む。ブラウザーの時計精度は配送時間に影響する。内部の GPU アロケーション、物理 RAM、WebContent プロセス割り当ては未観測。
+
+常駐は未有効。まずログから再初期化・重み供給と `session.run` の比率を確認し、ボトルネックが再初期化にある場合だけ1ステージの部分常駐を検討する。保持中の Tensor／GPU リソースと継続状態を他段の作業セットに加算し、予算に収まらない場合は現行の段階的作成・解放へ戻す。常駐の効果と容量を実機で比較できるまでは有効化しない。
+
+### 第3回の検証結果と残範囲
+
+| 対象 | 結果 |
+| --- | --- |
+| TypeScript／Production Build | 合格。Pages 用、相対パスのステージ用、親 origin 設定あり／なし。既存のチャンクサイズ警告あり。 |
+| `tests/iframe-deployment.cjs` | 合格。ステージ用 CSP、ワイルドカード・パス・HTTP・不正な origin の拒否、相対パスの成果物と WASM を確認。 |
+| `tests/iframe-inference.cjs` | Chromium 156、同一サイト内の4 origin で合格。小型 Asyncify／JSPI、重み転送と ACK、メモリ予算拒否、解放順、停止・復帰、通信検証、リロード後の直近記録を確認。 |
+| `TEST_CROSS_SITE=1 node tests/iframe-inference.cjs` | Chromium が `Sec-Fetch-Site: cross-site` と判定するローカルホストで、相対パスのステージビルドを親と異なるパスで配信し、CSP 閲覧許可、接続、Worker、WebGPU、小型の直接転送が動作した。埋め込み Worker の OPFS は `SecurityError: Storage directory access is denied` で拒否された。拒否が表示され、段階的重み供給と実4Bが開始できないことを確認。ブラウザー保護設定を変更していない。 |
+| `tests/iframe-memory.cjs` | 合格。範囲、ACK待ち、チャンク縮小、予算拒否、排他・中断。固定レシピの出力を模擬し、2／4／8／16トークンで KV・Linear Attention・位置、最終状態の省略、継続時間を確認。 |
+| `tests/three-stage.cjs`、`tests/three-stage-core.cjs`、`tests/cache-recovery.cjs`、`tests/cache-recovery-ui.cjs` | 既存の小型 WASM／WebGPU／JSPI、Sequential Worker の順次解放と停止、実 OPFS と模擬 HTTP でのキャッシュ復旧に合格。 |
+
+Hugging Face の固定リビジョン API は Cloud CONNECT の HTTP 403。実4Bの起動・推論、既存方式との実出力・速度比較、物理 RAM、iPhone Safari の OPFS／WebGPU・バックグラウンド挙動、WebContent プロセス割り当て、承認済み公開先でのヘッダー・継続配信は未確認。Chromium で検出した OPFS 拒否を Safari に一般化しない。iPhone でも埋め込み OPFS が利用できない場合は手順9aで停止し、その環境の権限とパーティションを確認してから、固定 ORT の外部データ境界で可能な供給方式を再検討する。セキュリティ設定の無条件解除、意図的な端末クラッシュ試験、新規アカウント、契約、課金は行わない。
+
+実測に基づく高速化・常駐有効化、長文最適化、高度な動的メモリ最適化、チャット完全統合、自律開発、GitHub 自律操作拡張、Visual Self-Reviewer、高度なマルチエージェントを延期した。

@@ -7,9 +7,9 @@ const { resolve, extname, sep } = require('node:path')
 const { chromium } = require('playwright')
 
 const base = process.env.TEST_URL || 'http://127.0.0.1:4173/AxForge/'
-const basePath = new URL(base).pathname
+const stagePath = process.env.TEST_STAGE_PATH || new URL(base).pathname
 const parentOrigin = new URL(base).origin
-const dist = resolve(__dirname, '../dist')
+const dist = resolve(process.env.TEST_STAGE_DIST || resolve(__dirname, '../dist'))
 const contentTypes = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.wasm': 'application/wasm' }
 
 async function stageServer(host, crossSite) {
@@ -22,7 +22,7 @@ async function stageServer(host, crossSite) {
   const server = createServer(async (request, response) => {
     const path = new URL(request.url, 'http://localhost').pathname
     if (path.endsWith('/iframe-stage.html')) fetchSites.add(request.headers['sec-fetch-site'])
-    const file = resolve(dist, path.slice(basePath.length))
+    const file = resolve(dist, path.slice(stagePath.length))
     if (path === '/blank') return response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html>')
     if (path === '/stale-heartbeat') {
       return response.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><script>
@@ -39,7 +39,7 @@ async function stageServer(host, crossSite) {
       </script>`)
     }
     try {
-      if (!path.startsWith(basePath) || !file.startsWith(dist + sep)) return response.writeHead(404).end()
+      if (!path.startsWith(stagePath) || !file.startsWith(dist + sep)) return response.writeHead(404).end()
       const bytes = await readFile(file)
       response.writeHead(200, { ...headers, 'content-type': contentTypes[extname(file)] || 'application/octet-stream' }).end(bytes)
     } catch {
@@ -68,7 +68,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
     }, src)
     return handle.asElement()
   }
-  const endpoint = origin + basePath + 'iframe-stage.html?stage=1'
+  const endpoint = origin + stagePath + 'iframe-stage.html?stage=1'
   const page = await context.newPage()
   try {
     // An actual MessageEvent from a disallowed parent origin.
@@ -185,7 +185,7 @@ async function main() {
     const stop = iframePanel.getByRole('button', { name: /^11\./ })
     const frames = page.locator('iframe[title^="AxForge Stage"]')
     const input = stage => iframePanel.getByRole('textbox', { name: 'Stage ' + stage + ' URL' })
-    for (const [index, { origin }] of stages.entries()) await input(index + 1).fill(origin + basePath + 'iframe-stage.html')
+    for (const [index, { origin }] of stages.entries()) await input(index + 1).fill(origin + stagePath + 'iframe-stage.html')
     await connect.click()
     await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
     assert.equal(await frames.count(), 3)
@@ -215,7 +215,7 @@ async function main() {
     assert.equal(await frames.count(), 0)
     console.log('PASS: four local origins, ordered fixture, two repeat runs, heartbeat, stop/reconnect and navigation failure')
 
-    const workerRoute = stages[0].origin + basePath + 'assets/stage.worker-*.js'
+    const workerRoute = stages[0].origin + stagePath + 'assets/stage.worker-*.js'
     await context.route(workerRoute, route => route.fulfill({ contentType: 'text/javascript', body: 'self.onmessage = () => {}' }))
     await connect.click()
     await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
@@ -232,11 +232,22 @@ async function main() {
     await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
     const environment = iframePanel.getByRole('button', { name: /^9a\./ })
     await environment.click()
-    await iframePanel.getByText('実行環境確認完了', { exact: true }).waitFor()
+    const ready = iframePanel.getByText('実行環境確認完了', { exact: true })
+    const denied = iframePanel.getByRole('alert').filter({ hasText: /一時 OPFS.*SecurityError/ })
     if (crossSite) {
       assert.ok(stages.every(stage => stage.fetchSites.has('cross-site')))
-      console.log('PASS: browser classified iframe requests as cross-site and the stage CSP allowed the trusted parent')
+      console.log('PASS: browser classified iframe requests as cross-site and stage CSP allowed the trusted parent')
+      await ready.or(denied).waitFor({ timeout: 20_000 })
+      if (await denied.isVisible()) {
+        await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('8')
+        for (const step of [14, 15, 16, 17, 18, 19]) {
+          assert.equal(await iframePanel.getByRole('button', { name: new RegExp('^' + step + '\\.')} ).isDisabled(), true)
+        }
+        console.log('PASS: cross-site OPFS denial is reported and staged weight transfer / real model remain gated')
+        return
+      }
     }
+    await ready.waitFor()
     const budget = iframePanel.getByRole('spinbutton', { name: /メモリ予算/ })
     const supply = iframePanel.getByRole('button', { name: /^14\./ })
     const ranStaged = () => iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ }).waitFor({ timeout: 45_000 })
@@ -290,14 +301,14 @@ async function main() {
     }
     await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('Asyncify')
     await budget.fill('8')
-    const stageOne = () => page.frames().find(frame => frame.url().startsWith(stages[0].origin + basePath))
+    const stageOne = () => page.frames().find(frame => frame.url().startsWith(stages[0].origin + stagePath))
     const retainedFile = 'retained-fixture'
     await stageOne().evaluate(async name => {
       const root = await navigator.storage.getDirectory()
       await (await root.getDirectoryHandle('axforge-qwen35-4b-onnx-v1', { create: true })).getFileHandle(name, { create: true })
     }, retainedFile)
     let heldWrite = false
-    const writerRoute = stages[0].origin + basePath + 'assets/weightWriter.worker-*.js'
+    const writerRoute = stages[0].origin + stagePath + 'assets/weightWriter.worker-*.js'
     await context.route(writerRoute, async route => {
       const response = await route.fetch()
       await route.fulfill({ response, body: (await response.text()) +

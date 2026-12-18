@@ -100,7 +100,10 @@ async function probe(report: Reporter): Promise<Result> {
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
   const shaderF16 = adapter?.features.has('shader-f16') ?? false
   report('WebGPU 利用確認', { completed: !!adapter, shaderF16, maxBufferSize: adapter?.limits.maxBufferSize })
-  const root = await navigator.storage.getDirectory()
+  report('一時 OPFS 利用確認開始')
+  const root = await navigator.storage.getDirectory().catch((cause: unknown) => {
+    throw new Error('埋め込み Worker の一時 OPFS を開けません: ' + String(cause))
+  })
   const name = 'axforge-iframe-probe-' + crypto.randomUUID()
   try {
     const file = await root.getFileHandle(name, { create: true })

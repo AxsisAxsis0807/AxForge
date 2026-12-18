@@ -35,6 +35,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const operation = useRef(false)
   const stopping = useRef(false)
   const mounted = useRef(false)
+  const timings = useRef<Record<string, { samples: number; totalMilliseconds: number; maxMilliseconds: number }>>({})
   const latestStatus = useRef(new Map<number, StageStatus>())
   const [backend] = useState(() => new CrossSiteIframeBackend(status => {
     if (!mounted.current) return
@@ -73,6 +74,15 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   function report(phase: string, values?: Record<string, unknown>) {
     const completed = values?.completed === true || phase.includes('待機中') || phase.endsWith('転送実績・送信元参照解放')
     if (completed) setLastCompleted(phase)
+    const milliseconds = values?.milliseconds ?? values?.messageDeliveryMilliseconds
+    if (typeof milliseconds === 'number' && Number.isFinite(milliseconds) && milliseconds >= 0) {
+      const key = [values?.stage ?? '', phase].join(' ')
+      const existing = timings.current[key] ?? { samples: 0, totalMilliseconds: 0, maxMilliseconds: 0 }
+      if (Object.hasOwn(timings.current, key) || Object.keys(timings.current).length < 100) {
+        timings.current[key] = { samples: existing.samples + 1, totalMilliseconds: existing.totalMilliseconds + milliseconds,
+          maxMilliseconds: Math.max(existing.maxMilliseconds, milliseconds) }
+      }
+    }
     const entry = { at: Date.now(), phase, values }
     setLog(current => [...current.slice(-299), entry])
     const active = checkpoint.current
@@ -98,6 +108,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     setBusy(true)
     onRunning(true)
     setLastCompleted('未実行')
+    timings.current = {}
     checkpoint.current = { build: buildId, operation: String(kind), started: Date.now(), outcome: 'running', checkpoints: [] }
     flush()
     if (kind === 'connect' || kind === 'environment') setEnvironments([])
@@ -169,7 +180,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   }
 
   async function copy() {
-    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, ram: '未計測', lastCompleted, log }, null, 2)
+    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, timings: timings.current, ram: '未計測', lastCompleted, log }, null, 2)
     try {
       await navigator.clipboard.writeText(text)
       setCopyStatus('iframe 診断ログをコピーしました。')
@@ -198,8 +209,8 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     })}
     <div className="diagnostic-actions">
       <button disabled={disabled || busy || live || urls.some(url => !url.trim())} onClick={() => void start('connect')}>9. 3 ステージ接続・再接続</button>
-      <button disabled={disabled || busy || !connected} onClick={() => void start('run')}>10. iframe 小型三分割テスト</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('environment')}>9a. iframe 実行環境を確認</button>
+      <button disabled={disabled || busy || !connected} onClick={() => void start('run')}>10. iframe 小型三分割テスト</button>
       <button disabled={!live && !busy} onClick={stop}>11. iframe 停止・解放</button>
       <button disabled={!log.length && !previous} onClick={() => void copy()}>12. iframe 診断ログをコピー</button>
     </div>
