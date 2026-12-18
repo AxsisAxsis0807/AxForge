@@ -286,9 +286,17 @@ export class CrossSiteIframeBackend {
     const operation = this.operation = new AbortController()
     this.state = 'running'
     this.staged = true
-    const command = (stage: number, id: number, fields: StageCommand, transfer: ArrayBuffer[] = []) => {
+    const command = async (stage: number, id: number, fields: StageCommand, transfer: ArrayBuffer[] = []) => {
       if (fields.action !== 'cancel') operation.signal.throwIfAborted()
-      return clients[stage - 1].command(id, fields, transfer, report)
+      try {
+        return await clients[stage - 1].command(id, fields, transfer, report)
+      } catch (error) {
+        if (fields.action === 'cancel' && this.stages === clients && !this.stopping) {
+          this.release(stageIds[stage - 1], error)
+          report('一時ストレージの解放は未確認・強制切断', { stage, context: clients[stage - 1].origin, error: String(error) })
+        }
+        throw error
+      }
     }
     const dispatch = (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) =>
       runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin), budget, operation.signal, report)

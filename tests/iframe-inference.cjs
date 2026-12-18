@@ -232,6 +232,17 @@ async function main() {
     const stagedLog = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).log
     const phases = stagedLog.filter(entry => /^(グラフ準備と転送|外部重み転送|セッション・GPU・推論・解放) (開始|完了)$/.test(entry.phase))
     assert.equal(phases.length, 18)
+    for (let i = 0; i < phases.length; i += 2) {
+      assert.equal(phases[i].values.started, phases[i + 1].values.started)
+      if (i + 2 < phases.length) assert.ok(phases[i + 1].values.ended <= phases[i + 2].values.started)
+    }
+    for (const stage of [1, 2, 3]) {
+      const sweeper = stagedLog.filter(entry => entry.values?.stage === stage)
+      const session = sweeper.findIndex(entry => entry.phase.endsWith('セッション解放完了'))
+      const gpu = sweeper.findIndex(entry => entry.phase.endsWith('GPU デバイス破棄要求完了'))
+      const disk = sweeper.findIndex(entry => entry.phase.endsWith('一時 OPFS と Writer を解放'))
+      assert.ok(session >= 0 && session < gpu && gpu < disk)
+    }
     for (const stage of [1, 2, 3]) {
       const timeline = phases.filter(entry => entry.values.stage === stage)
       assert.deepEqual(timeline.map(entry => entry.phase), [
