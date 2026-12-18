@@ -803,3 +803,9 @@ Hugging Face の固定リビジョン API は Cloud CONNECT の HTTP 403。実4B
 - 同一サイト回帰の並列実行時に末尾の Sequential 復帰待ちで30秒のタイムアウトが1回発生。同じ候補を単独で再実行し、Sequential 復帰とリロード時の記録も合格した。タイムアウト原因は未確定。
 
 次回は承認済みの静的ホストと iPhone Safari 実機で、手順9a・13a・14を先に実行し、同じ小型モデルのログを保存する。実4B 推論、iPhone Safari、公開環境の動作、物理 RAM の分散と回収、Safari のプロセス割り当ては未検証。今回の試験は作業用ブラウザーの小型フィクスチャで行い、実デバイスの既存キャッシュにはアクセスしていない。アカウント・サービス登録・課金・モデルの再取得は行っていない。高度な Memory Governor／Sweeper、長時間4B、Chunked Prefill と長文、状態・セッション常駐、GPU Pipeline Cache、適応制御、最終監査、チャット・自律開発統合は後続回に引き継ぐ。
+
+# AxForge Inference Core 徹底最適化 第2回（2/6）
+
+開始 `3a883760bd2f8edd0daed22d4095a53609c9a607`。リモートブランチと Draft PR #13 の head は一致し、作業ツリーはクリーン。修正前コードは同コミットの Git ツリーに記録済み。
+
+対象は `memoryBudget.ts`、`gpuTrace.ts`、`initializationTrace.ts`、三段階 Worker・親側実行管理・Tensor 転送・診断 UI、`ortRuntime.ts` に至る切替、固定レシピの静的負荷分析とテスト。第1回の直接 File 経路、既存の一時 OPFS、Sequential とモデル原本を維持し、確保前チェック、工程排他、資源回収、ログ、分割の計測根拠を追加する。
