@@ -861,3 +861,7 @@ WASM の grow、V8／JavaScriptCore 内部、ORT ネイティブ側の中間 Ten
 追加回帰の `tests/inference-initialization.cjs`（システム Chromium／ソフトウェア WebGPU）と `tests/cache-recovery-ui.cjs`（模擬 HTTP・実 OPFS）も合格。Constant Folding 設定、通常の初期化診断、キャッシュ復旧、再開・保持を確認した。
 
 実 Qwen3.5 4B の推論、iPhone Safari 実機、物理 RAM の分散・回収、GPU の物理メモリ、クラッシュ予防効果は未検証。実4Bキャッシュは取得・変更せず、小型モデルと模擬キャッシュを使用。第3回は指示が届くまで保留。実機検証、分割変更、Chunked Prefill、長文、状態やセッションの常駐、GPU 再利用と Pipeline Cache、適応制御、長時間推論、最終監査、チャット・自律開発統合を後続回に引き継ぐ。
+
+# AxForge Inference Core 徹底最適化 第3回（3/6）
+
+開始 `76150115d3b6680e383f0c28c16e2f163c3f41e6`。追跡ファイルに作業前の差分はなく、既存 Draft PR #13 の HEAD と一致。修正前コードはこのコミットに記録済み。対象は三段階推論の通信・Worker 起動、固定レシピとキャッシュ検証、トークン継続、段階 UI・診断保存、配布ワークフローと回帰テスト。固定モデルと経路 A/B/C を維持し、実4B を起動する前の条件を強化する。固定リビジョンの公開メタデータへの Cloud 接続は CONNECT HTTP 403。iPhone 16e と承認済み子ホストは未提供。
