@@ -56,14 +56,35 @@ export function graphIntegrity(source: Uint8Array, staged: readonly Stage[], ori
           partNodes.some((node, index) => !equalBytes(node, nodes[cursor + index]))) {
         throw new Error('分割グラフの演算または接続が不一致です。')
       }
-      for (const value of graphFields(graph, 5)) {
-        const name = names.decode(messageField(value, 8))
-        if (!equalBytes(value, weights.get(name))) throw new Error('分割グラフの初期化子が不一致です: ' + name)
-      }
       checkBoundary(graph, 11, stage.inputs)
       checkBoundary(graph, 12, stage.outputs)
-      for (const input of stage.inputs) if (!available.has(input.name)) throw new Error('分割グラフに供給元のない入力があります。')
+      const provided = new Set<string>()
+      const produced = new Set<string>()
+      for (const input of stage.inputs) {
+        if (!available.has(input.name) || provided.has(input.name)) throw new Error('分割グラフの入力元が不正です。')
+        provided.add(input.name)
+      }
+      for (const value of graphFields(graph, 5)) {
+        const name = names.decode(messageField(value, 8))
+        if (provided.has(name) || !equalBytes(value, weights.get(name))) throw new Error('分割グラフの初期化子が不一致です: ' + name)
+        provided.add(name)
+      }
+      for (const node of partNodes) {
+        const links = [...fields(node)].filter(field => field.id === 1 || field.id === 2)
+        for (const link of links.filter(field => field.id === 1)) {
+          const name = names.decode(link.bytes)
+          if (name !== '' && !provided.has(name)) throw new Error('分割グラフのノード入力が欠落しています: ' + name)
+        }
+        for (const link of links.filter(field => field.id === 2)) {
+          const name = names.decode(link.bytes)
+          if (name === '') continue
+          if (provided.has(name)) throw new Error('分割グラフのノード出力が重複しています: ' + name)
+          provided.add(name)
+          produced.add(name)
+        }
+      }
       for (const output of stage.outputs) {
+        if (!produced.has(output.name)) throw new Error('分割グラフの出力が生成されません: ' + output.name)
         available.add(output.name)
         if (output.original_output) outputs.add(output.name)
       }
