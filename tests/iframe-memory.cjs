@@ -1,0 +1,112 @@
+const assert = require('node:assert/strict')
+const { registerHooks } = require('node:module')
+const { existsSync, readFileSync } = require('node:fs')
+const { fileURLToPath } = require('node:url')
+
+registerHooks({
+  load(url, context, next) {
+    if (url.endsWith('/qwenRecipe.json') || url.endsWith('/fixture.json')) {
+      return { format: 'module', source: 'export default ' + readFileSync(fileURLToPath(url), 'utf8'), shortCircuit: true }
+    }
+    return next(url, context)
+  },
+  resolve(specifier, context, next) {
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const path = new URL(specifier + '.ts', context.parentURL)
+      if (existsSync(fileURLToPath(path))) return next(path.href, context)
+    }
+    return next(specifier, context)
+  },
+})
+
+async function main() {
+  const { MemoryBudget, streamWeights } = await import('../src/inference/threeStage/memoryBudget.ts')
+  const { packedPosition, weightPlan } = await import('../src/inference/threeStage/weightRanges.ts')
+  const { default: fixture } = await import('../src/inference/threeStage/fixture.json')
+  const graph = Buffer.from(fixture.stages[0].graph, 'base64')
+  const { ranges, bytes } = weightPlan(graph, ['weights.bin'])
+  assert.ok(bytes > 0)
+  assert.throws(() => weightPlan(graph, ['wrong.bin']), /範囲が不正/)
+  assert.throws(() => packedPosition(ranges, 'weights.bin', ranges[0].offset + ranges[0].length, 1), /範囲外/)
+  const configured = new MemoryBudget(7, () => {})
+  let started = false
+  await assert.rejects(configured.phase('oversize', 'fixture', 8, async () => { started = true }), /予算/)
+  assert.equal(started, false)
+  let resume
+  const active = configured.phase('first', 'fixture', 7, () => new Promise(resolve => { resume = resolve }))
+  await assert.rejects(configured.phase('second', 'fixture', 0, async () => {}), /実行中/)
+  resume()
+  await active
+
+  const abort = new AbortController()
+  let read = 0
+  let sent = 0
+  let acknowledge
+  const weights = Uint8Array.from(Buffer.from(fixture.weights, 'base64'))
+  const transfer = streamWeights(ranges, configured.available(5), abort.signal, async (name, offset, length) => {
+    assert.equal(name, 'weights.bin')
+    assert.ok(length <= 2)
+    read++
+    return weights.slice(offset, offset + length).buffer
+  }, (name, offset, buffer) => {
+    sent++
+    assert.equal(read, sent)
+    assert.deepEqual([...new Uint8Array(buffer)], [...weights.slice(offset, offset + buffer.byteLength)])
+    structuredClone(buffer, { transfer: [buffer] })
+    assert.equal(buffer.byteLength, 0)
+    return new Promise(resolve => { acknowledge = resolve })
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(read, 1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(read, 1)
+  abort.abort()
+  acknowledge()
+  await assert.rejects(transfer, { name: 'AbortError' })
+  assert.equal(read, 1)
+  const { generateTokens } = await import('../src/inference/threeStage/controller.ts')
+  const { plan } = await import('../src/inference/threeStage/recipe.ts')
+  const { zero, view } = await import('../src/inference/threeStage/tensors.ts')
+  const calls = []
+  const result = await generateTokens([11, 12], 2, 'Asyncify', new AbortController().signal, () => {}, async (job, transfers) => {
+    if (job.kind === 'embedding') {
+      const input = job.inputs.input_ids
+      const sequence = input.dims[1]
+      calls.push(['embedding', Array.from(view(input), Number)])
+      structuredClone(null, { transfer: transfers })
+      return { packets: { inputs_embeds: zero({ name: 'inputs_embeds', elem_type: 1, shape: [1, sequence, 2560] }, [1, sequence, 2560]) } }
+    }
+    const second = job.contextTokens === 3
+    const sequence = second ? 1 : 2
+    const part = plan.stages[job.stage - 1]
+    const dims = { batch_size: 1, sequence_length: sequence, total_token_count: sequence,
+      total_sequence_length: job.contextTokens, num_logits_to_keep: 1 }
+    calls.push([job.stage, job.contextTokens])
+    if (job.stage === 1) {
+      assert.deepEqual(Array.from(view(job.inputs.position_ids), Number), second ? [2, 2, 2] : [0, 1, 0, 1, 0, 1])
+    }
+    if (second) {
+      const states = Object.entries(job.inputs).filter(([name]) => name.startsWith('past_'))
+      assert.ok(states.some(([name]) => name.startsWith('past_recurrent')))
+      assert.ok(states.some(([name]) => name.startsWith('past_key_values')))
+      for (const [name, packet] of states) assert.equal(new Uint8Array(packet.buffer)[0], job.stage, name)
+    }
+    assert.equal(job.discardFinalState, second)
+    structuredClone(null, { transfer: transfers })
+    const packets = {}
+    for (const spec of part.outputs) {
+      if (second && spec.name.startsWith('present')) continue
+      const packet = zero(spec, spec.shape.map(axis => typeof axis === 'number' ? axis : dims[axis]))
+      if (spec.name.startsWith('present')) new Uint8Array(packet.buffer)[0] = job.stage
+      if (spec.name === 'logits') new Uint16Array(packet.buffer)[second ? 8 : 7] = 0x3c00
+      packets[spec.name] = packet
+    }
+    return { packets }
+  })
+  assert.deepEqual(result.generated, [7, 8])
+  assert.deepEqual(calls, [['embedding', [11, 12]], [1, 2], [2, 2], [3, 2], ['embedding', [7]], [1, 3], [2, 3], [3, 3]])
+  console.log('PASS: two mocked fixed-model tokens preserve KV and linear state, advance position and prune terminal state')
+  console.log('PASS: ONNX range validation, packed range boundaries, preflight and exclusion, chunk shrink, ACK backpressure, detach and cancellation')
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1 })

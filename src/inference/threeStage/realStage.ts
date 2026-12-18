@@ -1,0 +1,233 @@
+import { fixture } from './fixture'
+import { embedding, hash, plan, reconstruct, type TensorSpec } from './recipe'
+import { checkedPackets } from './iframeProtocol'
+import { chunkLimit, scratchDirectory, weightPlan } from './weightRanges'
+import { transferList, type Packets } from './tensors'
+import type { Job, Reporter } from './protocol'
+import { workerRunner } from './workerRunner'
+
+export const embeddingInputs: TensorSpec[] = [{ name: 'input_ids', elem_type: 7, shape: [1, 'sequence_length'] }]
+const embeddingOutputs: TensorSpec[] = [plan.stages[0].inputs.find(spec => spec.name === embedding.output)!]
+export const maxGraphBytes = 2 * 1024 * 1024
+export const embeddingWeightBytes = 367513600
+
+export const decodeBase64 = (value: string) => Uint8Array.from(atob(value), char => char.charCodeAt(0))
+
+export function graphSpec(target: number) {
+  const small = fixture.stages.find(stage => stage.stage === -target)
+  if (small) return { path: '', part: undefined, digest: '', names: ['weights.bin'],
+    inputs: small.inputs, outputs: small.outputs, referenceBytes: atob(fixture.weights).length, small: small.graph }
+
+  const part = plan.stages.find(stage => stage.stage === target)
+  if (part) return { path: plan.source_graph, part, digest: part.sha256, names: part.external_locations,
+    inputs: part.inputs, outputs: part.outputs, referenceBytes: part.external_reference_bytes, small: undefined }
+  if (target !== 0) throw new Error('グラフのステージ番号が不正です。')
+  return { path: embedding.graph, part: undefined, digest: embedding.hash, names: [embedding.weight.split('/').at(-1)!],
+    inputs: embeddingInputs, outputs: embeddingOutputs, referenceBytes: embeddingWeightBytes, small: undefined }
+}
+
+export async function checkedGraph(buffer: unknown, target: number) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength <= 0 || buffer.byteLength > maxGraphBytes) {
+    throw new Error('グラフのサイズが不正です。')
+  }
+  const spec = graphSpec(target)
+  const graph = new Uint8Array(buffer)
+  if (await hash(graph) !== (spec.small ? await hash(decodeBase64(spec.small)) : spec.digest)) throw new Error('供給グラフの SHA-256 が一致しません。')
+  return { graph, spec }
+}
+
+export function realStage(stage: number, signal: AbortSignal, report: Reporter) {
+  let transaction: {
+    id: number
+    target: number
+    graph: ArrayBuffer
+    weights: ReturnType<typeof weightPlan>
+    writer: Worker
+    offset: number
+    index: number
+    sealed: boolean
+    ioBusy: boolean
+    unlock: () => void
+    lock: Promise<unknown>
+    abort: AbortController
+  } | undefined
+
+  let cleanupInProgress: Promise<void> | undefined
+  let epoch = 0
+  let writerRequest = 0
+  const cancel = () => {
+    epoch++
+    return cleanup()
+  }
+
+  function cleanup() {
+    if (!cleanupInProgress) cleanupInProgress = release().finally(() => { cleanupInProgress = undefined })
+    return cleanupInProgress
+  }
+
+  async function release() {
+    const active = transaction
+    if (!active) return
+    transaction = undefined
+    active.abort.abort()
+    try {
+      if (!active.sealed) {
+        try {
+          await io(active, { kind: 'close' }, [], AbortSignal.timeout(1500))
+        } catch {
+          // If the writer has crashed, termination is followed by an OPFS deletion attempt.
+        }
+      }
+    } finally {
+      active.writer.terminate()
+    }
+    try {
+      const root = await navigator.storage.getDirectory()
+      await root.removeEntry(scratchDirectory, { recursive: true }).catch(error => {
+        if (error?.name !== 'NotFoundError') throw error
+      })
+      report('Memory Sweeper · 一時 OPFS と Writer を解放')
+    } finally {
+      active.unlock()
+      await active.lock
+    }
+  }
+
+  function io(active: NonNullable<typeof transaction>, data: object, transfer: ArrayBuffer[] = [], ioSignal = active.abort.signal) {
+    return new Promise<void>((resolve, reject) => {
+      const { writer } = active
+      const id = ++writerRequest
+      function finish(error?: unknown) {
+        writer.onmessage = null
+        writer.onerror = null
+        writer.onmessageerror = null
+        ioSignal.removeEventListener('abort', cancelled)
+        if (error !== undefined) reject(error)
+        else resolve()
+      }
+      const cancelled = () => finish(new DOMException('一時重み処理を中断しました。', 'AbortError'))
+      if (ioSignal.aborted) return cancelled()
+      ioSignal.addEventListener('abort', cancelled, { once: true })
+      writer.onmessage = ({ data }) => { if (data.id === id) finish(data.error ? new Error(data.error) : undefined) }
+      writer.onerror = event => { event.preventDefault(); finish(new Error(event.message || '一時書き込み Worker エラー')) }
+      writer.onmessageerror = () => finish(new Error('一時書き込みの応答を復号できません。'))
+      try { writer.postMessage({ ...data, id }, transfer) } catch (error) { finish(error) }
+    })
+  }
+
+  async function execute(request: Record<string, unknown> & { runId: number }) {
+    signal.throwIfAborted()
+    if (request.action === 'cancel') {
+      await cancel()
+      return {}
+    }
+    const generation = epoch
+    const target = request.target
+    if (typeof target !== 'number') throw new Error('推論ステージが不正です。')
+    if (request.action === 'prepare') {
+      if (transaction || cleanupInProgress) throw new Error('別の初期化工程が進行中です。')
+      const spec = graphSpec(target)
+      const source = request.graph
+      if (!(source instanceof ArrayBuffer) || source.byteLength <= 0 || source.byteLength > maxGraphBytes) {
+        throw new Error('入力グラフのサイズが不正です。')
+      }
+      const graph = spec.part ? await reconstruct(new Uint8Array(source), spec.part) : (await checkedGraph(source, target)).graph
+      const weights = weightPlan(graph, spec.names)
+      return { graph: graph.buffer, bytes: weights.bytes }
+    }
+    if ((Math.abs(target) || 1) !== stage) throw new Error('実行側 iframe のステージ不一致。')
+    if (request.action === 'begin') {
+      await cleanupInProgress
+      if (transaction || generation !== epoch) throw new Error('実行側 iframe は処理中です。')
+      const { graph, spec } = await checkedGraph(request.graph, target)
+      const weights = weightPlan(graph, spec.names)
+      signal.throwIfAborted()
+      if (generation !== epoch) throw new DOMException('外部重み供給を停止しました。', 'AbortError')
+      if (!navigator.locks) throw new Error('実行側の Web Locks を利用できません。')
+      const writer = new Worker(new URL('./weightWriter.worker.ts', import.meta.url), { type: 'module' })
+      let unlock!: () => void
+      let acquired!: (ok: boolean) => void
+      const ready = new Promise<boolean>(resolve => { acquired = resolve })
+      const hold = new Promise<void>(resolve => { unlock = resolve })
+      const lock = navigator.locks.request(scratchDirectory, { ifAvailable: true }, async lock => {
+        acquired(!!lock)
+        if (lock) await hold
+      })
+      try {
+        if (!await Promise.race([ready, lock.then(() => false)])) throw new Error('一時重み領域は別の実行で使用中です。')
+        signal.throwIfAborted()
+        if (generation !== epoch) throw new DOMException('外部重み供給を停止しました。', 'AbortError')
+        const active = transaction = { target, id: request.runId, graph: graph.buffer, weights, writer, offset: 0, index: 0,
+          sealed: false, ioBusy: false, unlock, lock, abort: new AbortController() }
+        await io(active, { kind: 'open' })
+        const { usage, quota } = await navigator.storage.estimate()
+        if (typeof usage === 'number' && typeof quota === 'number' && weights.bytes > quota - usage) {
+          throw new Error('実行側 OPFS の概算空き容量が、一時重みの必要量を下回ります。')
+        }
+        active.abort.signal.throwIfAborted()
+        return { bytes: weights.bytes }
+      } catch (error) {
+        if (transaction?.writer === writer) await cleanup()
+        else { writer.terminate(); unlock(); await lock }
+        throw error
+      }
+    }
+    const active = transaction
+    if (!active || active.target !== target || active.id !== request.runId || active.ioBusy) {
+      throw new Error('外部重みの実行 ID または段階が不正です。')
+    }
+    active.ioBusy = true
+    try {
+      if (request.action === 'chunk') {
+        const range = active.weights.ranges[active.index]
+        const { name, offset, buffer } = request
+        if (active.sealed || !range || name !== range.name || offset !== range.offset + active.offset ||
+            !(buffer instanceof ArrayBuffer) || !buffer.byteLength ||
+            buffer.byteLength > Math.min(chunkLimit, range.length - active.offset)) {
+          throw new Error('外部重みチャンクの範囲またはサイズが不正です。')
+        }
+        const bytes = buffer.byteLength
+        await io(active, { kind: 'write', offset: range.packedOffset + active.offset, buffer }, [buffer])
+        active.offset += bytes
+        if (active.offset === range.length) { active.index++; active.offset = 0 }
+        return { name, offset, bytes }
+      }
+      if (request.action === 'seal') {
+        if (active.sealed || active.index !== active.weights.ranges.length) throw new Error('外部重みが未完了です。')
+        await io(active, { kind: 'seal' })
+        active.writer.terminate()
+        active.sealed = true
+        return {}
+      }
+      if (request.action !== 'infer' || !active.sealed) throw new Error('推論実行の段階が不正です。')
+      if (request.backend !== 'Asyncify' && request.backend !== 'JSPI') throw new Error('WASM ランタイムが不正です。')
+      const { backend } = request
+      const spec = graphSpec(target)
+      const inputs = checkedPackets(request.packets, spec.inputs)
+      const contextTokens = request.contextTokens
+      if (target > 0 && (typeof contextTokens !== 'number' || !Number.isSafeInteger(contextTokens) ||
+          contextTokens < 1 || contextTokens > 129 || typeof request.discardFinalState !== 'boolean')) {
+        throw new Error('推論のコンテキスト長が不正です。')
+      }
+      const job: Extract<Job, { kind: 'embedding' | 'decoder' | 'fixture' }> = spec.small
+        ? { kind: 'fixture', backend, inputs, graph: spec.small, weights: fixture.weights }
+        : target === 0
+        ? { kind: 'embedding', backend, inputs }
+        : { kind: 'decoder', stage: target, backend, inputs, contextTokens: contextTokens as number, discardFinalState: request.discardFinalState === true }
+      const graph = active.graph
+      const result = await workerRunner(active.abort.signal, report)(
+        { ...job, prepared: { graph, maxRead: active.weights.largestRead } }, [graph, ...transferList(inputs)], 'iframe Stage ' + stage)
+      const packets: Packets = checkedPackets(result.packets, spec.outputs.filter(output =>
+        !('discardFinalState' in job && job.discardFinalState && output.name.startsWith('present'))))
+      await cleanup()
+      return { packets }
+    } catch (error) {
+      await cleanup()
+      throw error
+    } finally {
+      active.ioBusy = false
+    }
+  }
+
+  return { execute, cleanup: cancel, active: () => !!transaction || !!cleanupInProgress }
+}

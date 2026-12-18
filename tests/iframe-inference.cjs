@@ -217,6 +217,88 @@ async function main() {
     await context.unroute(workerRoute)
     console.log('PASS: stop during a pending stage rejects the run and releases the diagnostic lock')
 
+    await connect.click()
+    await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
+    const budget = iframePanel.getByRole('spinbutton', { name: /メモリ予算/ })
+    const supply = iframePanel.getByRole('button', { name: /^14\./ })
+    const ranStaged = () => iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ }).waitFor({ timeout: 45_000 })
+    await budget.fill('0.001')
+    await supply.click()
+    await iframePanel.getByRole('alert').filter({ hasText: '管理対象メモリが予算を超えます' }).waitFor()
+    await budget.fill('0.004')
+    await supply.click()
+    await ranStaged()
+    await iframePanel.getByRole('button', { name: /^12\./ }).click()
+    const stagedLog = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).log
+    const phases = stagedLog.filter(entry => /^(グラフ準備と転送|外部重み転送|セッション・GPU・推論・解放) (開始|完了)$/.test(entry.phase))
+    assert.equal(phases.length, 18)
+    for (const stage of [1, 2, 3]) {
+      const timeline = phases.filter(entry => entry.values.stage === stage)
+      assert.deepEqual(timeline.map(entry => entry.phase), [
+        'グラフ準備と転送 開始', 'グラフ準備と転送 完了', '外部重み転送 開始', '外部重み転送 完了',
+        'セッション・GPU・推論・解放 開始', 'セッション・GPU・推論・解放 完了',
+      ])
+      assert.notEqual(timeline[0].values.context, timeline[4].values.context)
+    }
+    assert.equal(stagedLog.filter(entry => entry.phase === '外部重み転送設定' && entry.values.chunkSize < 1048576).length, 3)
+    for (const frame of page.frames().slice(1)) {
+      assert.equal(await frame.evaluate(async () => {
+        const root = await navigator.storage.getDirectory()
+        try { await root.getDirectoryHandle('axforge-iframe-stage-temporary-v1'); return false }
+        catch (error) { return error.name === 'NotFoundError' }
+      }), true)
+    }
+    console.log('PASS: staged Asyncify exact outputs, phase serialization, budget refusal, smaller chunks and temporary OPFS cleanup')
+    if (await page.evaluate(() => typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function')) {
+      await budget.fill('8')
+      await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('JSPI')
+      await supply.click()
+      await ranStaged()
+      console.log('PASS: staged JSPI virtual Blob range reads and exact outputs')
+    }
+    await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('Asyncify')
+    await budget.fill('8')
+    const stageOne = () => page.frames().find(frame => frame.url().startsWith(stages[0].origin + basePath))
+    const retainedFile = 'retained-fixture'
+    await stageOne().evaluate(async name => {
+      const root = await navigator.storage.getDirectory()
+      await (await root.getDirectoryHandle('axforge-qwen35-4b-onnx-v1', { create: true })).getFileHandle(name, { create: true })
+    }, retainedFile)
+    let heldWrite = false
+    const writerRoute = stages[0].origin + basePath + 'assets/weightWriter.worker-*.js'
+    await context.route(writerRoute, async route => {
+      const response = await route.fetch()
+      await route.fulfill({ response, body: (await response.text()) +
+        '\nconst holdWriteForTest = self.onmessage; self.onmessage = event => { if (event.data.kind !== "write") holdWriteForTest(event) };' })
+      heldWrite = true
+    })
+    await supply.click()
+    await iframePanel.getByText(/Stage 1 · 実行中/).waitFor()
+    await stageOne().waitForFunction(async () => {
+      const root = await navigator.storage.getDirectory()
+      try {
+        const dir = await root.getDirectoryHandle('axforge-iframe-stage-temporary-v1')
+        await dir.getFileHandle('weights')
+        return true
+      } catch { return false }
+    })
+    assert.equal(heldWrite, true)
+    await stop.click()
+    await iframePanel.getByRole('status').filter({ hasText: /^停止・解放済み/ }).waitFor()
+    await context.unroute(writerRoute)
+    await connect.click()
+    await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
+    const kept = await stageOne().evaluate(async name => {
+      const root = await navigator.storage.getDirectory()
+      await (await root.getDirectoryHandle('axforge-qwen35-4b-onnx-v1')).getFileHandle(name)
+      try { await root.getDirectoryHandle('axforge-iframe-stage-temporary-v1'); return false }
+      catch (error) { return error.name === 'NotFoundError' }
+    }, retainedFile)
+    assert.equal(kept, true)
+    console.log('PASS: cancellation during weight transfer deletes temporary OPFS and preserves existing cache')
+    await stop.click()
+    await iframePanel.getByRole('status').filter({ hasText: /^停止・解放済み/ }).waitFor()
+
     await input(1).fill(stages[0].origin + '/blank')
     await page.clock.install()
     await connect.click()

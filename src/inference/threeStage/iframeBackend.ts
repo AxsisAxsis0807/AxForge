@@ -1,6 +1,8 @@
-import { runFixture } from './controller'
+import { generateDiagnostic, runFixture } from './controller'
 import { checkedPackets, iframeVersion, isEnvelope, stageIds, stageUrl, type ReplyKind, type RequestKind, type StageId } from './iframeProtocol'
-import type { Reporter } from './protocol'
+import { runStagedJob, preflightModel, type StageCommand } from './stagedInference'
+import { MemoryBudget } from './memoryBudget'
+import type { Backend, Reporter } from './protocol'
 import type { Step } from './sequential'
 import type { Packets } from './tensors'
 
@@ -17,6 +19,7 @@ export type StageStatus = {
 type Pending = {
   runId: number
   expected: ReplyKind
+  report?: Reporter
   resolve: (response: Record<string, unknown>) => void
   reject: (error: Error) => void
 }
@@ -49,16 +52,16 @@ class IframeStage {
   }
 
   private exchange(kind: RequestKind, expected: ReplyKind, runId: number, packets?: Packets,
-    transfer: Transferable[] = [], send?: (request: object) => void) {
+    transfer: Transferable[] = [], send?: (request: object) => void, fields?: object, report?: Reporter, timeout?: number) {
     const id = ++this.requestId
-    const request = { version: iframeVersion, stage: this.options.stage, requestId: id, runId, kind, packets }
+    const request = { version: iframeVersion, stage: this.options.stage, requestId: id, runId, kind, packets, ...fields }
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`Stage ${this.options.stage} · ${kind} がタイムアウトしました。`))
-      }, this.options.timeout)
+      }, timeout ?? this.options.timeout)
       this.pending.set(id, {
-        runId, expected,
+        runId, expected, report,
         resolve: response => { window.clearTimeout(timer); resolve(response) },
         reject: error => { window.clearTimeout(timer); reject(error) },
       })
@@ -91,6 +94,11 @@ class IframeStage {
       if (ports.length || !isEnvelope(data) || data.stage !== this.options.stage) return
       const pending = this.pending.get(data.requestId)
       if (!pending || data.runId !== pending.runId) return
+      if (data.kind === 'stage-event' && typeof data.phase === 'string' && data.phase.length <= 200 &&
+          (data.values === undefined || (data.values && typeof data.values === 'object'))) {
+        pending.report?.(data.phase, { ...data.values, stage: data.stage, context: this.options.url.origin })
+        return
+      }
       if (data.kind === 'error' && typeof data.error === 'string' && data.error.length <= 1000) {
         this.pending.delete(data.requestId)
         pending.reject(new Error(data.error))
@@ -153,6 +161,22 @@ class IframeStage {
     return output
   }
 
+  async command(runId: number, fields: StageCommand, transfer: ArrayBuffer[], report: Reporter) {
+    const timed = fields.action === 'prepare' || fields.action === 'infer'
+    const started = performance.now()
+    if (timed || fields.action === 'begin') this.update({ state: '実行中' })
+    try {
+      return await this.exchange('real', 'real-result', runId, undefined, transfer, undefined, fields, report,
+        fields.action === 'infer' ? 30 * 60_000 : fields.action === 'cancel' ? 5000 : undefined)
+    } finally {
+      if (this.port && (timed || fields.action === 'cancel')) {
+        this.update({ state: '待機中', timing: '実行往復', milliseconds: performance.now() - started })
+      }
+    }
+  }
+
+  get origin() { return this.options.url.origin }
+
   dispose(reason: Error, error?: unknown) {
     window.clearTimeout(this.heartbeat)
     for (const pending of this.pending.values()) pending.reject(reason)
@@ -185,6 +209,8 @@ export class CrossSiteIframeBackend {
   private state: 'idle' | 'connecting' | 'ready' | 'running' = 'idle'
   private operation: AbortController | undefined
   private runId = 0
+  private staged = false
+  private stopping: Promise<unknown> | undefined
   private pageHide = () => this.stop()
 
   private publish: (status: StageStatus) => void
@@ -252,8 +278,53 @@ export class CrossSiteIframeBackend {
     }
   }
 
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: 1 | 2 = 1) {
+    if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
+    const clients = this.stages
+    if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
+    const budget = new MemoryBudget(limit, report)
+    const operation = this.operation = new AbortController()
+    this.state = 'running'
+    this.staged = true
+    const command = (stage: number, id: number, fields: StageCommand, transfer: ArrayBuffer[] = []) => {
+      if (fields.action !== 'cancel') operation.signal.throwIfAborted()
+      return clients[stage - 1].command(id, fields, transfer, report)
+    }
+    const dispatch = (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) =>
+      runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin), budget, operation.signal, report)
+    try {
+      if (prompt === undefined) {
+        return await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>
+            dispatch({ kind: 'fixture', stage: step.stage, inputs, backend: runtime }, transfer, retained).then(result => result.packets!))
+      }
+      budget.check('キャッシュ検証', 4 * 2 * 1024 * 1024, '親 origin Worker')
+      return await generateDiagnostic(prompt, count, runtime, operation.signal, report, {
+        preflight: (inputTokens, requested) => preflightModel(budget, inputTokens, requested),
+        run: dispatch,
+      })
+    } finally {
+      if (this.stopping) await this.stopping
+      this.staged = false
+      if (this.operation === operation) {
+        this.operation = undefined
+        this.state = 'ready'
+      }
+    }
+  }
+
   stop() {
-    this.release()
+    if (this.stopping) return this.stopping
+    if (!this.staged) { this.release(); return Promise.resolve() }
+    this.operation?.abort(stopped())
+    this.stopping = Promise.allSettled(this.stages.map(client =>
+      client.command(++this.runId, { action: 'cancel' }, [], () => {}))).then(results => {
+      const failed = results.findIndex(result => result.status === 'rejected')
+      const failure = results[failed]
+      const error = failure?.status === 'rejected' ? failure.reason : undefined
+      this.release(stageIds[failed], error)
+      return error
+    }).finally(() => { this.stopping = undefined })
+    return this.stopping
   }
 
   private release(failedStage?: StageId, error?: unknown) {

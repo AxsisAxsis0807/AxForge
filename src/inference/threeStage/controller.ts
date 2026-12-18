@@ -2,7 +2,7 @@ import { fixture, compareFixture, fixtureInputs } from './fixture'
 import { workerRunner } from './workerRunner'
 import { plan } from './recipe'
 import { sequential, halfToNumber, type StageRun } from './sequential'
-import { getPacket, type Backend, type Reporter } from './protocol'
+import { getPacket, type Backend, type Job, type Reporter, type Result } from './protocol'
 import { int64, transferList, validatePacket, zero, type Packets } from './tensors'
 
 export async function withDiagnosticLock<T>(real: boolean, task: () => Promise<T>) {
@@ -54,24 +54,31 @@ function startState() {
 
 function nextState(outputs: Packets, total: number) {
   const state: Packets = {}
-  for (const [name, packet] of Object.entries(outputs)) {
-    if (name.startsWith('present')) state[name.replace(/^present/, 'past')] = packet
+  for (const stage of plan.stages) for (const spec of stage.inputs) {
+    if (!spec.name.startsWith('past_')) continue
+    const outputName = spec.name.startsWith('past_key_values.')
+      ? spec.name.replace(/^past_key_values\./, 'present.')
+      : spec.name.replace(/^past_/, 'present_')
+    const packet = validatePacket(outputs[outputName], spec)
+    if (packet.dims[0] !== 1 || (spec.shape.includes('past_sequence_length') &&
+        packet.dims[spec.shape.indexOf('past_sequence_length')] !== total)) {
+      throw new Error(`状態のコンテキスト長が不一致: ${spec.name}`)
+    }
+    state[spec.name] = packet
   }
   if (Object.keys(state).length !== 64) throw new Error('モデル状態の出力が不足しています。')
-  for (const stage of plan.stages) for (const spec of stage.inputs) {
-    if (spec.name.startsWith('past_')) {
-      const packet = validatePacket(state[spec.name], spec)
-      if (packet.dims[0] !== 1 || (spec.shape.includes('past_sequence_length') && packet.dims[spec.shape.indexOf('past_sequence_length')] !== total)) {
-        throw new Error(`状態のコンテキスト長が不一致: ${spec.name}`)
-      }
-    }
-  }
   return state
 }
 
 // First-token diagnostic only by default. Two-token continuation can be selected
 // after a successful real one-token run. No sampling or production chat path.
-export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: Backend, signal: AbortSignal, report: Reporter) {
+type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }>
+export type ModelExecution = {
+  run: (job: ModelJob, transfer: ArrayBuffer[], retainedBytes: number) => Promise<Result>
+  preflight: (inputTokens: number, count: 1 | 2) => void
+}
+
+export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution) {
   return withDiagnosticLock(true, async () => {
     const run = workerRunner(signal, report)
     const checked = await run({ kind: 'verify' }, [], '固定キャッシュ')
@@ -79,58 +86,69 @@ export async function generateDiagnostic(prompt: string, count: 1 | 2, backend: 
     const tokenized = await run({ kind: 'tokenize', prompt }, [], 'トークナイザー')
     if (!tokenized.ids?.length) throw new Error('入力トークンを生成できませんでした。')
     report('入力トークン計測', { inputTokens: tokenized.ids.length, requestedOutputTokens: count })
-    let ids = tokenized.ids
-    let state = startState()
-    let past = 0
-    const generated: number[] = []
-    const started = performance.now()
-    for (let step = 0; step < count; step++) {
-      signal.throwIfAborted()
-      const length = ids.length
-      const input = { input_ids: int64(ids.map(BigInt), [1, length]) }
-      const result = await run({ kind: 'embedding', inputs: input, backend }, transferList(input), `Token ${step + 1} · 埋め込み`)
-      const positions = Array.from({ length: 3 * length }, (_, i) => BigInt(past + i % length))
-      const initial: Packets = {
-        ...state, inputs_embeds: getPacket(result, 'inputs_embeds'),
-        attention_mask: int64(Array.from({ length: past + length }, () => 1n), [1, past + length]),
-        position_ids: int64(positions, [3, 1, length]),
-        num_logits_to_keep: int64([1n], []),
-      }
-      // After transfer, the previous token/state buffers must not be reused.
-      state = {}
-      const output = await sequential(plan.stages, initial, async (part, inputs, transfer) =>
-        (await run({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: step + 1 === count, contextTokens: past + length }, transfer, `Token ${step + 1} · Stage ${part.stage}`)).packets!, measurement => report('Stage テンソル容量計測', { token: step + 1, ...measurement }),
-        name => step + 1 < count || !name.startsWith('present'), step + 1 === count)
-      const logits = output.logits
-      if (!logits || !['float16', 'float32'].includes(logits.type) || logits.dims.length !== 3 || logits.dims[0] !== 1 || logits.dims[1] !== 1) {
-        throw new Error('最終 logits の型または形状が不正です。')
-      }
-      const values = logits.type === 'float16' ? new Uint16Array(logits.buffer) : new Float32Array(logits.buffer)
-      let best = -Infinity
-      let id = -1
-      for (let i = 0; i < values.length; i++) {
-        const value = logits.type === 'float16' ? halfToNumber(values[i]) : values[i]
-        if (Number.isNaN(value) || value === Infinity) throw new Error('logits に無効な値が含まれます。')
-        if (value > best) { best = value; id = i }
-      }
-      if (id < 0) throw new Error('生成トークンがありません。')
-      past += length
-      state = step + 1 < count ? nextState(output, past) : {}
-      if (step + 1 < count) report('継続状態サイズ計測', {
-        token: step + 1,
-        contextTokens: past,
-        stateTensors: Object.keys(state).length,
-        stateBytes: Object.values(state).reduce((sum, packet) => sum + packet.buffer.byteLength, 0),
-        logitsBytes: logits.buffer.byteLength,
-      })
-      generated.push(id)
-      ids = [id]
-      report('実 4B トークン計算完了', { token: step + 1, id, contextTokens: past, milliseconds: performance.now() - started })
-      // This is a fixed-count diagnostic, not normal chat. The second step uses
-      // exactly the previous output state; no context reset or EOS suppression.
-    }
-    state = {}
+    execution?.preflight(tokenized.ids.length, count)
+    const runModel = (job: ModelJob, transfer: ArrayBuffer[], label: string, retainedBytes: number) =>
+      execution ? execution.run(job, transfer, retainedBytes) : run(job, transfer, label)
+    const { generated, started } = await generateTokens(tokenized.ids, count, backend, signal, report, runModel)
     const decoded = await run({ kind: 'decode', ids: generated }, [], 'デコード')
     return { ids: generated, text: decoded.text ?? '', milliseconds: performance.now() - started }
   })
+}
+
+type TokenStageRunner = (job: ModelJob, transfer: ArrayBuffer[], label: string, retainedBytes: number) => Promise<Result>
+
+export async function generateTokens(initialIds: number[], count: 1 | 2, backend: Backend, signal: AbortSignal,
+  report: Reporter, runModel: TokenStageRunner) {
+  let ids = initialIds
+  let state = startState()
+  let past = 0
+  const generated: number[] = []
+  const started = performance.now()
+  for (let step = 0; step < count; step++) {
+    signal.throwIfAborted()
+    const length = ids.length
+    const input = { input_ids: int64(ids.map(BigInt), [1, length]) }
+    const result = await runModel({ kind: 'embedding', inputs: input, backend }, transferList(input), `Token ${step + 1} · 埋め込み`, transferList(state).reduce((size, buffer) => size + buffer.byteLength, 0))
+    const positions = Array.from({ length: 3 * length }, (_, i) => BigInt(past + i % length))
+    const initial: Packets = {
+      ...state, inputs_embeds: getPacket(result, 'inputs_embeds'),
+      attention_mask: int64(Array.from({ length: past + length }, () => 1n), [1, past + length]),
+      position_ids: int64(positions, [3, 1, length]),
+      num_logits_to_keep: int64([1n], []),
+    }
+    // After transfer, the previous token/state buffers must not be reused.
+    state = {}
+    const output = await sequential(plan.stages, initial, async (part, inputs, transfer, retainedBytes) =>
+      (await runModel({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: step + 1 === count, contextTokens: past + length }, transfer, `Token ${step + 1} · Stage ${part.stage}`, retainedBytes)).packets!, measurement => report('Stage テンソル容量計測', { token: step + 1, ...measurement }),
+      name => step + 1 < count || !name.startsWith('present'), step + 1 === count)
+    const logits = output.logits
+    if (!logits || !['float16', 'float32'].includes(logits.type) || logits.dims.length !== 3 || logits.dims[0] !== 1 || logits.dims[1] !== 1) {
+      throw new Error('最終 logits の型または形状が不正です。')
+    }
+    const values = logits.type === 'float16' ? new Uint16Array(logits.buffer) : new Float32Array(logits.buffer)
+    let best = -Infinity
+    let id = -1
+    for (let i = 0; i < values.length; i++) {
+      const value = logits.type === 'float16' ? halfToNumber(values[i]) : values[i]
+      if (Number.isNaN(value) || value === Infinity) throw new Error('logits に無効な値が含まれます。')
+      if (value > best) { best = value; id = i }
+    }
+    if (id < 0) throw new Error('生成トークンがありません。')
+    past += length
+    state = step + 1 < count ? nextState(output, past) : {}
+    if (step + 1 < count) report('継続状態サイズ計測', {
+      token: step + 1,
+      contextTokens: past,
+      stateTensors: Object.keys(state).length,
+      stateBytes: Object.values(state).reduce((sum, packet) => sum + packet.buffer.byteLength, 0),
+      logitsBytes: logits.buffer.byteLength,
+    })
+    generated.push(id)
+    ids = [id]
+    report('実 4B トークン計算完了', { token: step + 1, id, contextTokens: past, milliseconds: performance.now() - started })
+    // This is a fixed-count diagnostic, not normal chat. The second step uses
+    // exactly the previous output state; no context reset or EOS suppression.
+  }
+  state = {}
+  return { generated, started }
 }

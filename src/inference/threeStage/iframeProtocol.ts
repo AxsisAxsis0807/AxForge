@@ -10,8 +10,8 @@ export type Envelope = {
   requestId: number
   runId: number
 }
-export type RequestKind = 'connect' | 'init' | 'run' | 'ping' | 'release'
-export type ReplyKind = 'connected' | 'ready' | 'result' | 'pong' | 'error'
+export type RequestKind = 'connect' | 'init' | 'run' | 'ping' | 'release' | 'real'
+export type ReplyKind = 'connected' | 'ready' | 'result' | 'pong' | 'error' | 'real-result'
 
 export function isEnvelope(value: unknown): value is Envelope & Record<string, unknown> {
   if (!value || typeof value !== 'object') return false

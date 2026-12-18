@@ -1,11 +1,12 @@
 import type { Packet, Packets } from './tensors'
 export type Backend = 'Asyncify' | 'JSPI'
+type Prepared = { graph: ArrayBuffer; maxRead: number }
 export type Job =
   | { kind: 'tokenize'; prompt: string }
   | { kind: 'decode'; ids: number[] }
-  | { kind: 'embedding'; inputs: Packets; backend: Backend }
-  | { kind: 'decoder'; stage: number; inputs: Packets; backend: Backend; discardFinalState?: boolean; contextTokens?: number }
-  | { kind: 'fixture'; graph: string; weights: string; inputs: Packets; backend: Backend }
+  | { kind: 'embedding'; inputs: Packets; backend: Backend; prepared?: Prepared }
+  | { kind: 'decoder'; stage: number; inputs: Packets; backend: Backend; discardFinalState?: boolean; contextTokens?: number; prepared?: Prepared }
+  | { kind: 'fixture'; graph: string; weights: string; inputs: Packets; backend: Backend; prepared?: Prepared }
   | { kind: 'verify' }
 export type Result = { packets?: Packets; ids?: number[]; text?: string; hashes?: string[] }
 export type JournalEvent = { phase: string; at: number; values?: Record<string, unknown> }

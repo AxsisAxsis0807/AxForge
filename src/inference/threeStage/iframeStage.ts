@@ -1,5 +1,6 @@
 import { fixture } from './fixture'
 import { checkedPackets, isEnvelope, stageIds, stageUrl, type Envelope, type ReplyKind } from './iframeProtocol'
+import { realStage } from './realStage'
 import { transferList, type Packets } from './tensors'
 import { workerRunner } from './workerRunner'
 
@@ -30,8 +31,17 @@ function accept(event: MessageEvent<unknown>) {
   let lastRun = 0
   let initialized = false
   let running = false
+  let realBusy = false
+  let realRun = 0
+  let eventRequest: Envelope | undefined
+  const real = realStage(stage, abort.signal, (phase, values) => {
+    if (!eventRequest || abort.signal.aborted) return
+    const { version, stage, requestId, runId } = eventRequest
+    port.postMessage({ version, stage, requestId, runId, kind: 'stage-event', phase, values })
+  })
   function release() {
     abort.abort()
+    void real.cleanup().catch(() => {})
     port.onmessage = null
     port.onmessageerror = null
     port.close()
@@ -46,8 +56,10 @@ function accept(event: MessageEvent<unknown>) {
     for (const extra of ports) extra.close()
     if (ports.length || !isEnvelope(request) || request.stage !== stage || request.requestId <= requestId) return
     const isControl = request.runId === 0 && ['release', 'ping', 'init'].some(kind => request.kind === kind)
-    const isNewRun = request.kind === 'run' && initialized && !running && request.runId > lastRun
-    if (!isControl && !isNewRun) return
+    const isReal = request.kind === 'real' && initialized && request.runId > 0 &&
+      request.runId >= realRun && (request.action === 'cancel' || (!running && !realBusy))
+    const isNewRun = request.kind === 'run' && initialized && !running && !realBusy && !real.active() && request.runId > lastRun
+    if (!isControl && !isNewRun && !isReal) return
     requestId = request.requestId
     switch (request.kind) {
       case 'release':
@@ -62,6 +74,30 @@ function accept(event: MessageEvent<unknown>) {
           reply(request, 'ready')
         }
         return
+      case 'real': {
+        const cancelling = request.action === 'cancel'
+        if (cancelling) realRun = request.runId
+        if (!cancelling) {
+          if ((request.action === 'prepare' || request.action === 'begin') && request.runId <= realRun) return
+          realBusy = true
+          realRun = request.runId
+          eventRequest = request
+        }
+        try {
+          const result = await real.execute(request)
+          if (abort.signal.aborted) return
+          port.postMessage({ version: request.version, stage, requestId: request.requestId, runId: request.runId,
+            kind: 'real-result', ...result }, [
+            ...('graph' in result && result.graph ? [result.graph] : []),
+            ...('packets' in result && result.packets ? transferList(result.packets) : []),
+          ])
+        } catch (error) {
+          reply(request, 'error', undefined, String(error).slice(0, 1000))
+        } finally {
+          if (!cancelling) { realBusy = false; eventRequest = undefined }
+        }
+        return
+      }
       case 'run': {
         lastRun = request.runId
         try {

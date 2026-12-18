@@ -2,6 +2,8 @@
 /// <reference types="@webgpu/types" />
 import type * as Ort from 'onnxruntime-web/webgpu'
 import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions, inventoryCacheFiles } from '../storage'
+import { openStagedWeights } from './stagedWeights'
+import { weightPlan } from './weightRanges'
 import { openExternalWeights } from '../externalWeights'
 import { createInitializationTrace } from '../initializationTrace'
 import { observeGpu } from '../gpuTrace'
@@ -124,12 +126,18 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     return { hashes }
   }
   const isFixture = job.kind === 'fixture'
+  const prepared = job.prepared
   const stage = job.kind === 'decoder' ? plan.stages.find(s => s.stage === job.stage) : undefined
   if (job.kind === 'decoder' && !stage) throw new Error('分割番号が不正です。')
   let graph: Uint8Array<ArrayBuffer>
   let paths: string[] = []
   report('グラフ準備')
-  if (job.kind === 'fixture') {
+  if (prepared) {
+    graph = new Uint8Array(prepared.graph)
+    const expected = isFixture ? await hash(decode64(job.graph)) : stage?.sha256 ?? embedding.hash
+    if (await hash(graph) !== expected) throw new Error('準備済みグラフの SHA-256 が一致しません。')
+    paths = isFixture ? ['weights.bin'] : stage?.external_locations ?? [embedding.weight.split('/').at(-1)!]
+  } else if (job.kind === 'fixture') {
     graph = decode64(job.graph)
   } else if (job.kind === 'embedding') {
     graph = await graphFile(embedding.graph, 2 * 1024 * 1024)
@@ -146,7 +154,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
   let device: GPUDevice | undefined
   let stopGpu: (() => void) | undefined
   let session: Ort.InferenceSession | undefined
-  let weights: Awaited<ReturnType<typeof openExternalWeights>> | undefined
+  let weights: { externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>; close: () => void } | undefined
   let tracker: ReturnType<typeof trackWeights> | undefined
   const feeds: Record<string, Ort.Tensor> = {}
   let outputs: Awaited<ReturnType<Ort.InferenceSession['run']>> | undefined
@@ -169,7 +177,10 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     stopGpu = observeGpu(device, trace)
     report('GPU デバイス初期化完了')
     let externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>
-    if (job.kind === 'fixture') {
+    if (prepared) {
+      weights = await openStagedWeights(weightPlan(graph, paths).ranges, runtime.backend === 'JSPI' ? 'blob' : 'sync', prepared.maxRead)
+      externalData = weights.externalData
+    } else if (job.kind === 'fixture') {
       externalData = [{ path: 'weights.bin', data: decode64(job.weights) }]
     } else {
       const saved = await manifest()
@@ -189,6 +200,11 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     tracker?.flush()
     weights?.close()
     weights = undefined
+    if (prepared) {
+      prepared.graph = new ArrayBuffer(0)
+      graph = new Uint8Array(0)
+      report('Memory Sweeper · グラフ・外部重み読み込み参照を解放')
+    }
     if (session.inputNames.length !== Object.keys(job.inputs).length ||
         session.inputNames.some(name => !Object.hasOwn(job.inputs, name))) throw new Error('セッション入力の名前が一致しません。')
     for (const name of session.inputNames) {

@@ -4,7 +4,7 @@ import { transferList, validatePacket, type Packets } from './tensors'
 export type Step = { stage: number; inputs: TensorSpec[]; outputs: (TensorSpec & { original_output: boolean })[] }
 export type StageMeasurement = { stage: number; feedBytes: number; transferBytes: number; retainedBytes: number; outputBytes: number }
 const bufferBytes = (buffers: Iterable<ArrayBuffer>) => [...new Set(buffers)].reduce((sum, buffer) => sum + buffer.byteLength, 0)
-export type StageRun = (step: Step, inputs: Packets, transfer: ArrayBuffer[]) => Promise<Packets>
+export type StageRun = (step: Step, inputs: Packets, transfer: ArrayBuffer[], retainedBytes: number) => Promise<Packets>
 
 // Each part must return its outputs before the next one runs. The input map is consumed; only still-live
 // packets are retained. A failed run returns no partially updated model state.
@@ -29,7 +29,7 @@ export async function sequential(steps: Step[], initial: Packets, run: StageRun,
     const feedBytes = bufferBytes(transferList(feeds))
     const transferBytes = bufferBytes(transfers)
     const retainedBytes = bufferBytes(retained)
-    const outputs = await run(step, feeds, transfers)
+    const outputs = await run(step, feeds, transfers, retainedBytes)
     const expected = step.outputs.filter(spec => !omitDiscarded || !spec.original_output || retainOutput(spec.name) || (future.get(spec.name) ?? 0) > step.stage)
     if (Object.keys(outputs).length !== expected.length) throw new Error(`Stage ${step.stage}: 出力の個数が不一致です。`)
     for (const spec of expected) {
