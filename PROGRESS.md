@@ -809,3 +809,55 @@ Hugging Face の固定リビジョン API は Cloud CONNECT の HTTP 403。実4B
 開始 `3a883760bd2f8edd0daed22d4095a53609c9a607`。リモートブランチと Draft PR #13 の head は一致し、作業ツリーはクリーン。修正前コードは同コミットの Git ツリーに記録済み。
 
 対象は `memoryBudget.ts`、`gpuTrace.ts`、`initializationTrace.ts`、三段階 Worker・親側実行管理・Tensor 転送・診断 UI、`ortRuntime.ts` に至る切替、固定レシピの静的負荷分析とテスト。第1回の直接 File 経路、既存の一時 OPFS、Sequential とモデル原本を維持し、確保前チェック、工程排他、資源回収、ログ、分割の計測根拠を追加する。
+
+## 実装と管理境界
+
+実装 `0cc271173563a3949449139645d2cd6e4ff1ca00`、診断・切替 `4a01e5e622e6a34792bedec7d06996cbd3565298`、試験 `baf21f2db75f2b3a318c2c2a1892383e4f42adf8`、メモリ予算の必須交渉 `3830e8f89f104aecdfb7b3e9fc2792b1d6d5b48b`。検証記録を含む最新コミットは `git log -1`。開始時との差分は `git diff 3a883760bd2f8edd0daed22d4095a53609c9a607..HEAD`。[Draft PR #13](https://github.com/AxsisAxsis0807/AxForge/pull/13)
+
+変更ファイルは `src/inference/` の `Diagnostics.tsx`、`gpuTrace.ts`、`initializationTrace.ts`、`inference.worker.ts`、`ortRuntime.ts`、`protocol.ts`、`threeStage/` の `IframeDiagnostics.tsx`、`MemoryDiagnostics.tsx`、`ThreeStageDiagnostics.tsx`、`controller.ts`、`iframeBackend.ts`、`iframeProtocol.ts`、`memoryBudget.ts`、`partitionLoad.ts`、`protocol.ts`、`realStage.ts`、`recipe.ts`、`resourceScope.ts`、`sequential.ts`、`stage.worker.ts`、`stagedInference.ts`、`weightRanges.ts`、`workerRunner.ts`。テストは `gpu-governor.cjs`、`iframe-memory.cjs`、`iframe-inference.cjs`、`three-stage.cjs`。
+
+親が送る予算を無視する旧ステージとの混在を防ぐため、通信を版3に更新。親と子を同じ版にそろえる必要がある。推論要求に予算が無い場合には Worker を開始しない。
+
+| 境界 | 変更前と今回の変更 |
+| --- | --- |
+| 予算 | 既存 iframe の合計値に、グラフ・重み・初期化 scratch・Tensor・コピー・WASM 初期容量の内訳とユーザー指定の安全余裕を追加。B のチャンク上限を残余予算で縮小。C の実4B試行も予算を必要とし、小型テストでは既存操作に加え予算指定を試せる。JSPI／Asyncify の配布 glue が宣言する初期値は256ページ・16 MiB。採用値は WASM の初期論理容量で、端末の物理 RAM の上限は設定していない。 |
+| バッファ | ArrayBuffer の同一性で重複を除き、親で保持・参照している共通の入力を一回だけ計上し、structured clone の受信側コピーを別に見積もる。前段から残す状態と比較用の参照結果も数える。出力／中間／KV／Linear の静的容量は固定テンソルの型と形状から算出。WASM と GPU の実行中観測値は事前の重み・WASM の見積もりを置き換える用途に用いる。 |
+| GPU | 既存 `gpuTrace.ts` の `createBuffer` フックでデバイスの `maxBufferSize` と、予算・余裕から推定ホストと観測 WASM 容量を引いた範囲を確保前に確認する。戻ったバッファの要求量、観測した destroy、転送要求量、ピーク、OOM／Device Lost を記録する。モデルに使うデバイスの作成・割り当てを監視する。小型検証は、ORT の CPU フォールバックに左右されず API フックを検証できるよう、4 B の診断用 GPUBuffer を作成して書き込み・破棄する。 |
+| 排他 | 既存の親側 Web Locks・ジョブ状態と、準備→重み供給→実行→解放の待ち合わせを維持。A の Blob 参照供給にも工程予算を設定。環境確認のランタイム試験も同じ親側診断ロックを取り、JSPI と Asyncify は別々の短命 Worker を順次使う。接続・ハートビート・進捗通信は継続。異なる親 origin をまたいだブラウザー全体の排他は未提供。 |
+| 生存期間 | Worker 内で所有する外部重み参照、Tensor、セッション、GPUDevice を登録し、同じオブジェクトの二重登録・解放を抑止する。セッション作成後に外部参照を終了し、Tensor を解放してからセッション・デバイスを後始末する。途中の解放エラーでも残りを処理する。中断時は Worker のイベントリスナー・タイマーを除去して終了要求。既存の専用ポート・iframe・一時 OPFS の停止手順を維持。親の将来使用される Tensor、KV、Linear 状態と原本キャッシュは Worker の所有対象に含めない。現段階の Worker 間再利用は0で、警戒域で捨てられる常駐セッションはない。 |
+| ランタイム | JSPI API 不在の場合、一般診断は未初期化の Worker 内で従来の Asyncify 選択を許可。JSPI の実初期化失敗後は同じ Worker へ Asyncify を入れない。一般診断では旧 Worker を終了して再起動し、利用者が読み込みを再実行した時に Asyncify を選択する。A は厳密な JSPI、B/C は選択したランタイムの新規 Worker を使う。キャッシュは再取得しない。 |
+| 診断 | 番号を維持し 5a〜5c・13bを追加。経路、ステージ、予算と安全余裕、許可・拒否理由、観測ピークと解放結果を表示・記録する。安全余裕の初期値は0 MiBで、利用者が追加できる。保存に失敗した場合は画面とコピー用ログを残す。 |
+
+WASM の grow、V8／JavaScriptCore 内部、ORT ネイティブ側の中間 Tensor や GPU ドライバーの内部確保は事前に完全には制御できない。WebGPU の最大バインディング容量は単一 GPUBuffer の上限とは別に記録する。計測フックが取り付けられない場合や ORT がブラウザー内部・別デバイスで確保する場合には観測が欠ける。OOM や Device Lost は検知結果であり、物理メモリの残容量・解放完了・クラッシュ回避率は未計測。
+
+## Adaptive Model Partition の静的分析
+
+128 トークンの初回入力。全て B 単位。重み参照・グラフ容量は固定レシピ。Tensor は (\text{要素数} \times \text{型幅}) の境界見積もりで、入力と出力に含まれる状態を合算欄に再加算しない。
+
+| 段 | 層 Linear／Full | 重み参照 | 最大単一重み | グラフ | 入力／出力 Tensor | 次段に渡す中間 Tensor | KV 出力 | Linear 入力・出力それぞれ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 9／3 | 774,609,408 | 11,796,480 | 379,126 | 11,194,368／12,828,936 | 1,376,520 | 1,572,864 | 9,879,552 |
+| 2 | 9／3 | 774,609,408 | 11,796,480 | 337,278 | 11,256,072／12,763,136 | 1,310,720 | 1,572,864 | 9,879,552 |
+| 3 | 6／2 | 883,930,112 | 317,849,600 | 228,791 | 7,962,896／8,131,584 | 0 | 1,048,576 | 6,586,368 |
+
+- Embedding は別工程で、固定外部重み 367,513,600 B、128トークンの入力 1,024 B、出力 Tensor 1,310,720 B。Stage 3 は最終出力ヘッドを含み、1トークンの logits は 496,640 B。最大単一参照は 317,849,600 B で、これが同一サイズの GPUBuffer 一個になるかは実4B未観測。
+- 次の1トークン（全長129）で、各段の KV 入力は表の KV 出力と同容量、KV 出力は 1,585,152／1,585,152／1,056,768 B。段間中間は 10,764／10,240／0 B。OPFS 上の固定グラフを使える場合、同じファイルのバイト範囲の和集合を再構成グラフで求め、グラフ内・段間の重複と最大参照を記録する。固定モデルファイル未提供のため、実4Bの範囲重複・段内中間 Tensor・実デバイスの GPU 配置は未計測。和集合の重複除去は小型の模擬データでテストした。
+- 代替案の重みは Stage 1・2 の値から1層64,550,784 B と置き、Stage 3 の残差367,523,840 Bを終段に付けた粗い比較。実グラフや予算には使用しない。11・11・10 は Full 2／3／3、終段約1,013 MB で最大段が増える。8・8・8・8 は Full 各2で先頭3段は各約516 MB、終段約884 MB、境界と初期化が1回増える。13・13・6 は Full 3／3／2で約839／839／755 MB、終段負荷を減らせる可能性がある一方で単一最大重みは残り、境界 Tensor の再解析が必要。現行12・12・8を維持した。
+- A/B/C は同じ推論 Worker の `InferenceSession.create` に `optimization.disable_specified_optimizers=ConstantFolding` を指定。小型実行で渡される設定と数値一致を確認する。参考 Issue は別バージョンと別モデルのため、掲載削減量は転用しない。[ORT Issue #33793](https://github.com/microsoft/onnxruntime/issues/33793)
+
+## 回帰検証と前回のタイムアウト
+
+| 必須項目 | 結果と根拠 |
+| --- | --- |
+| 1〜6 | `tests/iframe-memory.cjs` で、余裕込みの予算判定、解放後の再計算、バッファ参照の重複除去、工程の重複開始拒否、チャンク縮小と ACK 待ちを確認。Chromium の C で17 MiB − 2 MiB を Worker 起動前に拒否し、32 MiB − 2 MiB では完走。B ではステージ間の工程が重ならず、一時 OPFS の解放後に次工程が開始。 |
+| 7〜11 | `tests/gpu-governor.cjs` の模擬 GPU で、ネイティブ API 呼び出し前の超過拒否、転送要求バイト、ピーク・破棄の観測、OOM・Device Lost の通知を確認。Chromium の4 B 診断 GPUBuffer の要求・破棄と実 WebGPU の小型セッションを確認。取得順を逆にしたスイープ、エラー後の他資源の処理、重複解放防止、所有対象外のバッファ保持を単体検証。固定レシピの模擬継続処理と小型モデルの実行で後続状態を照合。 |
+| 12〜16 | 小型テストで Worker 終了順、停止中の待ち合わせ、ポートとロックの解放、一時 OPFS の削除、異常応答時の清掃、模擬既存キャッシュの保持を確認。JSPI WASM を意図的に不正な小型テストデータへ置換したケースで、失敗 Worker の終了を記録し、独立した Asyncify Worker で同じ出力を確認。 |
+| 17〜22 | Chromium 156／SwiftShader で A の別サイト・埋め込み OPFS 拒否、B の Asyncify／JSPI、一時 OPFS、C の Asyncify／JSPI が合格。小型出力 `8,11,14,17` と分割前後の状態一致を確認。別サイト A の既存範囲制約・リプレイ対策、予算のない推論要求の拒否、別パス配信の通信版3も合格。 |
+| 23 | 前回 HEAD 上の同一サイト iframe と Sequential の並行回帰は合格し、今回の候補でも同一サイトの復帰待ちが合格。旧テストはハートビート用の模擬時計の後にデフォルト RAF ポーリングで localStorage の成功だけを待っていた。テストは終了状態が表示された時に失敗も捕捉し、旧記録と区別する ID・結果、残存ステージ Worker と Web Lock を確認する方式に変更。タイムアウトの延長はしていない。 |
+| 24〜25 | TypeScript、Pages 用・相対パス用 Production Build、配布物検証、`git diff --check` に合格。既存の Vite チャンク警告あり。依存バージョンを再確認。 |
+
+調査中、接続・ハートビート・遅延応答の試験で、古い実行 ID の応答は保留要求を解決せず、切断後に iframe と段用 Worker の残存を検出しなかった。SW GPU を共有する並行 Chromium はこの環境の2 CPU相当・8 GiBの cgroup 制限内で実行された。確認時の cgroup OOM／kill カウンターは0。前回の失敗時の詳細なピーク・GPU ドライバー状態・イベント時系列は無く、模擬時計、環境負荷、GPU 競合のどれが原因だったかは未確定。相対パス試験で DOM 削除と Playwright のフレーム切断通知に時間差があったため、DOM の空状態を確認し、ブラウザーの切断イベントを待ってからフレーム数を検査するよう修正した。
+
+追加回帰の `tests/inference-initialization.cjs`（システム Chromium／ソフトウェア WebGPU）と `tests/cache-recovery-ui.cjs`（模擬 HTTP・実 OPFS）も合格。Constant Folding 設定、通常の初期化診断、キャッシュ復旧、再開・保持を確認した。
+
+実 Qwen3.5 4B の推論、iPhone Safari 実機、物理 RAM の分散・回収、GPU の物理メモリ、クラッシュ予防効果は未検証。実4Bキャッシュは取得・変更せず、小型モデルと模擬キャッシュを使用。第3回は指示が届くまで保留。実機検証、分割変更、Chunked Prefill、長文、状態やセッションの常駐、GPU 再利用と Pipeline Cache、適応制御、長時間推論、最終監査、チャット・自律開発統合を後続回に引き継ぐ。
