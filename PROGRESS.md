@@ -761,3 +761,11 @@ Cloudflare Pages は無料枠・HTTPS・`_headers` を提供するが、現行 A
 Hugging Face の固定リビジョン API は Cloud CONNECT の HTTP 403。実4Bの起動・推論、既存方式との実出力・速度比較、物理 RAM、iPhone Safari の OPFS／WebGPU・バックグラウンド挙動、WebContent プロセス割り当て、承認済み公開先でのヘッダー・継続配信は未確認。Chromium で検出した OPFS 拒否を Safari に一般化しない。iPhone でも埋め込み OPFS が利用できない場合は手順9aで停止し、その環境の権限とパーティションを確認してから、固定 ORT の外部データ境界で可能な供給方式を再検討する。セキュリティ設定の無条件解除、意図的な端末クラッシュ試験、新規アカウント、契約、課金は行わない。
 
 実測に基づく高速化・常駐有効化、長文最適化、高度な動的メモリ最適化、チャット完全統合、自律開発、GitHub 自律操作拡張、Visual Self-Reviewer、高度なマルチエージェントを延期した。
+
+# AxForge Inference Core 徹底最適化 第1回（1/6）
+
+開始コミット `7ee9a8369c8c61def3900618247c60989675e4b5`。作業開始時のブランチ先頭と既存 Draft PR #13 の head は一致。作業ツリーはクリーン。修正前のコードはこのコミットに記録されている。
+
+目的は、親 OPFS の固定モデルを維持し、埋め込み OPFS が拒否されても小型 ONNX の外部重みを安全に供給できる JSPI 経路を検証すること。
+
+開始時の修正対象は `src/inference/threeStage/` の `stagedInference.ts`（親の供給）、`realStage.ts`・`iframeStage.ts`・`iframeProtocol.ts`（子の通信とトランザクション）、`stagedWeights.ts`・`stage.worker.ts`・`protocol.ts`（Worker 読込）、`iframeBackend.ts`・`IframeDiagnostics.tsx`（機能検査と診断）、`tests/iframe-inference.cjs`（ブラウザー回帰）、この記録。既存の Sequential と一時 OPFS を維持する。
