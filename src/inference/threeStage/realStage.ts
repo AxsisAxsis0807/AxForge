@@ -3,7 +3,8 @@ import { embedding, hash, plan, reconstruct, type TensorSpec } from './recipe'
 import { checkedPackets } from './iframeProtocol'
 import { chunkLimit, scratchDirectory, weightPlan } from './weightRanges'
 import { transferList, type Packets } from './tensors'
-import type { Job, Reporter } from './protocol'
+import type { Job, Reporter, Result } from './protocol'
+import { checkBlobWeights } from './stagedWeights'
 import { workerRunner } from './workerRunner'
 
 export const embeddingInputs: TensorSpec[] = [{ name: 'input_ids', elem_type: 7, shape: [1, 'sequence_length'] }]
@@ -37,21 +38,21 @@ export async function checkedGraph(buffer: unknown, target: number) {
 }
 
 export function realStage(stage: number, signal: AbortSignal, report: Reporter) {
-  let transaction: {
+  type Transaction = {
     id: number
     target: number
     graph: ArrayBuffer
     weights: ReturnType<typeof weightPlan>
-    writer: Worker
     offset: number
     index: number
     sealed: boolean
     writeMilliseconds: number
     ioBusy: boolean
-    unlock: () => void
-    lock: Promise<unknown>
+    running?: Promise<Result>
     abort: AbortController
-  } | undefined
+  } & ({ mode: 'direct'; files: File[] } |
+    { mode: 'disk'; writer: Worker; unlock: () => void; lock: Promise<unknown> })
+  let transaction: Transaction | undefined
 
   let cleanupInProgress: Promise<void> | undefined
   let epoch = 0
@@ -71,6 +72,12 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     if (!active) return
     transaction = undefined
     active.abort.abort()
+    await active.running?.catch(() => {})
+    if (active.mode === 'direct') {
+      active.files.length = 0
+      report('Blob 供給参照の解放要求完了', { completed: true, target: active.target, route: 'A' })
+      return
+    }
     try {
       if (!active.sealed) {
         try {
@@ -94,7 +101,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     }
   }
 
-  function io(active: NonNullable<typeof transaction>, data: object, transfer: ArrayBuffer[] = [], ioSignal = active.abort.signal) {
+  function io(active: Extract<Transaction, { mode: 'disk' }>, data: object, transfer: ArrayBuffer[] = [], ioSignal = active.abort.signal) {
     return new Promise<void>((resolve, reject) => {
       const { writer } = active
       const id = ++writerRequest
@@ -121,6 +128,13 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     if (request.action === 'probe') {
       if (transaction || cleanupInProgress) throw new Error('一時 OPFS は処理中です。')
       return workerRunner(signal, report)({ kind: 'probe' }, [], 'iframe Stage ' + stage)
+    }
+    if (request.action === 'blob-probe') {
+      const { sample } = request
+      if (transaction || cleanupInProgress || !(sample instanceof File) || sample.name !== 'probe.bin' || sample.size !== 3) {
+        throw new Error('別 origin File の検査データが不正です。')
+      }
+      return { crossOriginBlob: await sample.slice(1, 2).text() === 'b' }
     }
     if (request.action === 'cancel') {
       await cancel()
@@ -150,6 +164,12 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       const weights = weightPlan(graph, spec.names)
       signal.throwIfAborted()
       if (generation !== epoch) throw new DOMException('外部重み供給を停止しました。', 'AbortError')
+      if (request.action === 'begin' && request.blobWeights !== undefined) {
+        const files = checkBlobWeights(request.blobWeights, plan.revision, spec.names, weights.ranges, !!spec.small)
+        transaction = { mode: 'direct', target, id: request.runId, graph: graph.buffer, weights, files,
+          offset: 0, index: 0, sealed: true, writeMilliseconds: 0, ioBusy: false, abort: new AbortController() }
+        return { bytes: weights.bytes, route: 'A', revision: plan.revision, target }
+      }
       if (!navigator.locks) throw new Error('実行側の Web Locks を利用できません。')
       const writer = new Worker(new URL('./weightWriter.worker.ts', import.meta.url), { type: 'module' })
       let unlock!: () => void
@@ -164,7 +184,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         if (!await Promise.race([ready, lock.then(() => false)])) throw new Error('一時重み領域は別の実行で使用中です。')
         signal.throwIfAborted()
         if (generation !== epoch) throw new DOMException('外部重み供給を停止しました。', 'AbortError')
-        const active = transaction = { target, id: request.runId, graph: graph.buffer, weights, writer, offset: 0, index: 0,
+        const active = transaction = { mode: 'disk', target, id: request.runId, graph: graph.buffer, weights, writer, offset: 0, index: 0,
           sealed: false, writeMilliseconds: 0, ioBusy: false, unlock, lock, abort: new AbortController() }
         await io(active, { kind: 'open' })
         const { usage, quota } = await navigator.storage.estimate()
@@ -174,7 +194,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         active.abort.signal.throwIfAborted()
         return { bytes: weights.bytes }
       } catch (error) {
-        if (transaction?.writer === writer) await cleanup()
+        if (transaction?.mode === 'disk' && transaction.writer === writer) await cleanup()
         else { writer.terminate(); unlock(); await lock }
         throw error
       }
@@ -188,7 +208,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       if (request.action === 'chunk') {
         const range = active.weights.ranges[active.index]
         const { name, offset, buffer } = request
-        if (active.sealed || !range || name !== range.name || offset !== range.offset + active.offset ||
+        if (active.mode !== 'disk' || active.sealed || !range || name !== range.name || offset !== range.offset + active.offset ||
             !(buffer instanceof ArrayBuffer) || !buffer.byteLength ||
             buffer.byteLength > Math.min(chunkLimit, range.length - active.offset)) {
           throw new Error('外部重みチャンクの範囲またはサイズが不正です。')
@@ -202,7 +222,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         return { name, offset, bytes }
       }
       if (request.action === 'seal') {
-        if (active.sealed || active.index !== active.weights.ranges.length) throw new Error('外部重みが未完了です。')
+        if (active.mode !== 'disk' || active.sealed || active.index !== active.weights.ranges.length) throw new Error('外部重みが未完了です。')
         const started = performance.now()
         await io(active, { kind: 'seal' })
         report('一時 OPFS 書き込み完了', { completed: true, milliseconds: active.writeMilliseconds + performance.now() - started, bytes: active.weights.bytes })
@@ -213,6 +233,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       if (request.action !== 'infer' || !active.sealed) throw new Error('推論実行の段階が不正です。')
       if (request.backend !== 'Asyncify' && request.backend !== 'JSPI') throw new Error('WASM ランタイムが不正です。')
       const { backend } = request
+      if (active.mode === 'direct' && backend !== 'JSPI') throw new Error('Blob 直接供給には JSPI が必要です。')
       const spec = graphSpec(target)
       const inputs = checkedPackets(request.packets, spec.inputs)
       report('ステージ状態受領・実行側', { completed: true,
@@ -230,8 +251,9 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         ? { kind: 'embedding', backend, inputs }
         : { kind: 'decoder', stage: target, backend, inputs, contextTokens: contextTokens as number, discardFinalState: request.discardFinalState === true }
       const graph = active.graph
-      const result = await workerRunner(active.abort.signal, report)(
-        { ...job, prepared: { graph, maxRead: active.weights.largestRead } }, [graph, ...transferList(inputs)], 'iframe Stage ' + stage)
+      active.running = workerRunner(active.abort.signal, report)(
+        { ...job, prepared: { graph, maxRead: active.weights.largestRead, files: active.mode === 'direct' ? active.files : undefined } }, [graph, ...transferList(inputs)], 'iframe Stage ' + stage)
+      const result = await active.running
       const packets: Packets = checkedPackets(result.packets, spec.outputs.filter(output =>
         !('discardFinalState' in job && job.discardFinalState && output.name.startsWith('present'))))
       await cleanup()

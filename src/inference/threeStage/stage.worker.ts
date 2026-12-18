@@ -2,12 +2,12 @@
 /// <reference types="@webgpu/types" />
 import type * as Ort from 'onnxruntime-web/webgpu'
 import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions, inventoryCacheFiles } from '../storage'
-import { openStagedWeights } from './stagedWeights'
+import { openDirectWeights, openStagedWeights } from './stagedWeights'
 import { weightPlan } from './weightRanges'
 import { openExternalWeights } from '../externalWeights'
 import { createInitializationTrace } from '../initializationTrace'
 import { observeGpu } from '../gpuTrace'
-import { trackWeights } from '../weightProgress'
+import { observeBlobReads, trackWeights } from '../weightProgress'
 import { embedding, hash, pinnedCacheFiles, plan, reconstruct } from './recipe'
 import { type Job, type Reporter, type Request, type Result, type WorkerMessage } from './protocol'
 import { transferList, validatePacket, view, type Packet, type Packets, type PacketType } from './tensors'
@@ -96,32 +96,54 @@ async function packetFrom(tensor: Ort.Tensor): Promise<Packet> {
 }
 
 async function probe(report: Reporter): Promise<Result> {
-  report('Worker 起動確認', { completed: true, secureContext: self.isSecureContext })
-  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
-  const shaderF16 = adapter?.features.has('shader-f16') ?? false
-  report('WebGPU 利用確認', { completed: !!adapter, shaderF16, maxBufferSize: adapter?.limits.maxBufferSize })
-  report('一時 OPFS 利用確認開始')
-  const root = await navigator.storage.getDirectory().catch((cause: unknown) => {
-    throw new Error('埋め込み Worker の一時 OPFS を開けません: ' + String(cause))
-  })
-  const name = 'axforge-iframe-probe-' + crypto.randomUUID()
-  try {
-    const file = await root.getFileHandle(name, { create: true })
-    const handle = await file.createSyncAccessHandle()
-    try {
-      const written = handle.write(new Uint8Array([42]), { at: 0 })
-      handle.flush()
-      const data = new Uint8Array(1)
-      if (written !== 1 || handle.read(data, { at: 0 }) !== 1 || data[0] !== 42) throw new Error('一時 OPFS の読み書きが一致しません。')
-    } finally { handle.close() }
-  } finally {
-    await root.removeEntry(name).catch(error => { if (error?.name !== 'NotFoundError') throw error })
+  async function check<T>(name: string, run: () => T | Promise<T>) {
+    try { return await run() }
+    catch (error) {
+      report(name + ' 利用不可', { error: String(error) })
+      return undefined
+    }
   }
-  const { quota, usage } = await navigator.storage.estimate()
-  const environment = { secureContext: self.isSecureContext, webgpu: !!adapter, shaderF16, opfs: true,
-    locks: !!navigator.locks, quota, usage, crossOriginIsolated: self.crossOriginIsolated,
-    jspi: 'Suspending' in WebAssembly && 'promising' in WebAssembly }
-  report('一時 OPFS 利用・解放確認', { completed: true, ...environment })
+  const adapter = await check('WebGPU', () => navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }))
+  const opfs = await check('一時 OPFS', async () => {
+    const root = await navigator.storage.getDirectory()
+    const name = 'axforge-iframe-probe-' + crypto.randomUUID()
+    try {
+      const file = await root.getFileHandle(name, { create: true })
+      const handle = await file.createSyncAccessHandle()
+      try {
+        const written = handle.write(new Uint8Array([42]), { at: 0 })
+        handle.flush()
+        const data = new Uint8Array(1)
+        if (written !== 1 || handle.read(data, { at: 0 }) !== 1 || data[0] !== 42) {
+          throw new Error('一時 OPFS の読み書きが一致しません。')
+        }
+      } finally { handle.close() }
+    } finally {
+      await root.removeEntry(name).catch(error => { if (error?.name !== 'NotFoundError') throw error })
+    }
+    return true
+  })
+  const estimate = await check('ストレージ容量見積もり', () => navigator.storage.estimate())
+  const locks = await check('Web Locks', () => navigator.locks.request('axforge-iframe-environment-probe', lock => !!lock))
+  const clone = await check('File 構造化クローン', () => {
+    const copy = structuredClone(new File(['abc'], 'probe.bin'))
+    return copy instanceof File && copy.name === 'probe.bin' && copy.size === 3
+  })
+  const blobRange = await check('Blob 範囲読み込み', async () => await new Blob(['abc']).slice(1, 2).text() === 'b')
+  const ort = await import('../ortRuntime')
+  // Each runtime probe uses a distinct module/build. No retry of a failed runtime.
+  const probeRuntime = (backend: 'JSPI' | 'Asyncify') => check(backend, async () => {
+    await ort.probeOnnx(backend, 'wasm', () => {}, createInitializationTrace(() => {}), backend === 'Asyncify')
+    return true
+  })
+  const jspi = ort.supportsJspi() && await probeRuntime('JSPI') === true
+  const asyncify = await probeRuntime('Asyncify') === true
+  const environment = { secureContext: self.isSecureContext, worker: true, webgpu: !!adapter,
+    shaderF16: adapter?.features.has('shader-f16') ?? false, opfs: opfs === true, locks: locks === true,
+    quota: estimate?.quota, usage: estimate?.usage, storageEstimate: typeof estimate?.quota === 'number' && typeof estimate?.usage === 'number',
+    crossOriginIsolated: self.crossOriginIsolated, clone: clone === true, blobRange: blobRange === true,
+    jspi, asyncify }
+  report('iframe Worker 環境確認完了', { completed: true, ...environment })
   return { environment }
 }
 
@@ -224,7 +246,20 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     report('GPU デバイス初期化完了', { completed: true, milliseconds: performance.now() - gpuStarted })
     let externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>
     if (prepared) {
-      weights = await openStagedWeights(weightPlan(graph, paths).ranges, runtime.backend === 'JSPI' ? 'blob' : 'sync', prepared.maxRead)
+      const plan = weightPlan(graph, paths)
+      if (prepared.files) {
+        if (runtime.backend !== 'JSPI') throw new Error('Blob 直接供給には JSPI が必要です。')
+        tracker = trackWeights('blob', plan.bytes, progress => report('ORT Blob ストリーム読込実績', {
+          ...progress, route: 'A', readBytes: progress.cumulative,
+        }))
+        const direct = openDirectWeights(prepared.files, paths, plan.initializerRanges, prepared.maxRead, (name, offset, length) =>
+          report('ORT Blob.slice 範囲要求', { route: 'A', name, offset, length }))
+        for (const { data, path } of direct.externalData) observeBlobReads(data, path, tracker.read, trace)
+        weights = direct
+        report('ORT Blob 直接供給', { route: 'A', completed: true })
+      } else {
+        weights = await openStagedWeights(plan.ranges, runtime.backend === 'JSPI' ? 'blob' : 'sync', prepared.maxRead)
+      }
       externalData = weights.externalData
     } else if (job.kind === 'fixture') {
       externalData = [{ path: 'weights.bin', data: decode64(job.weights) }]

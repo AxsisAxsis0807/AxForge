@@ -90,7 +90,7 @@ export function observeBlobReads(file: Blob, path: string, read?: WeightReader, 
             const result: ReadableStreamReadResult<Uint8Array> = await Reflect.apply(original, undefined, args)
             const length = result.value?.byteLength ?? 0
             if (length) {
-              read?.(path, offset, length, blob.size, offset + length === end)
+              read?.(path, offset, length, blob.size, offset + length === end, result.value?.buffer.byteLength)
               offset += length
             }
             if (offset >= end || result.done) close({ readBytes: offset - start }, offset < end)

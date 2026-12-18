@@ -3,6 +3,7 @@ import { buildId } from '../protocol'
 import { CrossSiteIframeBackend, type StageStatus } from './iframeBackend'
 import { stageIds } from './iframeProtocol'
 import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
+import type { WeightRoute } from './stagedInference'
 import type { Backend, JournalEvent, TokenCount } from './protocol'
 
 export default function IframeDiagnostics({ disabled, onRunning }: {
@@ -16,6 +17,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const [phase, setPhase] = useState('未接続')
   const [output, setOutput] = useState<number[] | { ids: number[]; text: string }>()
   const [budgetMiB, setBudgetMiB] = useState('')
+  const [route, setRoute] = useState<WeightRoute>('B')
   const [runtime, setRuntime] = useState<Backend>('Asyncify')
   const [prompt, setPrompt] = useState('1 + 1 の答えを数字だけで答えてください。')
   const [confirmed, setConfirmed] = useState(false)
@@ -88,7 +90,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     const active = checkpoint.current
     if (active && (completed || phase.endsWith('開始') || phase.includes('エラー') || phase === '失敗')) {
       // Persist bounded metadata only. Detailed runtime events stay in the current session.
-      const keys = ['stage', 'context', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'error']
+      const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'error']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
@@ -128,15 +130,15 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         setEnvironments(await backend.checkEnvironment(report))
         setPhase('実行環境確認完了')
       } else if (kind === 'cache') {
-        await backend.checkCache(report, environments)
+        await backend.checkCache(report, environments, route)
         setCachePass(true)
         setPhase('固定キャッシュ確認完了')
       } else if (kind === 'run') {
         setOutput(await backend.run(report))
         setPhase('小型比較合格')
       } else {
-        const result = await backend.runStaged(report, budgetBytes, runtime,
-          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind)
+        const result = await backend.runStaged(report, budgetBytes, route === 'A' ? 'JSPI' : runtime,
+          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
         else setPassed(kind)
@@ -168,11 +170,11 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     setConfirmed(false)
     setEnvironments([])
     setCachePass(false)
-    const failure = await backend.stop()
+    const failure = await backend.stop(report)
     if (failure) {
       setError(String(failure))
-      setPhase('停止・一時ストレージの解放は未確認')
-      report('停止・一時ストレージの解放は未確認', { error: String(failure) })
+      setPhase('停止・一部の解放要求結果は未確認')
+      report('停止・一部の解放要求結果は未確認', { error: String(failure) })
     } else {
       setPhase('停止・解放済み')
       report('停止・解放済み')
@@ -190,7 +192,14 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     }
   }
 
-  const canGenerate = connected && smallPass && cachePass && confirmed && budgetSet && !!prompt.trim() && !disabled && !busy
+  const supports = (keys: string[]) => environments.length === 3 &&
+    environments.every(value => ['secureContext', 'worker', 'webgpu', 'messageChannel', ...keys].every(key => value[key] === true))
+  const routeA = supports(['jspi', 'clone', 'blobRange', 'crossOriginBlob'])
+  const routeB = supports(['opfs', 'locks', runtime === 'JSPI' ? 'jspi' : 'asyncify'])
+  const routeReady = route === 'A' ? routeA : routeB
+  const availability = (supported: boolean) => environments.length === 0
+    ? (phase === '実行環境確認中' ? '検証中' : '未検証') : supported ? '利用可能' : '利用不可'
+  const canGenerate = routeReady && connected && smallPass && cachePass && confirmed && budgetSet && !!prompt.trim() && !disabled && !busy
   return <section className="grid gap-2" aria-label="別サイト iframe 診断">
     <p>各ステージの iframe URL を設定し、小型モデルで出力を比較します。ブラウザーのプロセス分離や物理 RAM の解放時刻はこの診断では計測できません。</p>
     {stageIds.map(stage => {
@@ -218,31 +227,51 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       <input type="number" min="0.001" step="any" value={budgetMiB} disabled={busy || disabled}
         onChange={event => { setBudgetMiB(event.target.value); setSmallPass(false); setCachePass(false); setPassed(0) }} />
     </label>
+    <label>13a. 外部重みの供給経路
+      <select value={route} disabled={busy || disabled} onChange={event => {
+        setRoute(event.target.value as WeightRoute); setSmallPass(false); setCachePass(false); setPassed(0); setConfirmed(false)
+      }}>
+        <option value="A">A. JSPI と親 OPFS の Blob 直接供給</option>
+        <option value="B">B. iframe の一時 OPFS</option>
+      </select>
+    </label>
     <label>iframe の WASM ランタイム
-      <select value={runtime} disabled={busy || disabled} onChange={event => {
+      <select value={route === 'A' ? 'JSPI' : runtime} disabled={busy || disabled || route === 'A'} onChange={event => {
         setRuntime(event.target.value as Backend); setSmallPass(false); setCachePass(false); setPassed(0)
       }}>
         <option>Asyncify</option><option>JSPI</option>
       </select>
     </label>
-    <p>実 RAM は未計測です。予算は管理対象バッファと既知の処理量の見積もりに適用します。実4Bでは各工程に必要な範囲を実行側の一時 OPFS に書き込み、終了時に削除します。</p>
+    <p>実 RAM は未計測です。予算は管理対象バッファと既知の処理量の見積もりに適用します。経路 A は JSPI で必要範囲を読み込みます。経路 B は一時 OPFS に書き込み、終了時に削除します。</p>
     <label>実4B の入力
       <textarea value={prompt} disabled={busy || disabled} onChange={event => { setPrompt(event.target.value); setPassed(0) }} />
     </label>
     <label><input type="checkbox" checked={confirmed} disabled={busy || disabled}
-      onChange={event => setConfirmed(event.target.checked)} /> 重みの一時保存と実4B処理を許可する</label>
+      onChange={event => setConfirmed(event.target.checked)} /> {route === 'B' ? '重みの一時保存と実4B処理を許可する' : '実4B処理を許可する'}</label>
     <div className="diagnostic-actions">
-      <button disabled={disabled || busy || !connected || !budgetSet || environments.length !== 3}
+      <button disabled={disabled || busy || !connected || !budgetSet || !routeReady}
         onClick={() => void start('supply')}>14. 小型重み供給・分散初期化テスト</button>
       <button disabled={disabled || busy || !connected || !smallPass}
-        onClick={() => void start('cache')}>14a. 固定キャッシュと一時 OPFS 容量を確認</button>
+        onClick={() => void start('cache')}>14a. {route === 'B' ? '固定キャッシュと一時 OPFS 容量を確認' : '固定キャッシュと外部重み範囲を確認'}</button>
       {([1, 2, 4, 8, 16] as const).map((count, index) => <button key={count}
         disabled={!canGenerate || (count > 1 && passed < count / 2)}
         onClick={() => void start(count)}>{15 + index}. iframe 実 4B {count} トークン</button>)}
     </div>
     <p role="status">{phase}{output && <> · 出力 {Array.isArray(output) ? output.join(', ') : JSON.stringify(output)}</>}</p>
     {lastCompleted !== '未実行' && <p>最後に完了した工程 {lastCompleted}</p>}
-    {environments.length > 0 && <p>実行環境確認済み。shader-f16 対応 {environments.filter(value => value.shaderF16).length} / 3。</p>}
+    <p>経路 A {availability(routeA)} · 経路 B {availability(routeB)} · 経路 C は手順8で Sequential を選択して検証</p>
+    <p>{environments.length === 0 ? '接続後に手順9aで機能を確認してください。' :
+      routeReady && smallPass
+        ? cachePass ? '実4Bを試す場合は確認欄を選び、手順15から進めてください。' : '手順14で検証成功。実4Bを試す場合は手順14aで固定キャッシュを確認してください。'
+        : routeReady ? '予算を入力し、手順14で選択中の経路を検証してください。' :
+        '利用可能な経路を手順13aで選択してください。Sequential は手順8から選べます。'}</p>
+    {environments.map((value, index) => <p key={index}>Stage {index + 1} · {
+      [['secureContext', 'Secure Context'], ['worker', 'Worker'], ['webgpu', 'WebGPU'], ['shaderF16', 'shader-f16'],
+        ['jspi', 'JSPI'], ['asyncify', 'Asyncify'], ['clone', 'File クローン'], ['crossOriginBlob', '別 origin File 供給'],
+        ['blobRange', 'Blob 範囲'], ['opfs', 'OPFS'], ['locks', 'Web Locks'], ['storageEstimate', '容量見積もり'],
+        ['messageChannel', 'MessageChannel'], ['crossOriginIframe', '別 origin iframe']].map(([key, label]) =>
+        label + ' ' + (value[key] === true ? '利用可能' : value[key] === false ? '利用不可' : '未検証')).join(' · ')
+    } · 別 site 判定・物理プロセス分離 未検証</p>)}
     {previous && <p>前回の記録 {previous.outcome === 'running' ? '終了記録なし（原因未確認）' : previous.outcome}
       {' · '}{[...previous.checkpoints].reverse().find(entry => entry.values?.completed === true)?.phase ?? '完了工程の記録なし'}</p>}
     {!persistence && <p role="status">永続診断ログの保存に失敗しました。</p>}

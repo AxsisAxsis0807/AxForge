@@ -5,6 +5,10 @@ const { fileURLToPath } = require('node:url')
 
 registerHooks({
   load(url, context, next) {
+    if (url.endsWith('/src/inference/protocol.ts')) {
+      return { format: 'module-typescript', source: readFileSync(fileURLToPath(url), 'utf8')
+        .replaceAll('import.meta.env.', 'process.env.'), shortCircuit: true }
+    }
     if (url.endsWith('/qwenRecipe.json') || url.endsWith('/fixture.json')) {
       return { format: 'module', source: 'export default ' + readFileSync(fileURLToPath(url), 'utf8'), shortCircuit: true }
     }
@@ -28,6 +32,19 @@ async function main() {
   assert.ok(bytes > 0)
   assert.throws(() => weightPlan(graph, ['wrong.bin']), /範囲が不正/)
   assert.throws(() => packedPosition(ranges, 'weights.bin', ranges[0].offset + ranges[0].length, 1), /範囲外/)
+  const { openDirectWeights } = await import('../src/inference/threeStage/stagedWeights.ts')
+  const exact = weightPlan(graph, ['weights.bin'])
+  const source = new File([Buffer.from(fixture.weights, 'base64')], 'weights.bin')
+  const direct = openDirectWeights([source], ['weights.bin'], exact.initializerRanges, exact.largestRead, () => {})
+  const guarded = direct.externalData[0].data
+  const { offset, length } = exact.initializerRanges[0]
+  assert.equal(guarded.slice(offset, offset + length).size, length)
+  assert.throws(() => guarded.slice(offset + 1, offset + length), /テンソル範囲/)
+  await assert.rejects(guarded.arrayBuffer(), /全量展開/)
+  for (const method of ['bytes', 'text', 'stream']) assert.throws(() => guarded[method](), /slice/)
+  direct.close()
+  assert.equal(direct.externalData.length, 0)
+  console.log('PASS: guarded Blob rejects unsupported access and unlisted tensor offsets')
   const configured = new MemoryBudget(7, () => {})
   let started = false
   await assert.rejects(configured.phase('oversize', 'fixture', 8, async () => { started = true }), /予算/)

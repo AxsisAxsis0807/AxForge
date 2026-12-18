@@ -7,6 +7,7 @@ import type { Backend, Job, Reporter, Result } from './protocol'
 import { plan, type TensorSpec } from './recipe'
 import { checkedGraph, decodeBase64, graphSpec, maxGraphBytes } from './realStage'
 import { elementTypes, transferList, type Packets } from './tensors'
+import type { BlobWeights } from './stagedWeights'
 import { chunkLimit, weightPlan } from './weightRanges'
 
 function repliesBytes(value: unknown) {
@@ -17,11 +18,13 @@ function repliesBytes(value: unknown) {
 
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }> |
   { kind: 'fixture'; stage: number; inputs: Packets; backend: Backend }
-export type StageCommand = { action: 'prepare' | 'begin'; target: number; graph: ArrayBuffer } |
+export type WeightRoute = 'A' | 'B'
+export type StageCommand = { action: 'prepare'; target: number; graph: ArrayBuffer } |
+  { action: 'begin'; target: number; graph: ArrayBuffer; blobWeights?: BlobWeights } |
   { action: 'chunk'; target: number; name: string; offset: number; buffer: ArrayBuffer } |
   { action: 'seal'; target: number } |
   { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; contextTokens?: number; discardFinalState?: boolean } |
-  { action: 'cancel' | 'probe' }
+  { action: 'cancel' } | { action: 'probe' } | { action: 'blob-probe'; sample: File }
 type Command = (stage: number, id: number, fields: StageCommand, transfer?: ArrayBuffer[]) => Promise<Record<string, unknown>>
 
 function tensorBytes(specs: TensorSpec[], sequence: number, total: number) {
@@ -58,11 +61,13 @@ export function preflightModel(budget: MemoryBudget, tokens: number, count: Toke
 
 export async function runStagedJob(
   job: ModelJob, transfer: ArrayBuffer[], retained: number, id: number, command: Command, origins: string[],
-  budget: MemoryBudget, signal: AbortSignal, report: Reporter,
+  budget: MemoryBudget, signal: AbortSignal, report: Reporter, route: WeightRoute = 'B',
 ): Promise<Result> {
   const target = job.kind === 'embedding' ? 0 : job.kind === 'decoder' ? job.stage : -job.stage
   const stage = Math.abs(target) || 1
-  const preparation = origins.findIndex(origin => origin !== origins[stage - 1]) + 1
+  const executionOrigin = origins[stage - 1]
+  const preparation = (origins.findIndex(origin => new URL(origin).hostname !== new URL(executionOrigin).hostname) + 1) ||
+    origins.findIndex(origin => origin !== executionOrigin) + 1
   const spec = graphSpec(target)
   const feeds = transferList(job.inputs).reduce((total, buffer) => total + buffer.byteLength, 0)
   const baseBytes = retained + feeds
@@ -73,6 +78,9 @@ export async function runStagedJob(
   let prepared: ArrayBuffer | undefined
   let begun = false
   let completed = false
+  let removeSample: (() => Promise<void>) | undefined
+  const files = new Map<string, File>()
+  if (route === 'A' && job.backend !== 'JSPI') throw new Error('経路 A には JSPI が必要です。')
   try {
     prepared = await budget.phase('グラフ準備と転送', origins[preparation - 1], baseBytes + graphReserve, async () => {
       const file = spec.small ? undefined : await cachedFile(plan.revision, spec.path)
@@ -96,54 +104,84 @@ export async function runStagedJob(
     // The JSPI stream has an additional 1 MiB scratch in the pinned runtime.
     report('ステージ予算内訳', { context: origins[stage - 1], stage, graphBytes: prepared.byteLength,
       feedBytes: feeds, retainedBytes: retained, estimatedOutputBytes: outputs, maxTensorReadBytes: weights.largestRead,
-      stagedDiskBytes: weights.bytes, estimatedWeightPayloadBytes: Math.max(weights.bytes, spec.referenceBytes) })
+      route, stagedDiskBytes: route === 'B' ? weights.bytes : 0, estimatedWeightPayloadBytes: Math.max(weights.bytes, spec.referenceBytes) })
     const inferenceBytes = baseBytes + feeds + Math.max(weights.bytes, spec.referenceBytes) + 2 * weights.largestRead + 2 * outputs +
       2 * prepared.byteLength + (job.backend === 'JSPI' ? chunkLimit : 0)
     budget.check('セッション・GPU・推論', inferenceBytes, origins[stage - 1], stage)
-    const files = new Map<string, Blob>()
+    let sample: File | undefined
+    if (target < 0 && route === 'A') {
+      const root = await navigator.storage.getDirectory()
+      const folder = 'axforge-blob-fixture-' + crypto.randomUUID()
+      const directory = await root.getDirectoryHandle(folder, { create: true })
+      removeSample = () => root.removeEntry(folder, { recursive: true })
+      const handle = await directory.getFileHandle('weights.bin', { create: true })
+      const writer = await handle.createWritable()
+      try {
+        await writer.write(decodeBase64(fixture.weights))
+        await writer.close()
+      } catch (error) {
+        await writer.abort().catch(() => {})
+        throw error
+      }
+      sample = await handle.getFile()
+    }
     for (const name of spec.names) {
       const path = 'onnx/' + name
-      const file = target < 0 ? new Blob([decodeBase64(fixture.weights)]) : await cachedFile(plan.revision, path)
+      const file = target < 0 ? sample ?? new File([decodeBase64(fixture.weights)], name) : await cachedFile(plan.revision, path)
       if (!file || (target >= 0 && file.size !== manifest?.files[path]) ||
           weights.ranges.some(range => range.name === name && range.offset + range.length > file.size)) {
         throw new Error('外部重みの供給範囲またはファイルサイズが不正です: ' + name)
       }
       files.set(name, file)
     }
-    const graphBytes = prepared.byteLength
-    const transferBase = baseBytes + graphBytes
-    const chunkSize = Math.min(chunkLimit, budget.available(transferBase))
-    if (chunkSize < 1) budget.check('外部重み転送', transferBase + 1, origins[stage - 1], stage)
-    await budget.phase('外部重み転送', origins[stage - 1], transferBase + chunkSize, async () => {
-      const graph = prepared!
+    if (route === 'A') {
+      const graph = prepared
+      const blobWeights = { revision: plan.revision, ranges: weights.ranges,
+        files: spec.names.map(name => ({ name, size: files.get(name)!.size, file: files.get(name)! })) }
       prepared = undefined
       begun = true
-      const ready = await command(stage, id, { action: 'begin', target, graph }, [graph])
-      if (ready.bytes !== weights.bytes) throw new Error('実行側の外部重み範囲が一致しません。')
-      report('外部重み転送設定', { context: origins[stage - 1], stage, chunkSize, totalBytes: weights.bytes })
-      let readBytes = 0
-      let acknowledgedBytes = 0
-      try {
-        await streamWeights(weights.ranges, chunkSize, signal,
-          async (name, offset, length) => {
-            const buffer = await files.get(name)!.slice(offset, offset + length).arrayBuffer()
-            readBytes += buffer.byteLength
-            return buffer
-          },
-          async (name, offset, buffer) => {
-            const size = buffer.byteLength
-            const ack = await command(stage, id, { action: 'chunk', target, name, offset, buffer }, [buffer])
-            if (ack.name !== name || ack.offset !== offset || ack.bytes !== size || buffer.byteLength !== 0) {
-              throw new Error('外部重みの受信確認が不正です。')
-            }
-            acknowledgedBytes += size
-          })
-        await command(stage, id, { action: 'seal', target })
-      } finally {
-        files.clear()
-        report('重み転送実績・送信元参照解放', { context: origins[stage - 1], stage, readBytes, transferBytes: acknowledgedBytes })
-      }
-    }, stage)
+      const started = performance.now()
+      const ready = await command(stage, id, { action: 'begin', target, graph, blobWeights }, [graph])
+      if (ready.bytes !== weights.bytes || ready.route !== 'A' || ready.target !== target || ready.revision !== plan.revision) throw new Error('Blob 供給の受信確認が不正です。')
+      files.clear()
+      report('親 OPFS File の構造化クローン受信確認', { route, stage, target, milliseconds: performance.now() - started,
+        readBytes: 0, referencedBytes: weights.bytes, completed: true })
+    } else {
+      const graphBytes = prepared.byteLength
+      const transferBase = baseBytes + graphBytes
+      const chunkSize = Math.min(chunkLimit, budget.available(transferBase))
+      if (chunkSize < 1) budget.check('外部重み転送', transferBase + 1, origins[stage - 1], stage)
+      await budget.phase('外部重み転送', origins[stage - 1], transferBase + chunkSize, async () => {
+        const graph = prepared!
+        prepared = undefined
+        begun = true
+        const ready = await command(stage, id, { action: 'begin', target, graph }, [graph])
+        if (ready.bytes !== weights.bytes) throw new Error('実行側の外部重み範囲が一致しません。')
+        report('外部重み転送設定', { context: origins[stage - 1], stage, chunkSize, totalBytes: weights.bytes })
+        let readBytes = 0
+        let acknowledgedBytes = 0
+        try {
+          await streamWeights(weights.ranges, chunkSize, signal,
+            async (name, offset, length) => {
+              const buffer = await files.get(name)!.slice(offset, offset + length).arrayBuffer()
+              readBytes += buffer.byteLength
+              return buffer
+            },
+            async (name, offset, buffer) => {
+              const size = buffer.byteLength
+              const ack = await command(stage, id, { action: 'chunk', target, name, offset, buffer }, [buffer])
+              if (ack.name !== name || ack.offset !== offset || ack.bytes !== size || buffer.byteLength !== 0) {
+                throw new Error('外部重みの受信確認が不正です。')
+              }
+              acknowledgedBytes += size
+            })
+          await command(stage, id, { action: 'seal', target })
+        } finally {
+          files.clear()
+          report('重み転送実績・送信元参照解放', { context: origins[stage - 1], stage, readBytes, transferBytes: acknowledgedBytes })
+        }
+      }, stage)
+    }
     const stateStarted = performance.now()
     const reply = await budget.phase('セッション・GPU・推論・解放', origins[stage - 1], inferenceBytes, () =>
       command(stage, id, { action: 'infer', target, packets: job.inputs, backend: job.backend,
@@ -158,9 +196,14 @@ export async function runStagedJob(
       !(job.kind === 'decoder' && job.discardFinalState && output.name.startsWith('present')))) }
   } finally {
     prepared = undefined
-    if (begun && !completed) {
-      await command(stage, id, { action: 'cancel' })
-      report('Memory Sweeper · 一時ストレージ解放確認', { context: origins[stage - 1], stage })
+    files.clear()
+    try {
+      if (begun && !completed) {
+        await command(stage, id, { action: 'cancel' })
+        report('ステージ解放要求の応答確認', { context: origins[stage - 1], stage, route, completed: true })
+      }
+    } finally {
+      await removeSample?.()
     }
   }
 }

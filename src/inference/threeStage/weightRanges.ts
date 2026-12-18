@@ -92,11 +92,10 @@ export function weightPlan(graph: Uint8Array, names: readonly string[]) {
     if (previous?.name === range.name && range.offset <= previous.offset + previous.length) {
       previous.length = Math.max(previous.length, range.offset + range.length - previous.offset)
     } else {
-      range.packedOffset = previous ? previous.packedOffset + previous.length : 0
-      merged.push(range)
+      merged.push({ ...range, packedOffset: previous ? previous.packedOffset + previous.length : 0 })
     }
   }
-  return { ranges: merged, bytes: merged.at(-1)!.packedOffset + merged.at(-1)!.length,
+  return { ranges: merged, initializerRanges: ranges, bytes: merged.at(-1)!.packedOffset + merged.at(-1)!.length,
     largestRead }
 }
 

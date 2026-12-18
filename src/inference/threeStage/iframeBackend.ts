@@ -1,7 +1,7 @@
 import type { TokenCount } from './protocol'
 import { generateDiagnostic, runFixture, verifyIframeCache } from './controller'
 import { checkedPackets, iframeVersion, isEnvelope, stageIds, stageUrl, type ReplyKind, type RequestKind, type StageId } from './iframeProtocol'
-import { runStagedJob, preflightModel, type StageCommand } from './stagedInference'
+import { runStagedJob, preflightModel, type StageCommand, type WeightRoute } from './stagedInference'
 import { MemoryBudget } from './memoryBudget'
 import type { Backend, Reporter } from './protocol'
 import type { Step } from './sequential'
@@ -211,6 +211,7 @@ export class CrossSiteIframeBackend {
   private operation: AbortController | undefined
   private runId = 0
   private staged = false
+  private activeRoute: WeightRoute | undefined
   private stopping: Promise<unknown> | undefined
   private pageHide = () => this.stop()
 
@@ -285,14 +286,25 @@ export class CrossSiteIframeBackend {
     this.state = 'running'
     try {
       const environments = []
-      for (const [index, client] of this.stages.entries()) {
+      for (const client of this.stages) {
         operation.signal.throwIfAborted()
-        const reply = await client.command(++this.runId, { action: 'probe' }, [], report)
-        const value = reply.environment as Record<string, unknown> | undefined
-        if (!value?.secureContext || !value.webgpu || !value.opfs || !value.locks) {
-          throw new Error('Stage ' + (index + 1) + ' の WebGPU、OPFS、Web Locks または Secure Context を利用できません。')
+        let value: Record<string, unknown> | undefined
+        try {
+          const reply = await client.command(++this.runId, { action: 'probe' }, [], report)
+          value = reply.environment as Record<string, unknown> | undefined
+        } catch (error) {
+          operation.signal.throwIfAborted()
+          report('iframe Worker 環境検査失敗', { context: client.origin, error: String(error) })
         }
-        environments.push(value)
+        let crossOriginBlob = false
+        try {
+          const reply = await client.command(++this.runId, { action: 'blob-probe', sample: new File(['abc'], 'probe.bin') }, [], report)
+          crossOriginBlob = reply.crossOriginBlob === true
+        } catch (error) {
+          operation.signal.throwIfAborted()
+          report('別 origin File 供給不可', { context: client.origin, error: String(error) })
+        }
+        environments.push({ worker: false, ...value, messageChannel: true, crossOriginIframe: true, crossOriginBlob })
       }
       return environments
     } finally {
@@ -303,13 +315,14 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async checkCache(report: Reporter, environments: Record<string, unknown>[]) {
+  async checkCache(report: Reporter, environments: Record<string, unknown>[], route: WeightRoute = 'B') {
     if (this.state !== 'ready' || environments.length !== 3) throw new Error('先に iframe の実行環境を確認してください。')
     if (environments.some(value => value.shaderF16 !== true)) throw new Error('実4B に必要な shader-f16 を使えないステージがあります。')
     const operation = this.operation = new AbortController()
     this.state = 'running'
     try {
       const bytes = await verifyIframeCache(operation.signal, report)
+      if (route === 'A') return
       for (const [index, { quota, usage }] of environments.entries()) {
         const required = index === 0 ? Math.max(bytes[0], bytes[1]) : bytes[index + 1]
         const available = typeof quota === 'number' && typeof usage === 'number' ? quota - usage : undefined
@@ -325,7 +338,7 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1) {
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B') {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
@@ -333,6 +346,8 @@ export class CrossSiteIframeBackend {
     const operation = this.operation = new AbortController()
     this.state = 'running'
     this.staged = true
+    this.activeRoute = route
+    report('iframe 実行経路', { route, runtime, completed: true })
     const command = async (stage: number, id: number, fields: StageCommand, transfer: ArrayBuffer[] = []) => {
       if (fields.action !== 'cancel') operation.signal.throwIfAborted()
       try {
@@ -346,7 +361,7 @@ export class CrossSiteIframeBackend {
       }
     }
     const dispatch = (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) =>
-      runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin), budget, operation.signal, report)
+      runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin), budget, operation.signal, report, route)
     try {
       if (prompt === undefined) {
         return await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>
@@ -360,6 +375,7 @@ export class CrossSiteIframeBackend {
     } finally {
       if (this.stopping) await this.stopping
       this.staged = false
+      this.activeRoute = undefined
       if (this.operation === operation) {
         this.operation = undefined
         this.state = 'ready'
@@ -367,12 +383,17 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  stop() {
+  stop(report?: Reporter) {
     if (this.stopping) return this.stopping
     if (!this.staged) { this.release(); return Promise.resolve() }
     this.operation?.abort(stopped())
-    this.stopping = Promise.allSettled(this.stages.map(client =>
-      client.command(++this.runId, { action: 'cancel' }, [], () => {}))).then(results => {
+    const route = this.activeRoute
+    this.stopping = Promise.allSettled(this.stages.map(async (client, index) => {
+      const started = performance.now()
+      await client.command(++this.runId, { action: 'cancel' }, [], report ?? (() => {}))
+      report?.('ステージ停止・解放要求の応答確認', { route, stage: index + 1, context: client.origin,
+        milliseconds: performance.now() - started, completed: true })
+    })).then(results => {
       const failed = results.findIndex(result => result.status === 'rejected')
       const failure = results[failed]
       const error = failure?.status === 'rejected' ? failure.reason : undefined

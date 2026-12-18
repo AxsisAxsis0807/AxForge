@@ -80,7 +80,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
         channel.port1.onmessage = () => resolve(true)
         setTimeout(() => resolve(false), 150)
       })
-      frames[0].postMessage({ version: 1, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
+      frames[0].postMessage({ version: 2, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
       const result = await heard
       channel.port1.close()
       return result
@@ -98,7 +98,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
         channel.port1.onmessage = () => resolve(true)
         setTimeout(() => resolve(false), 150)
       })
-      parent.frames[0].postMessage({ version: 1, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
+      parent.frames[0].postMessage({ version: 2, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
       const result = await heard
       channel.port1.close()
       return result
@@ -114,7 +114,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
         receive?.()
       }
       const send = (kind, requestId, runId = 0, fields = {}, transfer = []) => {
-        channel.port1.postMessage({ version: 1, stage: 1, kind, requestId, runId, ...fields }, transfer)
+        channel.port1.postMessage({ version: 2, stage: 1, kind, requestId, runId, ...fields }, transfer)
       }
       async function waitFor(count) {
         if (messages.length >= count) return
@@ -127,7 +127,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
           }
         })
       }
-      frames[0].postMessage({ version: 1, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
+      frames[0].postMessage({ version: 2, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
       await waitFor(1)
       send('init', 2)
       await waitFor(2)
@@ -233,24 +233,95 @@ async function main() {
     const environment = iframePanel.getByRole('button', { name: /^9a\./ })
     await environment.click()
     const ready = iframePanel.getByText('実行環境確認完了', { exact: true })
-    const denied = iframePanel.getByRole('alert').filter({ hasText: /一時 OPFS.*SecurityError/ })
     if (crossSite) {
       assert.ok(stages.every(stage => stage.fetchSites.has('cross-site')))
       console.log('PASS: browser classified iframe requests as cross-site and stage CSP allowed the trusted parent')
-      await ready.or(denied).waitFor({ timeout: 20_000 })
-      if (await denied.isVisible()) {
-        await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('8')
-        for (const step of [14, 15, 16, 17, 18, 19]) {
-          assert.equal(await iframePanel.getByRole('button', { name: new RegExp('^' + step + '\\.')} ).isDisabled(), true)
-        }
-        console.log('PASS: cross-site OPFS denial is reported and staged weight transfer / real model remain gated')
-        return
-      }
     }
-    await ready.waitFor()
+    await ready.waitFor({ timeout: 45_000 })
     const budget = iframePanel.getByRole('spinbutton', { name: /メモリ予算/ })
+    const route = iframePanel.getByRole('combobox', { name: /外部重みの供給経路/ })
     const supply = iframePanel.getByRole('button', { name: /^14\./ })
     const ranStaged = () => iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ }).waitFor({ timeout: 45_000 })
+    if (crossSite) {
+      await iframePanel.getByText(/Worker 利用可能.*OPFS 利用不可/).first().waitFor()
+      await budget.fill('8')
+      assert.equal(await supply.isDisabled(), true)
+      await route.selectOption('A')
+      const fixture = await page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory()
+        const dir = await root.getDirectoryHandle('axforge-qwen35-4b-onnx-v1', { create: true })
+        const file = await dir.getFileHandle('retained-fixture', { create: true })
+        const writer = await file.createWritable()
+        await writer.write('preserve')
+        await writer.close()
+        window.blobFault = ''
+        const send = MessagePort.prototype.postMessage
+        MessagePort.prototype.postMessage = function (data, ...args) {
+          if (data?.blobWeights && window.blobFault) {
+            if (window.blobFault === 'revision') data.blobWeights.revision = '0'.repeat(40)
+            if (window.blobFault === 'range') data.blobWeights.ranges[0].offset++
+            if (window.blobFault === 'file') data.blobWeights.files[0].size++
+            window.blobFault = ''
+          }
+          return send.call(this, data, ...args)
+        }
+        return (await file.getFile()).name
+      })
+      for (const [fault, expected] of [['revision', /リビジョン/], ['range', /範囲が一致しません/], ['file', /ファイル名または容量/]]) {
+        await page.evaluate(value => { window.blobFault = value }, fault)
+        await supply.click()
+        await iframePanel.getByRole('alert').filter({ hasText: expected }).waitFor()
+      }
+      for (const frame of page.frames().slice(1)) await frame.evaluate(() => {
+        const send = MessagePort.prototype.postMessage
+        MessagePort.prototype.postMessage = function (data, ...args) {
+          if (data?.kind !== 'real-result' || data.route !== 'A') return send.call(this, data, ...args)
+          send.call(this, { ...data, runId: data.runId - 1, bytes: -1 })
+          send.call(this, data, ...args)
+          send.call(this, { ...data, bytes: -1 })
+        }
+      })
+      await supply.click()
+      await ranStaged()
+      await iframePanel.getByRole('button', { name: /^12\./ }).click()
+      const { log } = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()))
+      const reads = log.filter(entry => entry.phase.endsWith('ORT Blob.slice 範囲要求'))
+      assert.deepEqual([...new Set(reads.map(entry => entry.values.stage))], [1, 2, 3])
+      assert.ok(reads.every(entry => entry.values.length > 0 && entry.values.length < Buffer.from(require('../src/inference/threeStage/fixture.json').weights, 'base64').length))
+      for (const stage of [1, 2, 3]) {
+        const streamed = log.filter(entry => entry.phase.endsWith('ORT Blob ストリーム読込実績') && entry.values.stage === stage)
+        const requested = reads.filter(entry => entry.values.stage === stage).reduce((sum, entry) => sum + entry.values.length, 0)
+        assert.equal(streamed.at(-1)?.values.readBytes, requested)
+        assert.ok(streamed.at(-1).values.maxBuffer > 0 && streamed.at(-1).values.maxBuffer <= 1024 * 1024)
+      }
+      assert.equal(log.filter(entry => entry.phase === '親 OPFS File の構造化クローン受信確認' && entry.values.readBytes === 0).length, 3)
+      assert.equal(log.filter(entry => entry.phase === 'Blob 供給参照の解放要求完了').length, 3)
+      assert.equal(log.some(entry => entry.phase.endsWith('一時 OPFS と Writer を解放')), false)
+      assert.equal(await page.evaluate(async name => {
+        const root = await navigator.storage.getDirectory()
+        const dir = await root.getDirectoryHandle('axforge-qwen35-4b-onnx-v1')
+        for await (const key of root.keys()) if (key.startsWith('axforge-blob-fixture-')) return 'leftover'
+        return (await (await dir.getFileHandle(name)).getFile()).text()
+      }, fixture), 'preserve')
+      let workerRequested
+      const pendingWorker = new Promise(resolve => { workerRequested = resolve })
+      await context.route(workerRoute, async route => {
+        await route.fulfill({ contentType: 'text/javascript', body: 'self.onmessage = () => {}' })
+        workerRequested()
+      })
+      await supply.click()
+      await Promise.race([pendingWorker, new Promise((_, reject) => setTimeout(() => reject(new Error('direct Worker did not start')), 20_000))])
+      await stop.click()
+      await iframePanel.getByRole('status').filter({ hasText: '停止・解放済み' }).waitFor()
+      await page.waitForFunction(async () => {
+        const root = await navigator.storage.getDirectory()
+        for await (const key of root.keys()) if (key.startsWith('axforge-blob-fixture-')) return false
+        return navigator.locks.request('axforge-auto-diagnostics-v1', { ifAvailable: true }, lock => !!lock)
+      })
+      assert.equal(page.frames().length, 1)
+      console.log('PASS: cross-site File supply with OPFS denial, JSPI range observations, invalid metadata rejection, output/state equality, cleanup and cache preservation')
+      return
+    }
     assert.equal(await iframePanel.getByRole('button', { name: /^15\./ }).isDisabled(), true)
     assert.equal(await iframePanel.getByRole('button', { name: /^16\./ }).isDisabled(), true)
     assert.equal(await iframePanel.getByRole('button', { name: /^19\./ }).isDisabled(), true)

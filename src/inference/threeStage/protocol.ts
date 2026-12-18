@@ -2,7 +2,7 @@ import type { Packet, Packets } from './tensors'
 export const diagnosticTokenCounts = [1, 2, 4, 8, 16] as const
 export type TokenCount = typeof diagnosticTokenCounts[number]
 export type Backend = 'Asyncify' | 'JSPI'
-type Prepared = { graph: ArrayBuffer; maxRead: number }
+type Prepared = { graph: ArrayBuffer; maxRead: number; files?: File[] }
 export type Job =
   | { kind: 'tokenize'; prompt: string }
   | { kind: 'decode'; ids: number[] }
