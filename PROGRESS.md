@@ -769,3 +769,37 @@ Hugging Face の固定リビジョン API は Cloud CONNECT の HTTP 403。実4B
 目的は、親 OPFS の固定モデルを維持し、埋め込み OPFS が拒否されても小型 ONNX の外部重みを安全に供給できる JSPI 経路を検証すること。
 
 開始時の修正対象は `src/inference/threeStage/` の `stagedInference.ts`（親の供給）、`realStage.ts`・`iframeStage.ts`・`iframeProtocol.ts`（子の通信とトランザクション）、`stagedWeights.ts`・`stage.worker.ts`・`protocol.ts`（Worker 読込）、`iframeBackend.ts`・`IframeDiagnostics.tsx`（機能検査と診断）、`tests/iframe-inference.cjs`（ブラウザー回帰）、この記録。既存の Sequential と一時 OPFS を維持する。
+
+## 実装チェックポイント
+
+実装コミット `bcc8b12344119da86b813213741c589b4b951e32`。開始記録 `3170f0b` と実装を Draft PR #13 へ Push 済み。検証記録を含む最新 HEAD は `git log -1` で確認できる。[Draft PR #13](https://github.com/AxsisAxsis0807/AxForge/pull/13)
+
+- **A — iframe と JSPI の File 直接供給。** 親が固定リビジョンのマニフェスト・サイズ・既存公式ハッシュと外部参照を検査した後、親 OPFS の `getFile()` で参照を取得する。各段の File を専用 MessagePort で構造化クローンし、実行側 iframe が分割済みグラフの SHA-256 と参照表を再計算して照合する。推論 Worker に File を渡し、元のオフセットで JSPI に検証済みテンソル範囲のみを公開する。確立済みポートと版2、ステージ、要求ID、実行ID、対象グラフ、リビジョン、マウント名、OPFS キャッシュ名、サイズと範囲を照合する。親と実行側の File は転送リストに入れず、グラフとテンソルの ArrayBuffer は所有権を移転する。重みの親側全量バッファも、子の一時 OPFS・Writer も作らない。小型テストだけ、親に作る独立した 48 B の OPFS フィクスチャを処理後に削除する。
+- **B — iframe の既存一時 OPFS。** Asyncify の同期範囲リーダーと JSPI の一時 File の範囲リーダーを維持する。実行側 OPFS・Web Locks と選択ランタイムを要し、取得できる場合は空き容量の概算を確認する。**C — Sequential。** 手順8から既存 Worker に戻し、従来どおり親側の範囲読み込みを利用する。既定の B／Asyncify と既存番号を維持。A は手順13aで明示的に選び、厳密な JSPI モードで実行する。実行途中の自動切替や失敗したランタイムの再初期化は行わない。
+- 既存の3ステージはグラフと状態を配送する論理ステージ。親がキャッシュと全体の排他・進行を管理し、別の iframe がグラフを作成・解析し、実行側 iframe の Worker が WASM・GPU・推論を担当する。ステージ URL のホスト名が異なる候補を準備側として優先する。設定された origin 数やホスト名の差だけでは登録可能ドメインの差や物理プロセス分離を判定しない。既存の3接続を再利用し、A は一時書き込み Worker を起動しない。
+- 手順9aは Worker、Secure Context、WebGPU、shader-f16、JSPI／Asyncify の小型セッション、File の構造化クローン、別 origin からの File 受領、Blob 範囲、OPFS、Web Locks、容量見積もり、専用ポートの状態を個別表示する。埋め込み OPFS の `SecurityError` が他の検査を中断する旧挙動を修正した。手順14の小型モデル成功と手順14aの固定キャッシュ検証で実4Bの操作を段階的に有効化する。
+- 読み込み経路、ステージ、要求範囲、ストリームで観測した読込量、処理時間、エラー、解放要求を記録する。正常終了では Tensor・セッション・GPU デバイスを順に解放し Worker を終了する。中断時は Worker 終了要求を待ってトランザクションを閉じ、ポートと iframe を終了する。中断で Worker 内の個別解放 ACK が得られない場合、観測できたのは Worker 終了要求とポート停止の応答まで。物理 RAM・GPU メモリの回収時刻は未計測。キャッシュ原本の更新・削除・再取得を追加していない。
+- 変更ファイルは開始時の一覧に加え `weightRanges.ts`（個別テンソル範囲を保持）、`src/inference/weightProgress.ts`（ストリームの観測バッファ容量）、`tests/iframe-memory.cjs`（ガード回帰）。依存関係・固定4Bリビジョン・q4f16・12/12/8 層は維持した。
+
+## 固定 ORT とブラウザーの根拠
+
+- `npm ls` で Transformers.js `4.3.2` と ORT Web `1.31.0-dev.20260914-8d85527a0` の単一解決を確認。対応コミット `8d85527a010e294a26b274749f74294b2a32cec5` は PR #29477 のマージ `010a8f0792cd6a22ee240bb6ef9d56ea492d0f68` より482コミット先で、差分の遅れは0。Issue #29455 のメモリ測定値は別モデル・別バージョンの参考値。[PR #29477](https://github.com/microsoft/onnxruntime/pull/29477) · [Issue #29455](https://github.com/microsoft/onnxruntime/issues/29455)
+- npm 配布の `lib/wasm/wasm-core-impl.ts`、`wasm-utils-load-file.ts`、`dist/ort.jspi.mjs`、`dist/ort.webgpu.mjs`、`dist/ort-wasm-simd-threaded.{jspi,asyncify}.mjs` と、対応コミットの `external_data_loader.cc` を照合。JSPI は File を含む Blob を直接マウントし、`slice(offset, offset + length).stream()` を読み、最大要求範囲に合わせた再利用領域へコピーする。BYOB 用チャンクは1 MiB。BYOB が使えなければ通常 reader を使う。WASM 宛ては `HEAPU8.set`、GPU 宛ては external-buffer upload コールバックを使う。配布 WebGPU 実装の upload は `queue.writeBuffer` を呼ぶ。セッション作成の `finally` でマウントを解除し、JSPI の glue はマウント表と読み込み用参照を削除する。ブラウザーテストでは WebGPU の小型数値結果と範囲を観測。ドライバー内の転送量・物理メモリは未計測。[固定コミットのローダー](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/framework/external_data_loader.cc)
+- Asyncify の Blob は `loadFile()` → `Blob.arrayBuffer()` で全量展開される。Uint8Array は `loadFile()` が同じ参照を返し、WASM の同期経路が `subarray(offset, end)` を呼ぶ。B・C はこの呼び出しを既存の同期 OPFS 範囲リーダーで処理する。A・B のカスタム Blob は `arrayBuffer()`・`bytes()`・`text()`・全体 `stream()` を明示的に拒否する。既存の `optimization.disable_specified_optimizers=ConstantFolding` を同じ stage Worker のセッションに指定。固定 ORT に渡るオプションを確認し、実4B内部の各最適化パスの不実行は未観測。
+- Transformers.js の `src/utils/model-loader.js`／`src/models/session.js` は標準設定で外部重みの取得結果を `Promise.all` し、直接データが与えられた場合は利用する。A の分割セッションは固定 ORT を直接作る。既存トークナイザーと通常実行経路を維持した。
+- Chromium 156.0.8078.79 の同タグの `WriteFile`／`AttachBlob` は File のメタデータと BlobDataHandle を格納し、Mojo の読み取り側は Blob ハンドルを復元する。Blob リモートは別の Mojo パイプでクローンされる。観測した JS 経路に重み本体のメッセージ用 ArrayBuffer 化はなかった。OS 内部の複製、別プロセスの物理ページ共有、Safari のクローン実装は未確認。[Chromium serializer](https://github.com/chromium/chromium/blob/156.0.8078.79/third_party/blink/renderer/bindings/core/v8/serialization/v8_script_value_serializer.cc) · [Chromium Blob data](https://github.com/chromium/chromium/blob/156.0.8078.79/third_party/blink/renderer/platform/blob/blob_data.cc)
+
+## 検証と引き継ぎ
+
+| 必須項目 | 結果 |
+| --- | --- |
+| 1〜6、17〜18 | Chromium 156／SwiftShader で親 `127.0.0.1`、子 `localhost` と `[::1]` の試験。各 iframe リクエストを Chromium が `Sec-Fetch-Site: cross-site` と判定。埋め込み OPFS の拒否を検出した状態で A が動作。48 B の OPFS File のうち各段が要求した16 Bだけを ORT の Blob ストリームで観測し、要求長と読込量が一致。BYOB に渡るバッファを含む観測上限は1 MiB。小型の分割前後で出力 `8,11,14,17` と継続状態がバイト一致。 |
+| 7〜12、16 | 不正範囲・異なるリビジョン・異なる容量の拒否、古い／重複の Blob ACK からの隔離、セッション正常終了、Worker 応答停止中の明示停止、iframe／ポート／親の診断ロックと小型一時ファイルの後処理、模擬既存キャッシュファイル保持を検証。単体で範囲外 slice と全量 API の拒否を確認。 |
+| 13〜15 | `tests/three-stage-core.cjs` と `tests/three-stage.cjs` で既存 Sequential、WASM／WebGPU／JSPI、小型の解放と中断。 `tests/iframe-inference.cjs` の同一サイト試験で一時 OPFS の Asyncify／JSPI、予算拒否、ACK 背圧、数値・状態、エラーと停止時の一時領域削除を確認。 |
+| 18 の追加範囲 | `tests/iframe-memory.cjs` で固定レシピを使う模擬ランナーの KV／Linear Attention 状態、位置、最終状態の省略を 2/4/8/16 ステップで確認。実4Bの状態継続は未検証。 |
+| 19〜20 | `npm run typecheck`、Pages 用および相対パス用 Production Build、`tests/iframe-deployment.cjs`、`git diff --check` に合格。既存の Vite チャンク警告あり。 |
+
+- `tests/cache-recovery.cjs` と `tests/cache-recovery-ui.cjs` に合格。小型の模擬 HTTP と実 OPFS を使用し、範囲再開、整合性検査、停止・復旧、既存ファイル保持を確認。
+- 同一サイト回帰の並列実行時に末尾の Sequential 復帰待ちで30秒のタイムアウトが1回発生。同じ候補を単独で再実行し、Sequential 復帰とリロード時の記録も合格した。タイムアウト原因は未確定。
+
+次回は承認済みの静的ホストと iPhone Safari 実機で、手順9a・13a・14を先に実行し、同じ小型モデルのログを保存する。実4B 推論、iPhone Safari、公開環境の動作、物理 RAM の分散と回収、Safari のプロセス割り当ては未検証。今回の試験は作業用ブラウザーの小型フィクスチャで行い、実デバイスの既存キャッシュにはアクセスしていない。アカウント・サービス登録・課金・モデルの再取得は行っていない。高度な Memory Governor／Sweeper、長時間4B、Chunked Prefill と長文、状態・セッション常駐、GPU Pipeline Cache、適応制御、最終監査、チャット・自律開発統合は後続回に引き継ぐ。
