@@ -1,5 +1,6 @@
 import MemoryDiagnostics from './MemoryDiagnostics'
 import { MemoryBudget } from './memoryBudget'
+import { checkTrialPrefix, fixedTrialPrompt } from './trial'
 import { partitionLoad } from './partitionLoad'
 import IframeDiagnostics from './IframeDiagnostics'
 import CacheRecoveryPanel from '../CacheRecoveryPanel'
@@ -36,8 +37,9 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   const [journal, setJournal] = useState<Journal>()
   const [fixturePass, setFixturePass] = useState<Backend>()
   const [verified, setVerified] = useState(false)
-  const [onePass, setOnePass] = useState<{ backend: Backend; prompt: string }>()
-  const [prompt, setPrompt] = useState('1 + 1 の答えを数字だけで答えてください。')
+  const [onePass, setOnePass] = useState<{ backend: Backend; prompt: string; ids: number[] }>()
+  const [prompt, setPrompt] = useState(fixedTrialPrompt)
+  const [firstTrial, setFirstTrial] = useState(false)
   const [confirmed, setConfirmed] = useState(false)
   const [copyText, setCopyText] = useState('')
   const [copyStatus, setCopyStatus] = useState('')
@@ -86,6 +88,9 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
         localStorage.setItem(journalKey, JSON.stringify(value))
       } catch {
         setCopyStatus('永続診断ログの保存に失敗しました。現在の結果はコピーできます。')
+        if (!persisted && (check === 'real-one' || check === 'real-two') && value.outcome === 'running') {
+          throw new Error('開始前の診断記録を保存できません。実4Bを保留します。')
+        }
       }
       persisted = true
       setJournal(value)
@@ -107,12 +112,17 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       const budget = budgetSet ? new MemoryBudget(budgetBytes, report, reserveBytes) : undefined
       if (check === 'fixture') result = await runFixture(backend, abort.signal, report, undefined, budget)
       else if (check === 'verify') result = await verifyCachedGraphs(abort.signal, report)
-      else result = await generateDiagnostic(prompt, check === 'real-one' ? 1 : 2, backend, abort.signal, report, undefined, budget)
+      else {
+        const generated = await generateDiagnostic(prompt, check === 'real-one' ? 1 : 2, backend, abort.signal, report, undefined, budget,
+          check === 'real-two' ? onePass?.ids : undefined)
+        if (check === 'real-two') checkTrialPrefix(generated.ids, onePass?.ids)
+        else { setOnePass({ backend, prompt, ids: generated.ids }); setFirstTrial(true) }
+        result = generated
+      }
       value = { ...value, outcome: 'success', result, finished: Date.now() }
       save()
       if (check === 'fixture') setFixturePass(backend)
       if (check === 'verify') setVerified(true)
-      if (check === 'real-one') setOnePass({ backend, prompt })
     } catch (error) {
       value = { ...value, outcome: abort.signal.aborted ? 'cancelled' : 'failed', error: String(error), finished: Date.now() }
       if (persisted) save()
@@ -181,7 +191,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       }} />
     </label>
     <label className="grid gap-1">実 4B テスト文章
-      <textarea rows={3} disabled={blocked} value={prompt} onChange={e => { setPrompt(e.target.value); setConfirmed(false); setOnePass(undefined) }} />
+      <textarea rows={3} readOnly={!firstTrial} disabled={blocked} value={prompt} onChange={e => { setPrompt(e.target.value); setConfirmed(false); setOnePass(undefined) }} />
     </label>
     <label className="flex gap-2 items-center">
       <input type="checkbox" disabled={blocked} checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />

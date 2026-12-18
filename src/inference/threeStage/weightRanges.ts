@@ -3,7 +3,7 @@ export const chunkLimit = 1024 * 1024
 export const scratchDirectory = 'axforge-iframe-stage-temporary-v1'
 
 type Field = { id: number; number?: number; bytes?: Uint8Array }
-function* fields(bytes: Uint8Array): Generator<Field> {
+export function* fields(bytes: Uint8Array): Generator<Field> {
   let cursor = 0
   function varint() {
     let value = 0

@@ -1,4 +1,5 @@
 import { cachedFile, readManifest } from '../storage'
+import { compareSites } from './trial'
 import { fixture } from './fixture'
 import { checkedPackets } from './iframeProtocol'
 import { bufferBytes, MemoryBudget, streamWeights, type WorkerBudget } from './memoryBudget'
@@ -34,7 +35,7 @@ export async function runStagedJob(
   const target = job.kind === 'embedding' ? 0 : job.kind === 'decoder' ? job.stage : -job.stage
   const stage = Math.abs(target) || 1
   const executionOrigin = origins[stage - 1]
-  const preparation = (origins.findIndex(origin => new URL(origin).hostname !== new URL(executionOrigin).hostname) + 1) ||
+  const preparation = (origins.findIndex(origin => compareSites(new URL(origin), new URL(executionOrigin)) === 'distinct') + 1) ||
     origins.findIndex(origin => origin !== executionOrigin) + 1
   const spec = graphSpec(target)
   const feeds = bufferBytes(transferList(job.inputs))

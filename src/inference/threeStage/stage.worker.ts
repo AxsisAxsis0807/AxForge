@@ -1,8 +1,10 @@
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
+import { buildIdentity } from './buildIdentity'
 import type * as Ort from 'onnxruntime-web/webgpu'
 import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions, inventoryCacheFiles } from '../storage'
 import { openDirectWeights, openStagedWeights } from './stagedWeights'
+import { graphIntegrity } from './integrity'
 import { ResourceScope } from './resourceScope'
 import { initialWasmBytes, MemoryBudget } from './memoryBudget'
 import { uniqueWeightBytes, weightPlan, type WeightRange } from './weightRanges'
@@ -158,7 +160,18 @@ async function run(job: Job, report: Reporter): Promise<Result> {
   if (job.kind === 'tokenize' || job.kind === 'decode') return tokenize(job, report)
   if (job.kind === 'verify') {
     const saved = await manifest(report)
+    if (job.strict) {
+      for (const path of new Set([...pinnedCacheFiles, ...Object.keys(saved.files)])) {
+        if (!Object.hasOwn(saved.files, path) || !Object.hasOwn(saved.digests ?? {}, path)) {
+          throw new Error('固定キャッシュに必要なファイルまたは公式ハッシュの記録がありません: ' + path)
+        }
+      }
+    }
+    const verifyStarted = performance.now()
+    report('固定キャッシュ検証開始')
     await verifyManifest(saved, (path, checked, total) => report('キャッシュ検査', { path, checked, total }))
+    report('固定キャッシュ検証完了', { completed: true, milliseconds: performance.now() - verifyStarted,
+      files: Object.keys(saved.files).length, officialDigestsRequired: !!job.strict })
     const source = await graphFile(plan.source_graph, 2 * 1024 * 1024)
     const hashes: string[] = []
     const stageBytes: number[] = []
@@ -175,9 +188,11 @@ async function run(job: Job, report: Reporter): Promise<Result> {
         stage: stageBytes.length === 3 ? 0 : stageBytes.length + 1, completed: true })
       return { bytes, ranges }
     }
+    const integrity = job.strict ? graphIntegrity(source, plan.stages, plan.original_outputs) : undefined
     for (const stage of plan.stages) {
       const graph = await reconstruct(source, stage)
-      hashes.push(await hash(graph))
+      integrity?.part(graph, stage)
+      hashes.push(stage.sha256)
       if (job.exactRanges) {
         const checked = checkRanges(graph, stage.external_locations)
         stageBytes.push(checked.bytes)
@@ -185,6 +200,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
       }
       report('分割グラフ検証済み', { stage: stage.stage, bytes: graph.byteLength, hash: hashes.at(-1) })
     }
+    if (integrity) report('固定グラフ構造照合完了', { ...integrity.finish(), completed: true })
     const embed = await graphFile(embedding.graph, 2 * 1024 * 1024)
     if (await hash(embed) !== embedding.hash) throw new Error('埋め込みグラフの SHA-256 が一致しません。')
     if (job.exactRanges) {
@@ -256,13 +272,15 @@ async function run(job: Job, report: Reporter): Promise<Result> {
   const interval = setInterval(() => { trace.observeMemory(); trace.flush(); tracker?.flush() }, 1000)
   try {
     const wasmStarted = performance.now()
-    report('WASM 初期化', { requested: job.backend })
+    report('ORT 構成開始', { requested: job.backend })
     const runtime = await ort.initializeOrt(job.backend === 'JSPI', job.backend === 'JSPI')
-    report('WASM 初期化完了', { backend: runtime.backend, completed: true, milliseconds: performance.now() - wasmStarted })
+    report('ORT 構成完了', { backend: runtime.backend, completed: true, milliseconds: performance.now() - wasmStarted,
+      wasmMayInitializeDuringSession: runtime.backend === 'Asyncify' })
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
     if (!adapter || (!isFixture && !adapter.features.has('shader-f16'))) throw new Error('必要な WebGPU / shader-f16 が利用できません。')
     report('WebGPU 利用確認', { completed: true, shaderF16: adapter.features.has('shader-f16') })
     const gpuStarted = performance.now()
+    report('GPUDevice 取得開始')
     const device = await adapter.requestDevice({
       requiredFeatures: isFixture ? [] : ['shader-f16'],
       requiredLimits: {
@@ -300,6 +318,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
       maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
       maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage })
     report('GPU デバイス初期化完了', { completed: true, milliseconds: performance.now() - gpuStarted })
+    report('外部重み参照準備開始')
     let externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>
     if (prepared) {
       const plan = weightPlan(graph, paths)
@@ -331,6 +350,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
       const opened = weights
       resources.own(opened, '外部重み参照', () => opened.close())
     }
+    report('外部重み参照準備完了', { completed: true })
     checkCapacity(0, 0)
     report('セッション作成開始', { referenceBytes: stage?.external_reference_bytes, backend: runtime.backend,
       disabledOptimizers: 'ConstantFolding' })
@@ -418,3 +438,5 @@ worker.onmessage = async ({ data }: MessageEvent<Request>) => {
     worker.postMessage({ id, error: String(error) } satisfies WorkerMessage)
   }
 }
+
+worker.postMessage({ identity: buildIdentity } satisfies WorkerMessage)

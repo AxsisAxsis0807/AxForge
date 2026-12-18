@@ -1,0 +1,93 @@
+import type { Stage, TensorSpec } from './recipe'
+import { validatePacket, type Packets } from './tensors'
+import { fields } from './weightRanges'
+
+const names = new TextDecoder('utf-8', { fatal: true })
+const equalBytes = (left: Uint8Array, right: Uint8Array | undefined) =>
+  left.byteLength === right?.byteLength && left.every((byte, index) => byte === right[index])
+
+function graphFields(model: Uint8Array, tag: number) {
+  const graphs = [...fields(model)].filter(field => field.id === 7 && field.bytes)
+  if (graphs.length !== 1) throw new Error('ONNX のグラフ構造が不正です。')
+  return [...fields(graphs[0].bytes!)].flatMap(field => field.id === tag && field.bytes ? [field.bytes] : [])
+}
+
+function messageField(message: Uint8Array, tag: number) {
+  const field = [...fields(message)].find(field => field.id === tag)?.bytes
+  if (!field) throw new Error('ONNX に必要な型または名前がありません。')
+  return field
+}
+
+function checkBoundary(model: Uint8Array, tag: number, specs: TensorSpec[]) {
+  const values = graphFields(model, tag)
+  if (values.length !== specs.length) throw new Error('分割グラフの境界 Tensor 数が不一致です。')
+  for (const [index, value] of values.entries()) {
+    const spec = specs[index]
+    const name = names.decode(messageField(value, 1))
+    const type = messageField(messageField(value, 2), 1)
+    const elem = [...fields(type)].find(field => field.id === 1)?.number
+    const shape = [...fields(messageField(type, 2))].map(dimension => {
+      if (dimension.id !== 1 || !dimension.bytes) throw new Error('ONNX shape が不正です。')
+      const declared = [...fields(dimension.bytes)].find(field => field.id === 1 || field.id === 2)
+      return declared?.id === 2 ? names.decode(declared.bytes) : declared?.number ?? null
+    })
+    if (name !== spec.name || elem !== spec.elem_type || shape.length !== spec.shape.length ||
+        shape.some((axis, i) => axis !== spec.shape[i])) throw new Error('固定境界 Tensor が不一致です: ' + spec.name)
+  }
+}
+
+/** Checks one reconstructed part at a time, with only graph-sized views. */
+export function graphIntegrity(source: Uint8Array, staged: readonly Stage[], originalOutputs: readonly string[]) {
+  const nodes = graphFields(source, 1)
+  const weights = new Map(graphFields(source, 5).map(value => [names.decode(messageField(value, 8)), value]))
+  const inputNames = new Set(graphFields(source, 11).map(value => names.decode(messageField(value, 1))))
+  const outputNames = graphFields(source, 12).map(value => names.decode(messageField(value, 1)))
+  if (outputNames.length !== originalOutputs.length || outputNames.some(name => !originalOutputs.includes(name))) {
+    throw new Error('元グラフの出力一覧が不一致です。')
+  }
+  const available = new Set(inputNames)
+  const outputs = new Set<string>()
+  let cursor = 0
+  return {
+    part(graph: Uint8Array, stage: Stage) {
+      if (stage !== staged.find(part => part.stage === stage.stage)) throw new Error('未登録の分割グラフです。')
+      const partNodes = graphFields(graph, 1)
+      if (stage.node_start !== cursor || partNodes.length !== stage.node_count ||
+          partNodes.some((node, index) => !equalBytes(node, nodes[cursor + index]))) {
+        throw new Error('分割グラフの演算または接続が不一致です。')
+      }
+      for (const value of graphFields(graph, 5)) {
+        const name = names.decode(messageField(value, 8))
+        if (!equalBytes(value, weights.get(name))) throw new Error('分割グラフの初期化子が不一致です: ' + name)
+      }
+      checkBoundary(graph, 11, stage.inputs)
+      checkBoundary(graph, 12, stage.outputs)
+      for (const input of stage.inputs) if (!available.has(input.name)) throw new Error('分割グラフに供給元のない入力があります。')
+      for (const output of stage.outputs) {
+        available.add(output.name)
+        if (output.original_output) outputs.add(output.name)
+      }
+      cursor += partNodes.length
+    },
+    finish() {
+      if (cursor !== nodes.length || outputs.size !== outputNames.length || outputNames.some(name => !outputs.has(name))) {
+        throw new Error('分割グラフの演算または最終出力が不足しています。')
+      }
+      return { nodes: cursor, originalOutputs: outputs.size }
+    },
+  }
+}
+
+export function checkedModelTensors(packets: Packets, specs: TensorSpec[], sequence: number, total: number) {
+  const symbols: Record<string, number> = {
+    batch_size: 1, sequence_length: sequence, total_token_count: sequence,
+    total_sequence_length: total, past_sequence_length: total - sequence, num_logits_to_keep: 1,
+  }
+  if (Object.keys(packets).length !== specs.length) throw new Error('固定モデルの Tensor 数が不一致です。')
+  for (const spec of specs) {
+    const packet = validatePacket(packets[spec.name], spec)
+    if (spec.shape.some((axis, index) => packet.dims[index] !== (typeof axis === 'number' ? axis : symbols[axis ?? '']))) {
+      throw new Error('固定 Tensor の実行時 shape が不一致です: ' + spec.name)
+    }
+  }
+}

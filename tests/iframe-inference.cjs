@@ -118,7 +118,23 @@ async function checkProtocol(context, origin, wrongOrigin) {
     }, origin)
     assert.equal(oldVersion, false)
 
-    const result = await page.evaluate(async origin => {
+    const identity = JSON.parse(await readFile(resolve(dist, 'axforge-build.json'), 'utf8'))
+    for (const key of ['build', 'revision', 'graphs', 'routes']) {
+      const result = await page.evaluate(async ({ origin, identity, key }) => {
+        const channel = new MessageChannel()
+        const reply = new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('missing mismatched identity response')), 3000)
+          channel.port1.onmessage = ({ data }) => { clearTimeout(timeout); resolve(data) }
+        })
+        frames[0].postMessage({ version: 3, stage: 1, kind: 'connect', requestId: 1, runId: 0,
+          identity: { ...identity, [key]: 'stale' } }, origin, [channel.port2])
+        try { return await reply } finally { channel.port1.close() }
+      }, { origin, identity, key })
+      assert.equal(result.kind, 'error')
+      assert.ok(result.error.includes('(' + key + ')'))
+    }
+
+    const result = await page.evaluate(async ({ origin, identity }) => {
       const channel = new MessageChannel()
       const messages = []
       let receive
@@ -140,7 +156,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
           }
         })
       }
-      frames[0].postMessage({ version: 3, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
+      frames[0].postMessage({ version: 3, stage: 1, kind: 'connect', requestId: 1, runId: 0, identity }, origin, [channel.port2])
       await waitFor(1)
       send('init', 2)
       await waitFor(2)
@@ -160,7 +176,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
       await new Promise(resolve => setTimeout(resolve, 150))
       channel.port1.close()
       return { messages, detached: x.byteLength === 0 && state.byteLength === 0 }
-    }, origin)
+    }, { origin, identity: JSON.parse(await readFile(resolve(dist, 'axforge-build.json'), 'utf8')) })
     assert.deepEqual(result, {
       messages: [['connected', 1, 0], ['ready', 2, 0], ['error', 3, 1], ['result', 5, 2]],
       detached: true,
@@ -329,6 +345,9 @@ async function main() {
       })
       await supply.click()
       await Promise.race([pendingWorker, new Promise((_, reject) => setTimeout(() => reject(new Error('direct Worker did not start')), 20_000).unref())])
+      const savedBeforeStop = await page.evaluate(() => JSON.parse(localStorage.getItem('axforge-cross-site-diagnostics-v3')))
+      assert.equal(savedBeforeStop.outcome, 'running')
+      assert.ok(savedBeforeStop.checkpoints.some(entry => entry.phase === 'セッション・GPU・推論・解放 開始'))
       await stop.click()
       await iframePanel.getByRole('status').filter({ hasText: '停止・解放済み' }).waitFor()
       await page.waitForFunction(async () => {

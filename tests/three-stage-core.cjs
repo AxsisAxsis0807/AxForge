@@ -14,7 +14,7 @@ registerHooks({
     return next(specifier, context)
   },
   load(url, context, next) {
-    if (url.endsWith('/qwenRecipe.json')) return {format:'module',source:'export default '+fs.readFileSync(fileURLToPath(url),'utf8'),shortCircuit:true}
+    if (url.endsWith('/identityData.json') || url.endsWith('/qwenRecipe.json')) return {format:'module',source:'export default '+fs.readFileSync(fileURLToPath(url),'utf8'),shortCircuit:true}
     return next(url, context)
   },
 })

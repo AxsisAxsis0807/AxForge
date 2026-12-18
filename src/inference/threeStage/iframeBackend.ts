@@ -1,3 +1,5 @@
+import { buildIdentity, checkBuildIdentity } from './buildIdentity'
+import { checkTrialPrefix, checkTrialStart, deploymentSites } from './trial'
 import { preflightModel } from './partitionLoad'
 import type { TokenCount } from './protocol'
 import { generateDiagnostic, runFixture, verifyIframeCache, withDiagnosticLock } from './controller'
@@ -15,6 +17,8 @@ export type StageStatus = {
   state: StageState
   milliseconds?: number
   heartbeatMs?: number
+  build?: string
+  protocol?: number
   timing?: '接続・初期化' | '実行往復'
   error?: string
 }
@@ -112,7 +116,7 @@ class IframeStage {
 
     const started = performance.now()
     try {
-      await this.exchange('connect', 'connected', 0, undefined, [], request => {
+      const connected = await this.exchange('connect', 'connected', 0, undefined, [], request => {
         frame.onload = () => {
           // Only this WindowProxy at the configured origin can receive the port.
           // The ACK comes back on that exclusive port, never on the global listener.
@@ -125,7 +129,8 @@ class IframeStage {
         }
         frame.onerror = () => this.options.onFailure(this.options.stage, new Error('iframe を読み込めません。'))
         document.body.appendChild(frame)
-      })
+      }, { identity: buildIdentity })
+      checkBuildIdentity(connected.identity)
     } finally {
       // If delivery never happened, this endpoint still belongs to the parent.
       channel.port2.close()
@@ -134,7 +139,7 @@ class IframeStage {
     this.update({ state: '初期化中' })
     await this.exchange('init', 'ready', 0)
     if (!this.port) throw stopped()
-    this.update({ state: '待機中', timing: '接続・初期化', milliseconds: performance.now() - started })
+    this.update({ state: '待機中', build: buildIdentity.build, protocol: iframeVersion, timing: '接続・初期化', milliseconds: performance.now() - started })
     this.scheduleHeartbeat()
   }
 
@@ -212,6 +217,10 @@ export class CrossSiteIframeBackend {
   private operation: AbortController | undefined
   private runId = 0
   private staged = false
+  private smallCheck: string | undefined
+  private cacheCheck: WeightRoute | undefined
+  private initialPassed = false
+  private trial: { key: string; ids: number[] } | undefined
   private activeRoute: WeightRoute | undefined
   private stopping: Promise<unknown> | undefined
   private pageHide = () => this.stop()
@@ -283,6 +292,9 @@ export class CrossSiteIframeBackend {
 
   async checkEnvironment(report: Reporter) {
     if (this.state !== 'ready') throw new Error('3 ステージに接続してください。')
+    this.smallCheck = undefined
+    this.cacheCheck = undefined
+    this.trial = undefined
     const operation = this.operation = new AbortController()
     this.state = 'running'
     try {
@@ -320,12 +332,15 @@ export class CrossSiteIframeBackend {
 
   async checkCache(report: Reporter, environments: Record<string, unknown>[], route: WeightRoute = 'B') {
     if (this.state !== 'ready' || environments.length !== 3) throw new Error('先に iframe の実行環境を確認してください。')
+    this.cacheCheck = undefined
+    this.trial = undefined
+    if (!this.smallCheck) throw new Error('先に手順14で小型モデルを検証してください。')
     if (environments.some(value => value.shaderF16 !== true)) throw new Error('実4B に必要な shader-f16 を使えないステージがあります。')
     const operation = this.operation = new AbortController()
     this.state = 'running'
     try {
       const bytes = await verifyIframeCache(operation.signal, report)
-      if (route === 'A') return
+      if (route === 'A') { this.cacheCheck = route; return }
       for (const [index, { quota, usage }] of environments.entries()) {
         const required = index === 0 ? Math.max(bytes[0], bytes[1]) : bytes[index + 1]
         const available = typeof quota === 'number' && typeof usage === 'number' ? quota - usage : undefined
@@ -333,6 +348,7 @@ export class CrossSiteIframeBackend {
           requiredBytes: required, availableBytes: available, estimated: true })
         if (available !== undefined && available < required) throw new Error('Stage ' + (index + 1) + ' の一時 OPFS 容量の見積もりが不足しています。')
       }
+      this.cacheCheck = route
     } finally {
       if (this.operation === operation) {
         this.operation = undefined
@@ -341,10 +357,24 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0) {
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false) {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
+    const settings = JSON.stringify([route, runtime, limit, reserve])
+    const trialKey = JSON.stringify([settings, prompt])
+    const prefix = this.trial?.key === trialKey ? this.trial.ids : undefined
+    if (prompt !== undefined) {
+      if (this.smallCheck !== settings || this.cacheCheck !== route) throw new Error('同じ設定で手順14と14aを完了してください。')
+      const sites = deploymentSites(new URL(location.href), clients.map(client => new URL(client.origin)))
+      if (sites === 'same' || (sites === 'unknown' && !sitesConfirmed)) throw new Error('親・準備側・実行側の別サイト構成を確認してください。')
+      checkTrialStart(count, prompt, prefix, this.initialPassed)
+      this.trial = prefix && count > 1 ? { key: trialKey, ids: prefix.slice(0, count / 2) } : undefined
+    } else {
+      this.smallCheck = undefined
+      this.cacheCheck = undefined
+      this.trial = undefined
+    }
     const budget = new MemoryBudget(limit, report, reserve)
     const operation = this.operation = new AbortController()
     this.state = 'running'
@@ -367,13 +397,20 @@ export class CrossSiteIframeBackend {
       runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin), budget, operation.signal, report, route)
     try {
       if (prompt === undefined) {
-        return await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>
+        const result = await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>
             dispatch({ kind: 'fixture', stage: step.stage, inputs, backend: runtime }, transfer, retained).then(result => result.packets!), budget)
+        this.smallCheck = settings
+        return result
       }
-      return await generateDiagnostic(prompt, count, runtime, operation.signal, report, {
+      const result = await generateDiagnostic(prompt, count, runtime, operation.signal, report, {
         preflight: (inputTokens, requested) => preflightModel(budget, inputTokens, requested, runtime),
         run: dispatch,
-      }, budget)
+      }, budget, prefix)
+      checkTrialPrefix(result.ids, prefix)
+      this.trial = { key: trialKey, ids: result.ids }
+      this.initialPassed = true
+      report('実4B段階のトークン照合完了', { completed: true, count, comparedTokens: Math.min(count, prefix?.length ?? 0) })
+      return result
     } finally {
       if (this.stopping) await this.stopping
       this.staged = false
@@ -406,6 +443,10 @@ export class CrossSiteIframeBackend {
   }
 
   private release(failedStage?: StageId, error?: unknown) {
+    this.smallCheck = undefined
+    this.cacheCheck = undefined
+    this.trial = undefined
+    this.initialPassed = false
     window.removeEventListener('pagehide', this.pageHide)
     const reason = error instanceof Error ? error : stopped()
     this.operation?.abort(reason)

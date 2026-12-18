@@ -9,7 +9,7 @@ registerHooks({
       return { format: 'module-typescript', source: readFileSync(fileURLToPath(url), 'utf8')
         .replaceAll('import.meta.env.', 'process.env.'), shortCircuit: true }
     }
-    if (url.endsWith('/qwenRecipe.json') || url.endsWith('/fixture.json')) {
+    if (url.endsWith('/identityData.json') || url.endsWith('/qwenRecipe.json') || url.endsWith('/fixture.json')) {
       return { format: 'module', source: 'export default ' + readFileSync(fileURLToPath(url), 'utf8'), shortCircuit: true }
     }
     return next(url, context)
@@ -27,6 +27,31 @@ async function main() {
   const { MemoryBudget, bufferBytes, streamWeights } = await import('../src/inference/threeStage/memoryBudget.ts')
   const { packedPosition, weightPlan } = await import('../src/inference/threeStage/weightRanges.ts')
   const { default: fixture } = await import('../src/inference/threeStage/fixture.json')
+  const { graphIntegrity, checkedModelTensors } = await import('../src/inference/threeStage/integrity.ts')
+  const { checkTrialPrefix, checkTrialStart, deploymentSites, fixedTrialPrompt } = await import('../src/inference/threeStage/trial.ts')
+  const full = Buffer.from(fixture.full, 'base64')
+  const outputNames = fixture.stages.flatMap(stage => stage.outputs.filter(spec => spec.original_output).map(spec => spec.name))
+  const inspect = graphIntegrity(full, fixture.stages, outputNames)
+  for (const stage of fixture.stages) inspect.part(Buffer.from(stage.graph, 'base64'), stage)
+  assert.equal(inspect.finish().nodes, fixture.stages.reduce((total, stage) => total + stage.node_count, 0))
+  const changed = Buffer.from(fixture.stages[0].graph, 'base64')
+  const operator = changed.indexOf('Add')
+  assert.ok(operator >= 0)
+  changed[operator] = 83
+  assert.throws(() => graphIntegrity(full, fixture.stages, outputNames).part(changed, fixture.stages[0]), /演算または接続/)
+  const incomplete = graphIntegrity(full, fixture.stages, outputNames)
+  assert.throws(() => incomplete.finish(), /不足/)
+  assert.throws(() => checkedModelTensors({ x: { type: 'float32', dims: [2], buffer: new ArrayBuffer(8) } },
+    [{ name: 'x', elem_type: 1, shape: ['sequence_length'] }], 1, 1), /shape/)
+  assert.throws(() => checkTrialStart(2, fixedTrialPrompt), /直前/)
+  assert.doesNotThrow(() => checkTrialStart(2, fixedTrialPrompt, [8]))
+  assert.throws(() => checkTrialStart(1, 'long prompt'), /固定入力/)
+  assert.throws(() => checkTrialPrefix([9, 11], [8]), /先頭/)
+  const parent = new URL('https://owner.github.io/AxForge/')
+  assert.equal(deploymentSites(parent, ['https://a.github.io/', 'https://b.github.io/'].map(url => new URL(url))), 'distinct')
+  assert.equal(deploymentSites(parent, [new URL('https://owner.github.io/other'), new URL('https://b.github.io/')]), 'same')
+  assert.equal(deploymentSites(parent, [new URL('https://a.example.org'), new URL('https://b.example.org')]), 'unknown')
+  console.log('PASS: graph operations/initializers/boundaries, corrupt node rejection, symbolic shape, sites and staged token prerequisites')
   const graph = Buffer.from(fixture.stages[0].graph, 'base64')
   const { ranges, bytes } = weightPlan(graph, ['weights.bin'])
   assert.ok(bytes > 0)

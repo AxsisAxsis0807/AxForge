@@ -12,10 +12,10 @@ export type Job =
   | { kind: 'fixture'; graph: string; weights: string; inputs: Packets; backend: Backend; prepared?: Prepared; governor?: WorkerBudget }
   | { kind: 'probe' }
   | { kind: 'runtime-probe'; backend: Backend }
-  | { kind: 'verify'; exactRanges?: boolean }
+  | { kind: 'verify'; exactRanges?: boolean; strict?: boolean }
 export type Result = { packets?: Packets; ids?: number[]; text?: string; hashes?: string[]; stageBytes?: number[]; environment?: Record<string, unknown> }
 export type JournalEvent = { phase: string; at: number; values?: Record<string, unknown> }
-export type WorkerMessage = { id: string; event: JournalEvent } | { id: string; result: Result } | { id: string; error: string }
+export type WorkerMessage = { identity: unknown } | { id: string; event: JournalEvent } | { id: string; result: Result } | { id: string; error: string }
 export type Request = { id: string; job: Job }
 export type Reporter = (phase: string, values?: Record<string, unknown>) => void
 export function getPacket(result: Result, name: string): Packet {

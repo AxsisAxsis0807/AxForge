@@ -132,9 +132,11 @@ async function main() {
     })
     // Substitute only the production graph verifier. The recovery Worker, OPFS,
     // manifest publication, UI handoff, and controller lock run unchanged.
+    const buildIdentity = await (await context.request.get(new URL('axforge-build.json', base).href)).json()
     await context.route('**/assets/stage.worker-*.js', route => {
       verifyCalls++
       return route.fulfill({ contentType: 'text/javascript', body: `
+        self.postMessage({ identity: ${JSON.stringify(buildIdentity)} })
         self.onmessage = async ({data}) => {
           if (data.job.kind !== 'verify') throw Error('unexpected real inference')
           const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(${JSON.stringify(directory)})

@@ -80,6 +80,21 @@ async function main() {
       assert.deepEqual((await journal()).result, [8, 11, 14, 17])
       console.log('PASS: failed JSPI Worker terminated before switching to an independent Asyncify Worker')
     }
+    const workerPath = '**/assets/stage.worker-*.js'
+    const beforeMismatch = await journal()
+    const artifact = await (await context.request.get(new URL('axforge-build.json', base).href)).json()
+    await context.route(workerPath, route => route.fulfill({ contentType: 'text/javascript', body:
+      `self.postMessage({identity: ${JSON.stringify({ ...artifact, build: 'stale-worker' })}});
+      self.onmessage = () => { throw Error('job dispatched to a stale Worker') };`
+    }))
+    await panel.getByRole('button', { name: '4. 小型三分割テスト' }).click()
+    await panel.getByRole('alert').filter({ hasText: /識別情報が不一致.*build/ }).waitFor()
+    const mismatched = await journal()
+    assert.notEqual(mismatched.id, beforeMismatch.id)
+    assert.equal(mismatched.outcome, 'failed')
+    assert.equal(mismatched.events.filter(event => event.phase.endsWith('Worker 終了要求完了')).length, 1)
+    await context.unroute(workerPath)
+    console.log('PASS: mismatched Worker build was terminated before its job')
     // Termination on user cancellation, and no automatic launch of next stage.
     await context.route('**/assets/stage.worker-*.js', route=>route.fulfill({status:200,contentType:'text/javascript',body:'self.onmessage=()=>{}'}))
     await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()

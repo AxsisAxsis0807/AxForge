@@ -2,6 +2,7 @@ import MemoryDiagnostics from './MemoryDiagnostics'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
 import { CrossSiteIframeBackend, type StageStatus } from './iframeBackend'
+import { deploymentSites, fixedTrialPrompt } from './trial'
 import { stageIds } from './iframeProtocol'
 import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
 import type { WeightRoute } from './stagedInference'
@@ -21,7 +22,9 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const [reserveMiB, setReserveMiB] = useState('0')
   const [route, setRoute] = useState<WeightRoute>('B')
   const [runtime, setRuntime] = useState<Backend>('Asyncify')
-  const [prompt, setPrompt] = useState('1 + 1 の答えを数字だけで答えてください。')
+  const [prompt, setPrompt] = useState(fixedTrialPrompt)
+  const [sitesConfirmed, setSitesConfirmed] = useState(false)
+  const [firstTrial, setFirstTrial] = useState(false)
   const [confirmed, setConfirmed] = useState(false)
   const [smallPass, setSmallPass] = useState(false)
   const [environments, setEnvironments] = useState<Record<string, unknown>[]>([])
@@ -48,6 +51,8 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       setPhase('異常終了・解放済み')
       setSmallPass(false)
       setPassed(0)
+      setFirstTrial(false)
+      setPrompt(fixedTrialPrompt)
     }
     const previous = latestStatus.current.get(status.stage)
     latestStatus.current.set(status.stage, status)
@@ -96,7 +101,8 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
-      if (saveTimer.current === undefined) saveTimer.current = window.setTimeout(flush, 1000)
+      if (phase.endsWith('開始') || phase.startsWith('メモリ予算')) flush()
+      else if (saveTimer.current === undefined) saveTimer.current = window.setTimeout(flush, 1000)
     }
   }
 
@@ -107,6 +113,13 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
 
   async function start(kind: 'connect' | 'run' | 'environment' | 'supply' | 'cache' | TokenCount) {
     if (operation.current) return
+    const record: IframeCheckpoint = { build: buildId, operation: String(kind), started: Date.now(), outcome: 'running', checkpoints: [] }
+    if (typeof kind === 'number' && !saveIframeCheckpoint(record)) {
+      setPersistence(false)
+      setPhase('安全条件による保留')
+      setError('開始前の診断記録を保存できません。')
+      return
+    }
     operation.current = true
     stopping.current = false
     setError('')
@@ -115,7 +128,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     onRunning(true)
     setLastCompleted('未実行')
     timings.current = {}
-    checkpoint.current = { build: buildId, operation: String(kind), started: Date.now(), outcome: 'running', checkpoints: [] }
+    checkpoint.current = record
     flush()
     if (kind === 'connect' || kind === 'environment') setEnvironments([])
     if (typeof kind !== 'number' && kind !== 'run') {
@@ -128,6 +141,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       kind === 'cache' ? '固定キャッシュ確認中' : typeof kind === 'number' ? '実 4B 推論中' : '小型モデル比較中')
     try {
       if (kind === 'connect') {
+        setFirstTrial(false); setPrompt(fixedTrialPrompt); setSitesConfirmed(false)
         await backend.connect(urls)
         setPhase('3 ステージ接続済み')
       } else if (kind === 'environment') {
@@ -142,10 +156,10 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         setPhase('小型比較合格')
       } else {
         const result = await backend.runStaged(report, budgetBytes, route === 'A' ? 'JSPI' : runtime,
-          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes)
+          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
-        else setPassed(kind)
+        else { setPassed(kind); setFirstTrial(true) }
         setPhase(kind === 'supply' ? '重み供給・分散初期化合格' : '実 4B 推論完了')
       }
       checkpoint.current.outcome = 'passed'
@@ -154,7 +168,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       checkpoint.current.error = String(cause)
       if (mounted.current && !stopping.current) {
         setError(String(cause))
-        setPhase('失敗')
+        setPhase(/予算|安全条件|別サイト構成|公式ハッシュの記録/.test(String(cause)) ? '安全条件による保留' : '失敗')
         report('失敗', { error: String(cause) })
       }
     } finally {
@@ -172,6 +186,9 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     setSmallPass(false)
     setPassed(0)
     setConfirmed(false)
+    setFirstTrial(false)
+    setPrompt(fixedTrialPrompt)
+    setSitesConfirmed(false)
     setEnvironments([])
     setCachePass(false)
     const failure = await backend.stop(report)
@@ -203,7 +220,9 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const routeReady = route === 'A' ? routeA : routeB
   const availability = (supported: boolean) => environments.length === 0
     ? (phase === '実行環境確認中' ? '検証中' : '未検証') : supported ? '利用可能' : '利用不可'
-  const canGenerate = routeReady && connected && smallPass && cachePass && confirmed && budgetSet && !!prompt.trim() && !disabled && !busy
+  const siteStatus = connected ? deploymentSites(new URL(location.href), stages.map(stage => new URL(stage.origin))) : 'unknown'
+  const sitesReady = siteStatus === 'distinct' || (siteStatus === 'unknown' && sitesConfirmed)
+  const canGenerate = sitesReady && routeReady && connected && smallPass && cachePass && confirmed && budgetSet && !!prompt.trim() && !disabled && !busy
   return <section className="grid gap-2" aria-label="別サイト iframe 診断">
     <p>各ステージの iframe URL を設定し、小型モデルで出力を比較します。ブラウザーのプロセス分離や物理 RAM の解放時刻はこの診断では計測できません。</p>
     {stageIds.map(stage => {
@@ -214,6 +233,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
             onChange={event => setUrls(current => current.map((value, index) => index === stage - 1 ? event.target.value : value))} />
         </label>
         <p className="break-all">Stage {stage} · {status?.state ?? '未接続'} · {status?.origin ?? 'origin 未確定'}
+          {status?.protocol && <> · プロトコル {status.protocol} · {status.build}</>}
           {status?.milliseconds !== undefined && <> · {status.timing} {status.milliseconds.toFixed(1)} ms</>}
           {status?.heartbeatMs !== undefined && <> · ハートビート {status.heartbeatMs.toFixed(1)} ms</>}
         </p>
@@ -252,8 +272,13 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     </label>
     <p>実 RAM は未計測です。予算は管理対象バッファと既知の処理量の見積もりに適用します。経路 A は JSPI で必要範囲を読み込みます。経路 B は一時 OPFS に書き込み、終了時に削除します。</p>
     <label>実4B の入力
-      <textarea value={prompt} disabled={busy || disabled} onChange={event => { setPrompt(event.target.value); setPassed(0) }} />
+      <textarea value={prompt} readOnly={!firstTrial} disabled={busy || disabled} onChange={event => { setPrompt(event.target.value); setPassed(0) }} />
     </label>
+    <p>別サイト構成 {siteStatus === 'distinct' ? '確認済み' : siteStatus === 'same' ? '安全条件による保留（同一サイト）' : '未確認'}。実機確認待ちの初回は固定入力で1トークンを検証します。</p>
+    {connected && siteStatus === 'unknown' && <label>
+      <input type="checkbox" checked={sitesConfirmed} disabled={busy || disabled}
+        onChange={event => setSitesConfirmed(event.target.checked)} /> 配備先の schemeful site と公開サフィックスを照合し、親・準備側・実行側が別サイトであることを確認した
+    </label>}
     <label><input type="checkbox" checked={confirmed} disabled={busy || disabled}
       onChange={event => setConfirmed(event.target.checked)} /> {route === 'B' ? '重みの一時保存と実4B処理を許可する' : '実4B処理を許可する'}</label>
     <div className="diagnostic-actions">
@@ -282,7 +307,8 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         label + ' ' + (value[key] === true ? '利用可能' : value[key] === false ? '利用不可' : '未検証')).join(' · ')
     } · 別 site 判定・物理プロセス分離 未検証</p>)}
     {previous && <p>前回の記録 {previous.outcome === 'running' ? '終了記録なし（原因未確認）' : previous.outcome}
-      {' · '}{[...previous.checkpoints].reverse().find(entry => entry.values?.completed === true)?.phase ?? '完了工程の記録なし'}</p>}
+      {' · 最後の開始 '}{[...previous.checkpoints].reverse().find(entry => entry.phase.endsWith('開始'))?.phase ?? '記録なし'}
+      {' · 最後の完了 '}{[...previous.checkpoints].reverse().find(entry => entry.values?.completed === true)?.phase ?? '完了工程の記録なし'}</p>}
     {!persistence && <p role="status">永続診断ログの保存に失敗しました。</p>}
     {error && <p role="alert">{error}</p>}
     {copyStatus && <p role="status">{copyStatus}</p>}

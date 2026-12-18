@@ -1,8 +1,11 @@
+import identity from './identityData.json'
 import raw from './qwenRecipe.json'
 
 export type TensorSpec = { name: string; elem_type: number; shape: (number | string | null)[] }
 export type Stage = {
   stage: number
+  node_start: number
+  node_count: number
   inputs: (TensorSpec & { source: number | 'original' })[]
   outputs: (TensorSpec & { needed_by: number[]; original_output: boolean })[]
   external_locations: string[]
@@ -19,7 +22,7 @@ export const plan = raw as {
 }
 export const embedding = {
   graph: 'onnx/embed_tokens_q4f16.onnx',
-  hash: '0e5fe965e5575b6428b7dea82661ed09bf7abadf29450c279e46e8113745110e',
+  hash: identity.embeddingGraphHash,
   weight: 'onnx/embed_tokens_q4f16.onnx_data',
   output: 'inputs_embeds',
 }

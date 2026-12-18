@@ -1,6 +1,7 @@
 import type { TokenCount } from './protocol'
 import { bufferBytes, type MemoryBudget, type WorkerBudget } from './memoryBudget'
 import { preflightModel, stageMemory, tensorBytes } from './partitionLoad'
+import { checkedModelTensors } from './integrity'
 import { graphSpec, maxGraphBytes } from './realStage'
 import { fixture, compareFixture, fixtureInputs } from './fixture'
 import { workerRunner } from './workerRunner'
@@ -56,7 +57,7 @@ export async function verifyCachedGraphs(signal: AbortSignal, report: Reporter) 
 export async function verifyIframeCache(signal: AbortSignal, report: Reporter) {
   return withDiagnosticLock(true, async () => {
     const start = performance.now()
-    const result = await workerRunner(signal, report)({ kind: 'verify', exactRanges: true }, [], '固定キャッシュ')
+    const result = await workerRunner(signal, report)({ kind: 'verify', exactRanges: true, strict: true }, [], '固定キャッシュ')
     if (result.hashes?.length !== 3 || result.stageBytes?.length !== 4) throw new Error('固定キャッシュの範囲検証が未完了です。')
     report('固定キャッシュ・外部重み範囲確認', { completed: true, milliseconds: performance.now() - start,
       revision: plan.revision, stageBytes: result.stageBytes })
@@ -102,12 +103,12 @@ export type ModelExecution = {
   preflight: (inputTokens: number, count: TokenCount) => void
 }
 
-export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution, budget?: MemoryBudget) {
+export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution, budget?: MemoryBudget, expectedPrefix?: readonly number[]) {
   return withDiagnosticLock(true, async () => {
     const run = workerRunner(signal, report)
     const preparationStart = performance.now()
     budget?.check('固定キャッシュ検証', { graphAndDigestCopies: 4 * maxGraphBytes }, '親 Worker')
-    const checked = await run({ kind: 'verify', exactRanges: !!execution }, [], '固定キャッシュ')
+    const checked = await run({ kind: 'verify', exactRanges: true, strict: true }, [], '固定キャッシュ')
     if (checked.hashes?.length !== 3) throw new Error('分割グラフを検証できませんでした。')
     const governor: WorkerBudget | undefined = budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: 0 }
     const tokenized = await run({ kind: 'tokenize', prompt, governor }, [], 'トークナイザー')
@@ -135,7 +136,7 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
         report('初回トークン TTFT', { completed: true, milliseconds: performance.now() - preparationStart })
       }
       report(phase, values)
-    }, runModel)
+    }, runModel, expectedPrefix)
     const decoded = await run({ kind: 'decode', ids: generated, governor }, [], 'デコード')
     return { ids: generated, text: decoded.text ?? '', milliseconds: performance.now() - started }
   })
@@ -144,18 +145,20 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
 type TokenStageRunner = (job: ModelJob, transfer: ArrayBuffer[], label: string, retainedBytes: number) => Promise<Result>
 
 export async function generateTokens(initialIds: number[], count: TokenCount, backend: Backend, signal: AbortSignal,
-  report: Reporter, runModel: TokenStageRunner) {
+  report: Reporter, runModel: TokenStageRunner, expectedPrefix?: readonly number[]) {
   let ids = initialIds
   let state = startState()
   let past = 0
   const generated: number[] = []
   const started = performance.now()
   let firstTokenAt = started
+  let previousTokenAt = started
   for (let step = 0; step < count; step++) {
     signal.throwIfAborted()
     const length = ids.length
     const input = { input_ids: int64(ids.map(BigInt), [1, length]) }
     const result = await runModel({ kind: 'embedding', inputs: input, backend }, transferList(input), `Token ${step + 1} · 埋め込み`, transferList(state).reduce((size, buffer) => size + buffer.byteLength, 0))
+    checkedModelTensors(result.packets!, graphSpec(0).outputs, length, past + length)
     const positions = Array.from({ length: 3 * length }, (_, i) => BigInt(past + i % length))
     const initial: Packets = {
       ...state, inputs_embeds: getPacket(result, 'inputs_embeds'),
@@ -165,9 +168,18 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     }
     // After transfer, the previous token/state buffers must not be reused.
     state = {}
-    const output = await sequential(plan.stages, initial, async (part, inputs, transfer, retainedBytes) =>
-      (await runModel({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: step + 1 === count, contextTokens: past + length }, transfer, `Token ${step + 1} · Stage ${part.stage}`, retainedBytes)).packets!, measurement => report('Stage テンソル容量計測', { token: step + 1, ...measurement }),
-      name => step + 1 < count || !name.startsWith('present'), step + 1 === count)
+    const final = step + 1 === count
+    const output = await sequential(plan.stages, initial, async (part, inputs, transfer, retainedBytes) => {
+      checkedModelTensors(inputs, part.inputs, length, past + length)
+      const result = await runModel({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: final,
+        contextTokens: past + length }, transfer, `Token ${step + 1} · Stage ${part.stage}`, retainedBytes)
+      const outputs = part.outputs.filter(spec => !final || !spec.name.startsWith('present'))
+      checkedModelTensors(result.packets!, outputs, length, past + length)
+      report('推論境界 Tensor 照合完了', { completed: true, token: step + 1, stage: part.stage,
+        inputs: part.inputs.length, outputs: outputs.length, contextTokens: past + length })
+      return result.packets!
+    }, measurement => report('Stage テンソル容量計測', { token: step + 1, ...measurement }),
+    name => !final || !name.startsWith('present'), final)
     const logits = output.logits
     if (!logits || !['float16', 'float32'].includes(logits.type) || logits.dims.length !== 3 || logits.dims[0] !== 1 || logits.dims[1] !== 1) {
       throw new Error('最終 logits の型または形状が不正です。')
@@ -181,6 +193,9 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
       if (value > best) { best = value; id = i }
     }
     if (id < 0) throw new Error('生成トークンがありません。')
+    if (expectedPrefix?.[step] !== undefined && id !== expectedPrefix[step]) {
+      throw new Error('同じ設定の前段階と生成トークンの先頭が一致しません。')
+    }
     past += length
     state = step + 1 < count ? nextState(output, past) : {}
     if (step + 1 < count) report('継続状態サイズ計測', {
@@ -192,8 +207,10 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     })
     generated.push(id)
     ids = [id]
-    if (step === 0) firstTokenAt = performance.now()
-    report('実 4B トークン計算完了', { completed: true, token: step + 1, id, contextTokens: past, milliseconds: performance.now() - started })
+    const generatedAt = performance.now()
+    if (step === 0) firstTokenAt = generatedAt
+    report('実 4B トークン計算完了', { completed: true, token: step + 1, id, contextTokens: past, milliseconds: generatedAt - started, intervalMilliseconds: generatedAt - previousTokenAt })
+    previousTokenAt = generatedAt
     // This is a fixed-count diagnostic, not normal chat. The second step uses
     // exactly the previous output state; no context reset or EOS suppression.
   }
