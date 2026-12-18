@@ -31,10 +31,14 @@ async function main() {
     await reserve.fill('2')
     await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
     await panel.getByRole('alert').filter({ hasText: /管理対象メモリが予算を超えます/ }).waitFor()
-    assert.equal((await journal()).events.some(event => event.phase.endsWith('Worker 起動要求')), false)
+    const refused = await journal()
+    assert.equal(refused.events.some(event => event.phase.endsWith('Worker 起動要求')), false)
     await budget.fill('32')
     await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
-    await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.outcome !== 'running' && JSON.parse(localStorage.getItem(key))?.outcome, key,{timeout:120000})
+    await page.waitForFunction(({ key, id }) => {
+      const value = JSON.parse(localStorage.getItem(key))
+      return value?.id !== id && value?.outcome && value.outcome !== 'running'
+    }, { key, id: refused.id }, { timeout: 120000 })
     let record = await journal()
     assert.equal(record.outcome,'success',JSON.stringify(record))
     assert.deepEqual(record.result,[8,11,14,17])
@@ -55,7 +59,26 @@ async function main() {
       assert.equal(jspi.outcome,'success',JSON.stringify(jspi))
       assert.deepEqual(jspi.result,[8,11,14,17])
       console.log('PASS: JSPI WebGPU fixture route')
+      const brokenWasm = '**/assets/ort-wasm-simd-threaded.jspi-*.wasm'
+      await context.route(brokenWasm, route => route.fulfill({ status: 200, contentType: 'application/wasm', body: 'invalid fixture' }))
+      await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
+      await page.waitForFunction(({ key, id }) => {
+        const value = JSON.parse(localStorage.getItem(key))
+        return value?.id !== id && value?.outcome === 'failed'
+      }, { key, id: jspi.id })
+      const failed = await journal()
+      assert.equal(failed.events.filter(event => event.phase.endsWith('Worker 起動要求')).length, 1)
+      assert.equal(failed.events.filter(event => event.phase.endsWith('Worker 終了要求完了')).length, 1)
+      assert.equal(failed.events.some(event => event.values?.backend === 'Asyncify'), false)
+      await context.unroute(brokenWasm)
       await panel.getByRole('combobox').selectOption('Asyncify')
+      await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
+      await page.waitForFunction(key => {
+        const value = JSON.parse(localStorage.getItem(key))
+        return value?.backend === 'Asyncify' && value?.outcome === 'success'
+      }, key)
+      assert.deepEqual((await journal()).result, [8, 11, 14, 17])
+      console.log('PASS: failed JSPI Worker terminated before switching to an independent Asyncify Worker')
     }
     // Termination on user cancellation, and no automatic launch of next stage.
     await context.route('**/assets/stage.worker-*.js', route=>route.fulfill({status:200,contentType:'text/javascript',body:'self.onmessage=()=>{}'}))

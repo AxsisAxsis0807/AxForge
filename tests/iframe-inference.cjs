@@ -341,8 +341,11 @@ async function main() {
     }
     assert.ok(stagedLog.some(entry => entry.phase.endsWith('詳細計測') &&
       entry.values.trace?.gpu?.peakBytesWithoutObservedDestroy > 0))
-    assert.equal(stagedLog.filter(entry => entry.phase.endsWith('セッション作成開始') &&
-      entry.values.disabledOptimizers === 'ConstantFolding').length, 4)
+    assert.deepEqual(stagedLog.filter(entry => entry.phase.endsWith('セッション作成開始') &&
+      entry.values.disabledOptimizers === 'ConstantFolding' && entry.values.stage !== undefined)
+      .map(entry => entry.values.stage), [1, 2, 3])
+    assert.ok(stagedLog.some(entry => entry.phase === '小型・分割前 · セッション作成開始' &&
+      entry.values.disabledOptimizers === 'ConstantFolding'))
     for (const stage of [1, 2, 3]) {
       const sweeper = stagedLog.filter(entry => entry.values?.stage === stage)
       const session = sweeper.findIndex(entry => entry.phase.endsWith('セッション解放完了'))
