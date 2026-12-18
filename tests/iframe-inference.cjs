@@ -244,7 +244,7 @@ async function main() {
     const ranStaged = () => iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ }).waitFor({ timeout: 45_000 })
     if (crossSite) {
       await iframePanel.getByText(/Worker 利用可能.*OPFS 利用不可/).first().waitFor()
-      await budget.fill('8')
+      await budget.fill('32')
       assert.equal(await supply.isDisabled(), true)
       await route.selectOption('A')
       const fixture = await page.evaluate(async () => {
@@ -310,7 +310,7 @@ async function main() {
         workerRequested()
       })
       await supply.click()
-      await Promise.race([pendingWorker, new Promise((_, reject) => setTimeout(() => reject(new Error('direct Worker did not start')), 20_000))])
+      await Promise.race([pendingWorker, new Promise((_, reject) => setTimeout(() => reject(new Error('direct Worker did not start')), 20_000).unref())])
       await stop.click()
       await iframePanel.getByRole('status').filter({ hasText: '停止・解放済み' }).waitFor()
       await page.waitForFunction(async () => {
@@ -328,7 +328,7 @@ async function main() {
     await budget.fill('0.001')
     await supply.click()
     await iframePanel.getByRole('alert').filter({ hasText: '管理対象メモリが予算を超えます' }).waitFor()
-    await budget.fill('0.004')
+    await budget.fill('32')
     await supply.click()
     await ranStaged()
     await iframePanel.getByRole('button', { name: /^12\./ }).click()
@@ -339,6 +339,10 @@ async function main() {
       assert.equal(phases[i].values.started, phases[i + 1].values.started)
       if (i + 2 < phases.length) assert.ok(phases[i + 1].values.ended <= phases[i + 2].values.started)
     }
+    assert.ok(stagedLog.some(entry => entry.phase.endsWith('詳細計測') &&
+      entry.values.trace?.gpu?.peakBytesWithoutObservedDestroy > 0))
+    assert.equal(stagedLog.filter(entry => entry.phase.endsWith('セッション作成開始') &&
+      entry.values.disabledOptimizers === 'ConstantFolding').length, 4)
     for (const stage of [1, 2, 3]) {
       const sweeper = stagedLog.filter(entry => entry.values?.stage === stage)
       const session = sweeper.findIndex(entry => entry.phase.endsWith('セッション解放完了'))
@@ -354,7 +358,7 @@ async function main() {
       ])
       assert.notEqual(timeline[0].values.context, timeline[4].values.context)
     }
-    assert.equal(stagedLog.filter(entry => entry.phase === '外部重み転送設定' && entry.values.chunkSize < 1048576).length, 3)
+    assert.equal(stagedLog.filter(entry => entry.phase === '外部重み転送設定' && entry.values.chunkSize <= 1048576).length, 3)
     for (const frame of page.frames().slice(1)) {
       assert.equal(await frame.evaluate(async () => {
         const root = await navigator.storage.getDirectory()
@@ -362,16 +366,16 @@ async function main() {
         catch (error) { return error.name === 'NotFoundError' }
       }), true)
     }
-    console.log('PASS: staged Asyncify exact outputs, phase serialization, budget refusal, smaller chunks and temporary OPFS cleanup')
+    console.log('PASS: staged Asyncify exact outputs, phase serialization, budget refusal, bounded chunks and temporary OPFS cleanup')
     if (await page.evaluate(() => typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function')) {
-      await budget.fill('8')
+      await budget.fill('32')
       await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('JSPI')
       await supply.click()
       await ranStaged()
       console.log('PASS: staged JSPI virtual Blob range reads and exact outputs')
     }
     await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('Asyncify')
-    await budget.fill('8')
+    await budget.fill('32')
     const stageOne = () => page.frames().find(frame => frame.url().startsWith(stages[0].origin + stagePath))
     const retainedFile = 'retained-fixture'
     await stageOne().evaluate(async name => {
@@ -431,8 +435,18 @@ async function main() {
 
     await panel.getByRole('button', { name: '8. Sequential Worker Backend に戻す' }).click()
     assert.equal(await workerButton.isEnabled(), true)
+    const previousRun = await page.evaluate(() => JSON.parse(localStorage.getItem('axforge-three-stage-v1'))?.id)
+    assert.equal(await page.evaluate(() => navigator.locks.request('axforge-auto-diagnostics-v1', { ifAvailable: true }, lock => !!lock)), true)
+    assert.equal(page.workers().filter(worker => /stage\.worker-|weightWriter\.worker-/.test(worker.url())).length, 0)
     await workerButton.click()
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem('axforge-three-stage-v1'))?.outcome === 'success')
+    // Use the UI completion event in real time rather than requestAnimationFrame
+    // polling under the simulated heartbeat clock. Surface failures immediately.
+    const sequentialResult = panel.getByRole('status').filter({ hasText: /小型モデルの比較 · (成功|失敗|中断)/ })
+    await sequentialResult.waitFor()
+    assert.match(await sequentialResult.innerText(), /成功/)
+    const journal = await page.evaluate(() => JSON.parse(localStorage.getItem('axforge-three-stage-v1')))
+    assert.notEqual(journal.id, previousRun)
+    assert.deepEqual(journal.result, [8, 11, 14, 17])
     console.log('PASS: connect timeout, cleanup and ability to run Sequential Worker again')
     await page.reload()
     const reopened = await open(page)

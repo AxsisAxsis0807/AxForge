@@ -25,6 +25,14 @@ async function main() {
       return page.getByRole('region',{name:'三段階推論実験'})
     }
     let panel = await open()
+    const budget = panel.getByRole('spinbutton', { name: /Sequential の管理対象メモリ予算/ })
+    const reserve = panel.getByRole('spinbutton', { name: /Sequential の安全余裕/ })
+    await budget.fill('17')
+    await reserve.fill('2')
+    await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
+    await panel.getByRole('alert').filter({ hasText: /管理対象メモリが予算を超えます/ }).waitFor()
+    assert.equal((await journal()).events.some(event => event.phase.endsWith('Worker 起動要求')), false)
+    await budget.fill('32')
     await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
     await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.outcome !== 'running' && JSON.parse(localStorage.getItem(key))?.outcome, key,{timeout:120000})
     let record = await journal()
@@ -37,6 +45,7 @@ async function main() {
     for (let i=0;i<3;i++) assert.ok(ends[i].at<=starts[i+1].at)
     assert.equal(record.events.filter(e=>e.phase.endsWith('セッション解放完了')).length,4)
     assert.ok(await panel.getByRole('button',{name:'6. 実 4B 1 トークン'}).isDisabled())
+    console.log('PASS: Sequential pre-allocation refusal with reserve, then successful execution within corrected budget')
     console.log('PASS: independent reference + three WebGPU sessions, ordered release, exact output')
     if (await page.evaluate(() => typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function')) {
       await panel.getByRole('combobox').selectOption('JSPI')

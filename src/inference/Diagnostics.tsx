@@ -110,6 +110,7 @@ export default function Diagnostics() {
   const [workerStage, setWorkerStage] = useState<Stage>('startup')
   const [phase, setPhase] = useState<Phase>('checking')
   const [requestJspi, setRequestJspi] = useState(false)
+  const fallbackRuntime = useRef<string | undefined>(undefined)
   const [runtime, setRuntime] = useState<WasmRuntime>()
   const [mode, setMode] = useState<LoadMode>('standard')
   const ultra = mode === 'ultra-low-memory'
@@ -265,12 +266,14 @@ export default function Diagnostics() {
         case 'lock': setLocks((value) => ({ ...value, [data.name]: lockLabels[data.state] })); break
         case 'gpu': setGpu(data.gpu); break
         case 'cache': setManifest(data.manifest); break
-        case 'runtime':
-          setRuntime(data.runtime)
+        case 'runtime': {
+          const runtime = fallbackRuntime.current ? { ...data.runtime, fallback: fallbackRuntime.current } : data.runtime
+          setRuntime(runtime)
           if (action?.action === 'load' && currentAttempt.current) {
-            record({ ...currentAttempt.current, runtime: data.runtime, recordedAt: lastMessage })
+            record({ ...currentAttempt.current, runtime, recordedAt: lastMessage })
           }
           break
+        }
         case 'weights': {
           const attempt = currentAttempt.current
           if (action?.action !== 'load' || action.id !== data.id || !attempt) break
@@ -281,7 +284,10 @@ export default function Diagnostics() {
           break
         }
         case 'loaded': setInitializeMs(data.milliseconds); break
-        case 'restart': stopWorker('', true); break
+        case 'restart':
+          if (data.fallback) fallbackRuntime.current = data.fallback
+          stopWorker(data.fallback ? 'JSPI の初期化を終了しました。新しい Worker でモデル読み込みを再実行すると Asyncify を使用します。' : '', true)
+          break
         case 'text': setOutput((previous) => previous + data.text); break
         case 'metrics': setMetrics(data.metrics); break
         case 'error':
@@ -344,7 +350,7 @@ export default function Diagnostics() {
 
     const id = crypto.randomUUID()
     active.current = { id, action: 'inspect', accepted: false, stage: 'startup', elapsed: 0 }
-    instance.postMessage({ id, command: { action: 'inspect', requestJspi: preferJspi } } satisfies Request)
+    instance.postMessage({ id, command: { action: 'inspect', requestJspi: preferJspi && !fallbackRuntime.current } } satisfies Request)
     return () => {
       clearInterval(watchdog)
       document.removeEventListener('visibilitychange', visibility)
@@ -390,6 +396,7 @@ export default function Diagnostics() {
   }
 
   function reset() {
+    fallbackRuntime.current = undefined
     setError('')
     stopWorker('', true, 'cancelled')
   }
@@ -546,7 +553,9 @@ export default function Diagnostics() {
           初期化設定
           <select value={mode} disabled={phase !== 'idle' || busy || automaticRunning} onChange={(event) => {
             const nextMode = event.target.value as LoadMode
-            if ((nextMode === 'ultra-low-memory' || requestJspi) !== preferJspi) stopWorker('', true)
+            const wasFallback = !!fallbackRuntime.current
+            fallbackRuntime.current = undefined
+            if (wasFallback || (nextMode === 'ultra-low-memory' || requestJspi) !== preferJspi) stopWorker('', true)
             setMode(nextMode)
           }}>
             {Object.entries(loadModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -556,6 +565,7 @@ export default function Diagnostics() {
           WASM ランタイム
           <select value={ultra ? 'auto' : requestJspi ? 'jspi' : 'asyncify'} disabled={ultra || phase !== 'idle' || busy || automaticRunning}
             onChange={(event) => {
+              fallbackRuntime.current = undefined
               stopWorker('', true)
               setRequestJspi(event.target.value === 'jspi')
             }}>

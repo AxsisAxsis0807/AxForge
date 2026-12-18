@@ -1,3 +1,4 @@
+import MemoryDiagnostics from './MemoryDiagnostics'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
 import { CrossSiteIframeBackend, type StageStatus } from './iframeBackend'
@@ -17,6 +18,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const [phase, setPhase] = useState('未接続')
   const [output, setOutput] = useState<number[] | { ids: number[]; text: string }>()
   const [budgetMiB, setBudgetMiB] = useState('')
+  const [reserveMiB, setReserveMiB] = useState('0')
   const [route, setRoute] = useState<WeightRoute>('B')
   const [runtime, setRuntime] = useState<Backend>('Asyncify')
   const [prompt, setPrompt] = useState('1 + 1 の答えを数字だけで答えてください。')
@@ -88,9 +90,9 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     const entry = { at: Date.now(), phase, values }
     setLog(current => [...current.slice(-299), entry])
     const active = checkpoint.current
-    if (active && (completed || phase.endsWith('開始') || phase.includes('エラー') || phase === '失敗')) {
+    if (active && (completed || phase.endsWith('開始') || phase.includes('エラー') || phase === '失敗' || phase.startsWith('メモリ予算') || phase.endsWith('解放処理結果'))) {
       // Persist bounded metadata only. Detailed runtime events stay in the current session.
-      const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'error']
+      const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
@@ -99,7 +101,9 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   }
 
   const budgetBytes = Math.floor(Number(budgetMiB) * 1024 * 1024)
-  const budgetSet = Number.isSafeInteger(budgetBytes) && budgetBytes > 0
+  const reserveBytes = Math.floor(Number(reserveMiB) * 1024 * 1024)
+  const budgetSet = Number.isSafeInteger(budgetBytes) && budgetBytes > 0 &&
+    Number.isSafeInteger(reserveBytes) && reserveBytes >= 0 && reserveBytes < budgetBytes
 
   async function start(kind: 'connect' | 'run' | 'environment' | 'supply' | 'cache' | TokenCount) {
     if (operation.current) return
@@ -138,7 +142,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         setPhase('小型比較合格')
       } else {
         const result = await backend.runStaged(report, budgetBytes, route === 'A' ? 'JSPI' : runtime,
-          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route)
+          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
         else setPassed(kind)
@@ -182,7 +186,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   }
 
   async function copy() {
-    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, timings: timings.current, ram: '未計測', lastCompleted, log }, null, 2)
+    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, reserveBytes, timings: timings.current, ram: '未計測', lastCompleted, log }, null, 2)
     try {
       await navigator.clipboard.writeText(text)
       setCopyStatus('iframe 診断ログをコピーしました。')
@@ -235,6 +239,10 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         <option value="B">B. iframe の一時 OPFS</option>
       </select>
     </label>
+    <label>13b. 安全余裕 (MiB)
+      <input type="number" min="0" step="any" value={reserveMiB} disabled={busy || disabled}
+        onChange={event => { setReserveMiB(event.target.value); setSmallPass(false); setCachePass(false); setPassed(0) }} />
+    </label>
     <label>iframe の WASM ランタイム
       <select value={route === 'A' ? 'JSPI' : runtime} disabled={busy || disabled || route === 'A'} onChange={event => {
         setRuntime(event.target.value as Backend); setSmallPass(false); setCachePass(false); setPassed(0)
@@ -258,6 +266,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         onClick={() => void start(count)}>{15 + index}. iframe 実 4B {count} トークン</button>)}
     </div>
     <p role="status">{phase}{output && <> · 出力 {Array.isArray(output) ? output.join(', ') : JSON.stringify(output)}</>}</p>
+    <MemoryDiagnostics events={log} route={route} />
     {lastCompleted !== '未実行' && <p>最後に完了した工程 {lastCompleted}</p>}
     <p>経路 A {availability(routeA)} · 経路 B {availability(routeB)} · 経路 C は手順8で Sequential を選択して検証</p>
     <p>{environments.length === 0 ? '接続後に手順9aで機能を確認してください。' :

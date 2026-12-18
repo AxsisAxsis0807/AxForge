@@ -1,3 +1,6 @@
+import MemoryDiagnostics from './MemoryDiagnostics'
+import { MemoryBudget } from './memoryBudget'
+import { partitionLoad } from './partitionLoad'
 import IframeDiagnostics from './IframeDiagnostics'
 import CacheRecoveryPanel from '../CacheRecoveryPanel'
 import { useEffect, useRef, useState } from 'react'
@@ -26,6 +29,8 @@ function load(): Journal | undefined {
 }
 
 export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value: boolean) => void }) {
+  const [budgetMiB, setBudgetMiB] = useState('')
+  const [reserveMiB, setReserveMiB] = useState('0')
   const [backend, setBackend] = useState<Backend>('Asyncify')
   const [previous] = useState(load)
   const [journal, setJournal] = useState<Journal>()
@@ -54,7 +59,11 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   useEffect(() => () => controller.current?.abort(), [])
   const totalSteps = journal ? ({ fixture: 4, verify: 1, 'real-one': 7, 'real-two': 11 } as const)[journal.check] : 0
   const finishedSteps = journal?.events.filter(e => e.phase.endsWith(' · 検査完了')).length ?? 0
-  const realAllowed = fixturePass === backend && verified && confirmed && prompt.trim() !== ''
+  const budgetBytes = Math.floor(Number(budgetMiB) * 1048576)
+  const reserveBytes = Math.floor(Number(reserveMiB) * 1048576)
+  const budgetSet = Number.isSafeInteger(budgetBytes) && Number.isSafeInteger(reserveBytes) &&
+    reserveBytes >= 0 && budgetBytes > reserveBytes
+  const realAllowed = budgetSet && fixturePass === backend && verified && confirmed && prompt.trim() !== ''
   async function start(check: Check) {
     if (controller.current) return
     if (check === 'fixture') setFixturePass(undefined)
@@ -73,7 +82,11 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     function save() {
       // First event is inside the exclusive diagnostic lock. A rejected lock
       // request must not overwrite another tab's active journal.
-      localStorage.setItem(journalKey, JSON.stringify(value))
+      try {
+        localStorage.setItem(journalKey, JSON.stringify(value))
+      } catch {
+        setCopyStatus('永続診断ログの保存に失敗しました。現在の結果はコピーできます。')
+      }
       persisted = true
       setJournal(value)
     }
@@ -91,9 +104,10 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     setJournal(value)
     try {
       let result: unknown
-      if (check === 'fixture') result = await runFixture(backend, abort.signal, report)
+      const budget = budgetSet ? new MemoryBudget(budgetBytes, report, reserveBytes) : undefined
+      if (check === 'fixture') result = await runFixture(backend, abort.signal, report, undefined, budget)
       else if (check === 'verify') result = await verifyCachedGraphs(abort.signal, report)
-      else result = await generateDiagnostic(prompt, check === 'real-one' ? 1 : 2, backend, abort.signal, report)
+      else result = await generateDiagnostic(prompt, check === 'real-one' ? 1 : 2, backend, abort.signal, report, undefined, budget)
       value = { ...value, outcome: 'success', result, finished: Date.now() }
       save()
       if (check === 'fixture') setFixturePass(backend)
@@ -101,9 +115,8 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       if (check === 'real-one') setOnePass({ backend, prompt })
     } catch (error) {
       value = { ...value, outcome: abort.signal.aborted ? 'cancelled' : 'failed', error: String(error), finished: Date.now() }
-      if (persisted) {
-        try { save() } catch { setJournal({ ...value, error: value.error + ' / 記録の保存に失敗しました。' }) }
-      } else setJournal(value)
+      if (persisted) save()
+      else setJournal(value)
     } finally {
       controller.current = null
       setRunning(false)
@@ -145,10 +158,28 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       </select>
     </label>
     <div className="diagnostic-actions">
-      <button disabled={blocked || iframeSelected} onClick={() => void start('fixture')}>4. 小型三分割テスト</button>
+      <button disabled={blocked || iframeSelected || (!!budgetMiB && !budgetSet)} onClick={() => void start('fixture')}>4. 小型三分割テスト</button>
       <button disabled={blocked} onClick={() => void start('verify')}>5. 既存キャッシュ・3 グラフ検証</button>
     </div>
     <p>小型比較: {fixturePass === backend ? '合格' : '未確認'} · グラフ検証: {verified ? '合格' : '未確認'}</p>
+    <details>
+      <summary>5a. 現行分割の負荷見積もり</summary>
+      <p>固定グラフの定義から、128 トークンの初回入力を想定した容量を計算します。</p>
+      {partitionLoad(128, 128).map(stage => <p key={stage.stage}>Stage {stage.stage} · Linear {stage.linearAttentionLayers} 層 ·
+        Full {stage.fullAttentionLayers} 層 · 重み参照 {(stage.weightReferenceBytes / 1048576).toFixed(1)} MiB ·
+        最大単一重み {(stage.largestWeightReadBytes / 1048576).toFixed(1)} MiB ·
+        段間 Tensor {(stage.intermediateTransferBytes / 1048576).toFixed(1)} MiB</p>)}
+    </details>
+    <label>5b. Sequential の管理対象メモリ予算 (MiB)
+      <input type="number" min="0.001" step="any" disabled={blocked} value={budgetMiB} onChange={e => {
+        setBudgetMiB(e.target.value); setConfirmed(false); setOnePass(undefined)
+      }} />
+    </label>
+    <label>5c. Sequential の安全余裕 (MiB)
+      <input type="number" min="0" step="any" disabled={blocked} value={reserveMiB} onChange={e => {
+        setReserveMiB(e.target.value); setConfirmed(false); setOnePass(undefined)
+      }} />
+    </label>
     <label className="grid gap-1">実 4B テスト文章
       <textarea rows={3} disabled={blocked} value={prompt} onChange={e => { setPrompt(e.target.value); setConfirmed(false); setOnePass(undefined) }} />
     </label>
@@ -197,6 +228,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
         return <p key={index}>Token {String(v?.token ?? '?')} · Context {String(v?.contextTokens ?? '?')} · 状態 {String(v?.stateTensors ?? '?')} 個 · {typeof bytes === 'number' ? (bytes / 1048576).toFixed(2) + ' MiB' : '不明'} · logits {typeof logits === 'number' ? (logits / 1048576).toFixed(2) + ' MiB' : '不明'}</p>
       })}
     </details>}
+    {journal && <MemoryDiagnostics events={journal.events} route="C" />}
     {journal && <details>
       <summary>Worker 工程別の実測時間</summary>
       <p>起動要求から終了要求完了までの経過時間です。物理メモリの解放時間ではありません。</p>
