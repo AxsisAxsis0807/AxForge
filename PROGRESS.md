@@ -705,3 +705,5 @@ ChatGPT に変更箇所を対象として最終確認を依頼した。レビュ
 | `tests/cache-recovery.cjs`、`tests/cache-recovery-ui.cjs` | 実 OPFS と模擬 HTTP を使った既存復旧、ハッシュ、停止、保存済み位置からの再開、ロックと正常ファイル保持に合格。 |
 
 自己レビューで、Worker の強制終了直後は書き込みハンドルが解放されるまで競合することを確認した。Writer の明示的な終了 ACK を待って削除し、解放を確認できない場合は iframe を切断して診断に明記する。次の実機確認では、小型分散試験の後、固定キャッシュを検証し、予算と一時 OPFS 容量を確認して1トークン、次に2トークンを既存 Worker の結果と比較する。
+
+補助の `tests/inference-initialization.cjs` も Chromium 156／ソフトウェア WebGPU で合格。通常チャット統合と公開配信設定の変更は行っていない。
