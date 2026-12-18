@@ -3,7 +3,9 @@
 import type * as Ort from 'onnxruntime-web/webgpu'
 import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions, inventoryCacheFiles } from '../storage'
 import { openDirectWeights, openStagedWeights } from './stagedWeights'
-import { weightPlan } from './weightRanges'
+import { ResourceScope } from './resourceScope'
+import { initialWasmBytes, MemoryBudget } from './memoryBudget'
+import { uniqueWeightBytes, weightPlan, type WeightRange } from './weightRanges'
 import { openExternalWeights } from '../externalWeights'
 import { createInitializationTrace } from '../initializationTrace'
 import { observeGpu } from '../gpuTrace'
@@ -52,9 +54,15 @@ async function graphFile(path: string, max: number) {
   }
   return new Uint8Array(await file.arrayBuffer())
 }
-async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' }>) {
+async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' }>, report: Reporter) {
   // Tokenizer worker is separate from GPU sessions and only uses existing cache.
   const saved = await manifest()
+  if (job.governor) {
+    const { limit, reserve } = job.governor
+    const fileBytes = (saved.files['tokenizer.json'] ?? 0) + (saved.files['tokenizer_config.json'] ?? 0)
+    new MemoryBudget(limit, report, reserve).check('トークナイザー JSON 読込',
+      { filePayloadEstimate: fileBytes, decodedTextEstimate: 2 * fileBytes }, '親 Worker')
+  }
   const ort = await import('../ortRuntime')
   await ort.initializeOrt(false)
   const { loadTokenizer } = await import('../engine')
@@ -130,49 +138,61 @@ async function probe(report: Reporter): Promise<Result> {
     return copy instanceof File && copy.name === 'probe.bin' && copy.size === 3
   })
   const blobRange = await check('Blob 範囲読み込み', async () => await new Blob(['abc']).slice(1, 2).text() === 'b')
-  const ort = await import('../ortRuntime')
-  // Each runtime probe uses a distinct module/build. No retry of a failed runtime.
-  const probeRuntime = (backend: 'JSPI' | 'Asyncify') => check(backend, async () => {
-    await ort.probeOnnx(backend, 'wasm', () => {}, createInitializationTrace(() => {}), backend === 'Asyncify')
-    return true
-  })
-  const jspi = ort.supportsJspi() && await probeRuntime('JSPI') === true
-  const asyncify = await probeRuntime('Asyncify') === true
-  const environment = { secureContext: self.isSecureContext, worker: true, webgpu: !!adapter,
+  const environment = { maxBufferSize: adapter?.limits.maxBufferSize,
+    maxStorageBufferBindingSize: adapter?.limits.maxStorageBufferBindingSize, secureContext: self.isSecureContext, worker: true, webgpu: !!adapter,
     shaderF16: adapter?.features.has('shader-f16') ?? false, opfs: opfs === true, locks: locks === true,
     quota: estimate?.quota, usage: estimate?.usage, storageEstimate: typeof estimate?.quota === 'number' && typeof estimate?.usage === 'number',
-    crossOriginIsolated: self.crossOriginIsolated, clone: clone === true, blobRange: blobRange === true,
-    jspi, asyncify }
+    crossOriginIsolated: self.crossOriginIsolated, clone: clone === true, blobRange: blobRange === true }
   report('iframe Worker 環境確認完了', { completed: true, ...environment })
   return { environment }
 }
 
 async function run(job: Job, report: Reporter): Promise<Result> {
   if (job.kind === 'probe') return probe(report)
-  if (job.kind === 'tokenize' || job.kind === 'decode') return tokenize(job)
+  if (job.kind === 'runtime-probe') {
+    const ort = await import('../ortRuntime')
+    if (job.backend === 'JSPI' && !ort.supportsJspi()) return { environment: { supported: false } }
+    await ort.probeOnnx(job.backend, 'wasm', () => {}, createInitializationTrace(() => {}), job.backend === 'Asyncify')
+    return { environment: { supported: true } }
+  }
+  if (job.kind === 'tokenize' || job.kind === 'decode') return tokenize(job, report)
   if (job.kind === 'verify') {
     const saved = await manifest(report)
     await verifyManifest(saved, (path, checked, total) => report('キャッシュ検査', { path, checked, total }))
     const source = await graphFile(plan.source_graph, 2 * 1024 * 1024)
     const hashes: string[] = []
     const stageBytes: number[] = []
+    const decoderRanges: WeightRange[] = []
     function checkRanges(graph: Uint8Array, names: string[]) {
-      const { ranges, bytes } = weightPlan(graph, names)
+      const { ranges, bytes, initializerRanges, largestRead } = weightPlan(graph, names)
       for (const range of ranges) {
         const size = saved.files['onnx/' + range.name]
         if (!Number.isSafeInteger(size) || range.offset + range.length > size) throw new Error('固定外部重み範囲が不正です: ' + range.name)
       }
-      return bytes
+      const logicalBytes = initializerRanges.reduce((sum, range) => sum + range.length, 0)
+      report('固定グラフの重み範囲分析', { graphBytes: graph.byteLength, uniqueBytes: bytes, logicalBytes,
+        duplicateBytesWithinGraph: logicalBytes - bytes, largestWeightReadBytes: largestRead,
+        stage: stageBytes.length === 3 ? 0 : stageBytes.length + 1, completed: true })
+      return { bytes, ranges }
     }
     for (const stage of plan.stages) {
       const graph = await reconstruct(source, stage)
       hashes.push(await hash(graph))
-      if (job.exactRanges) stageBytes.push(checkRanges(graph, stage.external_locations))
+      if (job.exactRanges) {
+        const checked = checkRanges(graph, stage.external_locations)
+        stageBytes.push(checked.bytes)
+        decoderRanges.push(...checked.ranges)
+      }
       report('分割グラフ検証済み', { stage: stage.stage, bytes: graph.byteLength, hash: hashes.at(-1) })
     }
     const embed = await graphFile(embedding.graph, 2 * 1024 * 1024)
     if (await hash(embed) !== embedding.hash) throw new Error('埋め込みグラフの SHA-256 が一致しません。')
-    if (job.exactRanges) stageBytes.unshift(checkRanges(embed, [embedding.weight.split('/').at(-1)!]))
+    if (job.exactRanges) {
+      const uniqueDecoderBytes = uniqueWeightBytes(decoderRanges)
+      report('分割間の重み範囲分析', { uniqueDecoderBytes,
+        duplicateBytesAcrossStages: stageBytes.reduce((sum, bytes) => sum + bytes, 0) - uniqueDecoderBytes, completed: true })
+      stageBytes.unshift(checkRanges(embed, [embedding.weight.split('/').at(-1)!]).bytes)
+    }
     // Max referenced offset + length, from the pinned source graphs.
     const required: Record<string, number> = {
       'onnx/decoder_model_merged_q4f16.onnx_data': 2065635328,
@@ -196,6 +216,9 @@ async function run(job: Job, report: Reporter): Promise<Result> {
   let graph: Uint8Array<ArrayBuffer>
   let paths: string[] = []
   report('Worker 起動確認', { completed: true })
+  const governor = job.governor
+  const guard = governor && new MemoryBudget(governor.limit, report, governor.reserve)
+  if (governor) guard?.check('WASM 初期容量', { estimatedHost: governor.hostBytes, wasmInitialCapacity: initialWasmBytes }, '実行 Worker')
   report('グラフ準備')
   if (prepared) {
     graph = new Uint8Array(prepared.graph)
@@ -216,13 +239,20 @@ async function run(job: Job, report: Reporter): Promise<Result> {
   const trace = createInitializationTrace(snapshot => report('詳細計測', { trace: snapshot }))
   const ort = await import('../ortRuntime')
   ort.setOrtTrace(trace)
-  let device: GPUDevice | undefined
-  let stopGpu: (() => void) | undefined
-  let session: Ort.InferenceSession | undefined
+  const resources = new ResourceScope()
+  let gpuFailure: Error | undefined
+  function checkCapacity(next: number, outstanding: number) {
+    if (gpuFailure) throw gpuFailure
+    if (!governor || !guard) return
+    const wasm = trace.currentWasmBytes() ?? initialWasmBytes
+    if (guard.available(governor.hostBytes + wasm + outstanding + next) < 0) {
+      guard.check('GPUBuffer 確保前', { estimatedHost: governor.hostBytes, wasmCapacity: wasm,
+        outstandingGPUBufferRequests: outstanding, nextGPUBufferRequest: next }, '実行 Worker')
+    }
+  }
   let weights: { externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>; close: () => void } | undefined
   let tracker: ReturnType<typeof trackWeights> | undefined
   const feeds: Record<string, Ort.Tensor> = {}
-  let outputs: Awaited<ReturnType<Ort.InferenceSession['run']>> | undefined
   const interval = setInterval(() => { trace.observeMemory(); trace.flush(); tracker?.flush() }, 1000)
   try {
     const wasmStarted = performance.now()
@@ -233,7 +263,7 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     if (!adapter || (!isFixture && !adapter.features.has('shader-f16'))) throw new Error('必要な WebGPU / shader-f16 が利用できません。')
     report('WebGPU 利用確認', { completed: true, shaderF16: adapter.features.has('shader-f16') })
     const gpuStarted = performance.now()
-    device = await adapter.requestDevice({
+    const device = await adapter.requestDevice({
       requiredFeatures: isFixture ? [] : ['shader-f16'],
       requiredLimits: {
         maxBufferSize: adapter.limits.maxBufferSize,
@@ -241,8 +271,34 @@ async function run(job: Job, report: Reporter): Promise<Result> {
         maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
       },
     })
+    let stopGpu: (() => void) | undefined
+    resources.own(device, 'GPUDevice', () => {
+      try {
+        device.destroy()
+        report('GPU デバイス破棄要求完了', { completed: true, physicalRelease: '未確認',
+          observedGPUBytesAtDestroy: trace.currentGpuBytes(), observedWasmBytesAtDestroy: trace.currentWasmBytes() })
+      } finally { stopGpu?.() }
+    })
     ort.env.webgpu.device = device
-    stopGpu = observeGpu(device, trace)
+    stopGpu = observeGpu(device, trace, {
+      beforeCreate(size, outstanding) {
+        try { checkCapacity(size, outstanding) } catch (error) {
+          gpuFailure ??= error instanceof Error ? error : new Error(String(error))
+          throw error
+        }
+      },
+      onFailure(error) { gpuFailure ??= error },
+    })
+    if (isFixture) {
+      // The tiny ONNX may be placed on CPU by ORT. Exercise the diagnostic
+      // allocation and teardown hooks independently of operator placement.
+      const probeBuffer = device.createBuffer({ size: 4, usage: GPUBufferUsage.COPY_DST })
+      try { device.queue.writeBuffer(probeBuffer, 0, new Uint32Array([1])) }
+      finally { probeBuffer.destroy() }
+    }
+    report('GPU デバイス制限', { maxBufferSize: device.limits.maxBufferSize,
+      maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
+      maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage })
     report('GPU デバイス初期化完了', { completed: true, milliseconds: performance.now() - gpuStarted })
     let externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>
     if (prepared) {
@@ -271,15 +327,27 @@ async function run(job: Job, report: Reporter): Promise<Result> {
       weights = await openExternalWeights(saved, source, paths, tracker.read, trace)
       externalData = weights.externalData
     }
-    report('セッション作成開始', { referenceBytes: stage?.external_reference_bytes, backend: runtime.backend })
+    if (weights) {
+      const opened = weights
+      resources.own(opened, '外部重み参照', () => opened.close())
+    }
+    checkCapacity(0, 0)
+    report('セッション作成開始', { referenceBytes: stage?.external_reference_bytes, backend: runtime.backend,
+      disabledOptimizers: 'ConstantFolding' })
     const start = performance.now()
-    session = await ort.InferenceSession.create(graph, {
+    const session = await ort.InferenceSession.create(graph, {
       executionProviders: ['webgpu'], externalData, preferredOutputLocation: 'cpu',
       extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' },
     })
+    resources.own(session, 'ORT セッション', async () => {
+      report('セッション解放開始')
+      await session.release()
+      report('セッション解放完了')
+    })
+    checkCapacity(0, trace.currentGpuBytes())
     report('セッション作成完了', { completed: true, milliseconds: performance.now() - start })
     tracker?.flush()
-    weights?.close()
+    if (weights) await resources.release(weights)
     weights = undefined
     if (prepared) {
       prepared.graph = new ArrayBuffer(0)
@@ -290,11 +358,15 @@ async function run(job: Job, report: Reporter): Promise<Result> {
         session.inputNames.some(name => !Object.hasOwn(job.inputs, name))) throw new Error('セッション入力の名前が一致しません。')
     for (const name of session.inputNames) {
       validatePacket(job.inputs[name], stage?.inputs.find(s => s.name === name))
-      feeds[name] = ortTensor(ort.Tensor, job.inputs[name])
+      const tensor = ortTensor(ort.Tensor, job.inputs[name])
+      resources.own(tensor, '入力 Tensor', () => tensor.dispose())
+      feeds[name] = tensor
     }
     report('推論開始')
     const inferenceStarted = performance.now()
-    outputs = await session.run(feeds)
+    const outputs = await session.run(feeds)
+    for (const tensor of Object.values(outputs)) resources.own(tensor, '出力 Tensor', () => tensor.dispose())
+    checkCapacity(0, trace.currentGpuBytes())
     report('推論完了・CPU 出力回収', { completed: true, milliseconds: performance.now() - inferenceStarted, target: job.kind })
     const packets: Packets = {}
     for (const name of session.outputNames) {
@@ -318,28 +390,18 @@ async function run(job: Job, report: Reporter): Promise<Result> {
   } finally {
     const releaseStarted = performance.now()
     clearInterval(interval)
-    tracker?.flush()
     try {
-      try {
-        weights?.close()
-      } finally {
-      try {
-        for (const tensor of new Set([...Object.values(feeds), ...Object.values(outputs ?? {})])) tensor.dispose()
-      } finally {
-      if (session) {
-        report('セッション解放開始')
-        await session.release()
-        report('セッション解放完了')
-      }
-      }
-      }
+      tracker?.flush()
     } finally {
-      try { stopGpu?.() } finally {
-        try { device?.destroy() } finally {
-          try { trace.close() } finally { ort.setOrtTrace() }
-        }
+      try {
+        const released = await resources.close()
+        const failures = released.filter(item => item.outcome === 'failed')
+        report('Memory Sweeper · 解放処理結果', { completed: failures.length === 0, released, releasedCount: released.length - failures.length, failureCount: failures.length,
+          physicalRelease: '未確認', milliseconds: performance.now() - releaseStarted })
+        if (failures.length) throw new AggregateError(failures.map(item => item.error), 'リソース解放に失敗しました。')
+      } finally {
+        try { trace.close() } finally { ort.setOrtTrace() }
       }
-      report('GPU デバイス破棄要求完了', { completed: true, milliseconds: performance.now() - releaseStarted })
     }
   }
 }

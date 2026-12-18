@@ -46,8 +46,11 @@ export function workerRunner(signal: AbortSignal, report: Reporter): Runner {
       if (onAbort) signal.removeEventListener('abort', onAbort)
       if (onPageHide) window.removeEventListener('pagehide', onPageHide)
       window.clearTimeout(timeout)
+      worker.onmessage = null
+      worker.onerror = null
+      worker.onmessageerror = null
       worker.terminate()
-      report(label + ' · Worker 終了要求完了')
+      report(label + ' · Worker 終了要求完了', { completed: true, physicalRelease: '未確認' })
       if (succeeded) report(label + ' · 検査完了')
     }
   }

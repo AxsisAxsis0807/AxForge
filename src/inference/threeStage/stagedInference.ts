@@ -1,12 +1,12 @@
-import type { TokenCount } from './protocol'
 import { cachedFile, readManifest } from '../storage'
 import { fixture } from './fixture'
 import { checkedPackets } from './iframeProtocol'
-import { MemoryBudget, streamWeights } from './memoryBudget'
+import { bufferBytes, MemoryBudget, streamWeights, type WorkerBudget } from './memoryBudget'
 import type { Backend, Job, Reporter, Result } from './protocol'
-import { plan, type TensorSpec } from './recipe'
+import { plan } from './recipe'
 import { checkedGraph, decodeBase64, graphSpec, maxGraphBytes } from './realStage'
-import { elementTypes, transferList, type Packets } from './tensors'
+import { transferList, type Packets } from './tensors'
+import { stageMemory, tensorBytes } from './partitionLoad'
 import type { BlobWeights } from './stagedWeights'
 import { chunkLimit, weightPlan } from './weightRanges'
 
@@ -23,41 +23,9 @@ export type StageCommand = { action: 'prepare'; target: number; graph: ArrayBuff
   { action: 'begin'; target: number; graph: ArrayBuffer; blobWeights?: BlobWeights } |
   { action: 'chunk'; target: number; name: string; offset: number; buffer: ArrayBuffer } |
   { action: 'seal'; target: number } |
-  { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; contextTokens?: number; discardFinalState?: boolean } |
+  { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; governor?: WorkerBudget; contextTokens?: number; discardFinalState?: boolean } |
   { action: 'cancel' } | { action: 'probe' } | { action: 'blob-probe'; sample: File }
 type Command = (stage: number, id: number, fields: StageCommand, transfer?: ArrayBuffer[]) => Promise<Record<string, unknown>>
-
-function tensorBytes(specs: TensorSpec[], sequence: number, total: number) {
-  const symbols: Record<string, number> = { batch_size: 1, sequence_length: sequence, total_token_count: sequence,
-    total_sequence_length: total, past_sequence_length: total - sequence, num_logits_to_keep: 1 }
-  const widths = { float32: 4, float16: 2, int64: 8, int32: 4, bool: 1 }
-  return specs.reduce((bytes, spec) => {
-    const size = spec.shape.reduce<number>((product, axis) => {
-      const dimension = typeof axis === 'number' ? axis : symbols[axis ?? '']
-      if (!Number.isSafeInteger(dimension)) throw new Error('テンソル予算の次元が不明です: ' + spec.name)
-      return product * dimension
-    }, widths[elementTypes[spec.elem_type]])
-    return bytes + size
-  }, 0)
-}
-
-export function preflightModel(budget: MemoryBudget, tokens: number, count: TokenCount) {
-  const state = tensorBytes(plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_'))), tokens, tokens)
-  budget.check('初期推論状態の確保', state, '親ページ')
-  for (let step = 0; step < count; step++) {
-    const sequence = step ? 1 : tokens
-    const total = tokens + step
-    const stateBytes = tensorBytes(plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_'))), sequence, total)
-    for (const target of [0, 1, 2, 3]) {
-      const spec = graphSpec(target)
-      const feeds = tensorBytes(spec.inputs, sequence, total)
-      const outputs = tensorBytes(spec.outputs, sequence, total)
-      // All referenced weight bytes are a logical payload estimate for session initialization.
-      budget.check('推論工程の事前見積もり', spec.referenceBytes + stateBytes + feeds + 2 * outputs + 3 * maxGraphBytes,
-        '親ページ・実行側 Worker', target)
-    }
-  }
-}
 
 export async function runStagedJob(
   job: ModelJob, transfer: ArrayBuffer[], retained: number, id: number, command: Command, origins: string[],
@@ -69,7 +37,8 @@ export async function runStagedJob(
   const preparation = (origins.findIndex(origin => new URL(origin).hostname !== new URL(executionOrigin).hostname) + 1) ||
     origins.findIndex(origin => origin !== executionOrigin) + 1
   const spec = graphSpec(target)
-  const feeds = transferList(job.inputs).reduce((total, buffer) => total + buffer.byteLength, 0)
+  const feeds = bufferBytes(transferList(job.inputs))
+  const clones = feeds - bufferBytes(transfer)
   const baseBytes = retained + feeds
   // Source and reconstructed graph plus digest input copies. OPFS File handles are not buffered.
   const graphReserve = target < 0 ? 4096 : 4 * maxGraphBytes
@@ -105,9 +74,10 @@ export async function runStagedJob(
     report('ステージ予算内訳', { context: origins[stage - 1], stage, graphBytes: prepared.byteLength,
       feedBytes: feeds, retainedBytes: retained, estimatedOutputBytes: outputs, maxTensorReadBytes: weights.largestRead,
       route, stagedDiskBytes: route === 'B' ? weights.bytes : 0, estimatedWeightPayloadBytes: Math.max(weights.bytes, spec.referenceBytes) })
-    const inferenceBytes = baseBytes + feeds + Math.max(weights.bytes, spec.referenceBytes) + 2 * weights.largestRead + 2 * outputs +
-      2 * prepared.byteLength + (job.backend === 'JSPI' ? chunkLimit : 0)
-    budget.check('セッション・GPU・推論', inferenceBytes, origins[stage - 1], stage)
+    const estimate = stageMemory(job.backend, { retained, feeds, clones, outputs, graph: prepared.byteLength,
+      weights: weights.bytes, largest: weights.largestRead })
+    const governor = { hostBytes: estimate.hostBytes, limit: budget.limit, reserve: budget.reserve }
+    budget.check('セッション・GPU・推論', estimate.parts, origins[stage - 1], stage)
     let sample: File | undefined
     if (target < 0 && route === 'A') {
       const root = await navigator.storage.getDirectory()
@@ -135,17 +105,19 @@ export async function runStagedJob(
       files.set(name, file)
     }
     if (route === 'A') {
-      const graph = prepared
-      const blobWeights = { revision: plan.revision, ranges: weights.ranges,
-        files: spec.names.map(name => ({ name, size: files.get(name)!.size, file: files.get(name)! })) }
-      prepared = undefined
-      begun = true
-      const started = performance.now()
-      const ready = await command(stage, id, { action: 'begin', target, graph, blobWeights }, [graph])
-      if (ready.bytes !== weights.bytes || ready.route !== 'A' || ready.target !== target || ready.revision !== plan.revision) throw new Error('Blob 供給の受信確認が不正です。')
-      files.clear()
-      report('親 OPFS File の構造化クローン受信確認', { route, stage, target, milliseconds: performance.now() - started,
-        readBytes: 0, referencedBytes: weights.bytes, completed: true })
+      await budget.phase('Blob 参照供給', executionOrigin, { retained, feeds, graph: prepared.byteLength }, async () => {
+        const graph = prepared!
+        const blobWeights = { revision: plan.revision, ranges: weights.ranges,
+          files: spec.names.map(name => ({ name, size: files.get(name)!.size, file: files.get(name)! })) }
+        prepared = undefined
+        begun = true
+        const started = performance.now()
+        const ready = await command(stage, id, { action: 'begin', target, graph, blobWeights }, [graph])
+        if (ready.bytes !== weights.bytes || ready.route !== 'A' || ready.target !== target || ready.revision !== plan.revision) throw new Error('Blob 供給の受信確認が不正です。')
+        files.clear()
+        report('親 OPFS File の構造化クローン受信確認', { route, stage, target, milliseconds: performance.now() - started,
+          readBytes: 0, referencedBytes: weights.bytes, completed: true })
+      }, stage)
     } else {
       const graphBytes = prepared.byteLength
       const transferBase = baseBytes + graphBytes
@@ -183,8 +155,8 @@ export async function runStagedJob(
       }, stage)
     }
     const stateStarted = performance.now()
-    const reply = await budget.phase('セッション・GPU・推論・解放', origins[stage - 1], inferenceBytes, () =>
-      command(stage, id, { action: 'infer', target, packets: job.inputs, backend: job.backend,
+    const reply = await budget.phase('セッション・GPU・推論・解放', origins[stage - 1], estimate.parts, () =>
+      command(stage, id, { action: 'infer', target, packets: job.inputs, backend: job.backend, governor,
         sentAt: performance.timeOrigin + performance.now(), contextTokens: total, discardFinalState: job.kind === 'decoder' && !!job.discardFinalState }, transfer), stage)
     completed = true
     report('ステージ状態受領', { context: origins[stage - 1], stage,

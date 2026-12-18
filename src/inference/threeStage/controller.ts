@@ -1,4 +1,7 @@
 import type { TokenCount } from './protocol'
+import { bufferBytes, type MemoryBudget, type WorkerBudget } from './memoryBudget'
+import { preflightModel, stageMemory, tensorBytes } from './partitionLoad'
+import { graphSpec, maxGraphBytes } from './realStage'
 import { fixture, compareFixture, fixtureInputs } from './fixture'
 import { workerRunner } from './workerRunner'
 import { plan } from './recipe'
@@ -18,17 +21,26 @@ export async function withDiagnosticLock<T>(real: boolean, task: () => Promise<T
     : task())
 }
 
-export async function runFixture(backend: Backend, signal: AbortSignal, report: Reporter, runStage?: StageRun) {
+export async function runFixture(backend: Backend, signal: AbortSignal, report: Reporter, runStage?: StageRun, budget?: MemoryBudget) {
   return withDiagnosticLock(false, async () => {
     const run = workerRunner(signal, report)
+    const runSmall = (graph: string, inputs: Packets, transfer: ArrayBuffer[], retained: number, label: string) => {
+      const feeds = bufferBytes(transferList(inputs))
+      const estimate = stageMemory(backend, { feeds, retained, clones: feeds - bufferBytes(transfer),
+        graph: atob(graph).length, weights: atob(fixture.weights).length, largest: atob(fixture.weights).length,
+        outputs: tensorBytes(fixture.stages.at(-1)!.outputs, 1, 1) + 64 })
+      const task = () => run({ kind: 'fixture', graph, weights: fixture.weights, inputs, backend,
+        governor: budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: estimate.hostBytes } }, transfer, label)
+      return budget ? budget.phase('小型 Worker', label, estimate.parts, task) : task()
+    }
     const inputs = fixtureInputs()
-    const reference = (await run({ kind: 'fixture', graph: fixture.full, weights: fixture.weights, inputs, backend },
-      transferList(inputs), '小型・分割前')).packets!
-    const output = await sequential(fixture.stages, fixtureInputs(), runStage ?? (async (step, feeds, transfer) => {
+    const reference = (await runSmall(fixture.full, inputs, transferList(inputs), 0, '小型・分割前')).packets!
+    const referenceBytes = bufferBytes(transferList(reference))
+    const output = await sequential(fixture.stages, fixtureInputs(), async (step, feeds, transfer, retained) => {
+      if (runStage) return runStage(step, feeds, transfer, retained + referenceBytes)
       const stage = fixture.stages.find(s => s.stage === step.stage)!
-      return (await run({ kind: 'fixture', graph: stage.graph, weights: fixture.weights, inputs: feeds, backend },
-        transfer, '小型 Stage ' + step.stage)).packets!
-    }))
+      return (await runSmall(stage.graph, feeds, transfer, retained + referenceBytes, '小型 Stage ' + step.stage)).packets!
+    })
     return compareFixture(reference, output, report)
   })
 }
@@ -90,26 +102,41 @@ export type ModelExecution = {
   preflight: (inputTokens: number, count: TokenCount) => void
 }
 
-export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution) {
+export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution, budget?: MemoryBudget) {
   return withDiagnosticLock(true, async () => {
     const run = workerRunner(signal, report)
     const preparationStart = performance.now()
+    budget?.check('固定キャッシュ検証', { graphAndDigestCopies: 4 * maxGraphBytes }, '親 Worker')
     const checked = await run({ kind: 'verify', exactRanges: !!execution }, [], '固定キャッシュ')
     if (checked.hashes?.length !== 3) throw new Error('分割グラフを検証できませんでした。')
-    const tokenized = await run({ kind: 'tokenize', prompt }, [], 'トークナイザー')
+    const governor: WorkerBudget | undefined = budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: 0 }
+    const tokenized = await run({ kind: 'tokenize', prompt, governor }, [], 'トークナイザー')
     if (!tokenized.ids?.length) throw new Error('入力トークンを生成できませんでした。')
     report('入力トークン計測', { inputTokens: tokenized.ids.length, requestedOutputTokens: count })
     report('モデル準備完了', { completed: true, milliseconds: performance.now() - preparationStart })
     execution?.preflight(tokenized.ids.length, count)
-    const runModel = (job: ModelJob, transfer: ArrayBuffer[], label: string, retainedBytes: number) =>
-      execution ? execution.run(job, transfer, retainedBytes) : run(job, transfer, label)
+    if (budget && !execution) preflightModel(budget, tokenized.ids.length, count, backend)
+    const runModel = (job: ModelJob, transfer: ArrayBuffer[], label: string, retained: number) => {
+      if (execution) return execution.run(job, transfer, retained)
+      if (!budget) return run(job, transfer, label)
+      const spec = graphSpec(job.kind === 'embedding' ? 0 : job.stage)
+      const sequence = job.kind === 'embedding' ? job.inputs.input_ids.dims[1] :
+        Object.values(job.inputs).find(packet => packet.dims.length === 3 && packet.dims[2] === 2560)?.dims[1]
+      if (!sequence) throw new Error('テンソル予算の系列長が不明です。')
+      const feeds = bufferBytes(transferList(job.inputs))
+      const estimate = stageMemory(backend, { retained, feeds, clones: feeds - bufferBytes(transfer),
+        graph: maxGraphBytes, weights: spec.referenceBytes, largest: spec.part?.max_external_tensor_bytes ?? spec.referenceBytes,
+        outputs: tensorBytes(spec.outputs, sequence, job.kind === 'decoder' ? job.contextTokens ?? sequence : sequence) })
+      return budget.phase('Sequential セッション・GPU・推論', label, estimate.parts, () =>
+        run({ ...job, governor: { limit: budget.limit, reserve: budget.reserve, hostBytes: estimate.hostBytes } }, transfer, label))
+    }
     const { generated, started } = await generateTokens(tokenized.ids, count, backend, signal, (phase, values) => {
       if (phase === '実 4B トークン計算完了' && values?.token === 1) {
         report('初回トークン TTFT', { completed: true, milliseconds: performance.now() - preparationStart })
       }
       report(phase, values)
     }, runModel)
-    const decoded = await run({ kind: 'decode', ids: generated }, [], 'デコード')
+    const decoded = await run({ kind: 'decode', ids: generated, governor }, [], 'デコード')
     return { ids: generated, text: decoded.text ?? '', milliseconds: performance.now() - started }
   })
 }

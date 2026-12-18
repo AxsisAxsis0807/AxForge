@@ -1,15 +1,17 @@
+import type { WorkerBudget } from './memoryBudget'
 import type { Packet, Packets } from './tensors'
 export const diagnosticTokenCounts = [1, 2, 4, 8, 16] as const
 export type TokenCount = typeof diagnosticTokenCounts[number]
 export type Backend = 'Asyncify' | 'JSPI'
 type Prepared = { graph: ArrayBuffer; maxRead: number; files?: File[] }
 export type Job =
-  | { kind: 'tokenize'; prompt: string }
-  | { kind: 'decode'; ids: number[] }
-  | { kind: 'embedding'; inputs: Packets; backend: Backend; prepared?: Prepared }
-  | { kind: 'decoder'; stage: number; inputs: Packets; backend: Backend; discardFinalState?: boolean; contextTokens?: number; prepared?: Prepared }
-  | { kind: 'fixture'; graph: string; weights: string; inputs: Packets; backend: Backend; prepared?: Prepared }
+  | { kind: 'tokenize'; prompt: string; governor?: WorkerBudget }
+  | { kind: 'decode'; ids: number[]; governor?: WorkerBudget }
+  | { kind: 'embedding'; inputs: Packets; backend: Backend; prepared?: Prepared; governor?: WorkerBudget }
+  | { kind: 'decoder'; stage: number; inputs: Packets; backend: Backend; discardFinalState?: boolean; contextTokens?: number; prepared?: Prepared; governor?: WorkerBudget }
+  | { kind: 'fixture'; graph: string; weights: string; inputs: Packets; backend: Backend; prepared?: Prepared; governor?: WorkerBudget }
   | { kind: 'probe' }
+  | { kind: 'runtime-probe'; backend: Backend }
   | { kind: 'verify'; exactRanges?: boolean }
 export type Result = { packets?: Packets; ids?: number[]; text?: string; hashes?: string[]; stageBytes?: number[]; environment?: Record<string, unknown> }
 export type JournalEvent = { phase: string; at: number; values?: Record<string, unknown> }

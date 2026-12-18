@@ -2,7 +2,12 @@
 
 import type { InitializationSnapshot, InitializationTrace } from './initializationTrace'
 
-export function observeGpu(device: GPUDevice, trace: InitializationTrace) {
+type GpuPolicy = {
+  beforeCreate?: (requestedBytes: number, outstandingBytes: number, staging: boolean) => void
+  onFailure?: (error: Error) => void
+}
+
+export function observeGpu(device: GPUDevice, trace: InitializationTrace, policy?: GpuPolicy) {
   const restores: (() => void)[] = []
   const staging = new WeakSet<GPUBuffer>()
   const submitted = new WeakMap<GPUCommandBuffer, number>()
@@ -39,6 +44,14 @@ export function observeGpu(device: GPUDevice, trace: InitializationTrace) {
     trace.sampleGpu(stats)
     let buffer: GPUBuffer
     try {
+      if (policy && Number.isSafeInteger(size) && size >= 0) {
+        if (size > device.limits.maxBufferSize) {
+          const error = new Error('GPUBuffer 要求が maxBufferSize を超えます。')
+          policy.onFailure?.(error)
+          throw error
+        }
+        policy.beforeCreate?.(size, stats.bytesWithoutObservedDestroy, isStaging)
+      }
       buffer = original.call(this, descriptor)
     } catch (error) {
       end({ error: String(error).slice(0, 300) }, true)
@@ -106,6 +119,7 @@ export function observeGpu(device: GPUDevice, trace: InitializationTrace) {
   const error = (event: GPUUncapturedErrorEvent) => {
     const kind = event.error.constructor.name
     const allocation = typeof GPUOutOfMemoryError !== 'undefined' && event.error instanceof GPUOutOfMemoryError
+    if (allocation) policy?.onFailure?.(new Error('WebGPU Out of Memory: ' + event.error.message))
     trace.mark('gpu-error', 'api', {
       kind, message: event.error.message.slice(0, 300), failureKind: allocation ? 'allocation-failed' : 'gpu-error',
     })
@@ -113,6 +127,7 @@ export function observeGpu(device: GPUDevice, trace: InitializationTrace) {
   device.addEventListener('uncapturederror', error)
   void device.lost.then((info) => {
     if (active && info.reason !== 'destroyed') {
+      policy?.onFailure?.(new Error('WebGPU Device Lost: ' + info.message))
       trace.mark('gpu-lost', 'api', { reason: info.reason, message: info.message.slice(0, 300) })
       trace.flush()
     }

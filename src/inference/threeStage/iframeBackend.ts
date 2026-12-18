@@ -1,7 +1,8 @@
+import { preflightModel } from './partitionLoad'
 import type { TokenCount } from './protocol'
-import { generateDiagnostic, runFixture, verifyIframeCache } from './controller'
+import { generateDiagnostic, runFixture, verifyIframeCache, withDiagnosticLock } from './controller'
 import { checkedPackets, iframeVersion, isEnvelope, stageIds, stageUrl, type ReplyKind, type RequestKind, type StageId } from './iframeProtocol'
-import { runStagedJob, preflightModel, type StageCommand, type WeightRoute } from './stagedInference'
+import { runStagedJob, type StageCommand, type WeightRoute } from './stagedInference'
 import { MemoryBudget } from './memoryBudget'
 import type { Backend, Reporter } from './protocol'
 import type { Step } from './sequential'
@@ -285,28 +286,30 @@ export class CrossSiteIframeBackend {
     const operation = this.operation = new AbortController()
     this.state = 'running'
     try {
-      const environments = []
-      for (const client of this.stages) {
-        operation.signal.throwIfAborted()
-        let value: Record<string, unknown> | undefined
-        try {
-          const reply = await client.command(++this.runId, { action: 'probe' }, [], report)
-          value = reply.environment as Record<string, unknown> | undefined
-        } catch (error) {
+      return await withDiagnosticLock(false, async () => {
+        const environments = []
+        for (const client of this.stages) {
           operation.signal.throwIfAborted()
-          report('iframe Worker 環境検査失敗', { context: client.origin, error: String(error) })
+          let value: Record<string, unknown> | undefined
+          try {
+            const reply = await client.command(++this.runId, { action: 'probe' }, [], report)
+            value = reply.environment as Record<string, unknown> | undefined
+          } catch (error) {
+            operation.signal.throwIfAborted()
+            report('iframe Worker 環境検査失敗', { context: client.origin, error: String(error) })
+          }
+          let crossOriginBlob = false
+          try {
+            const reply = await client.command(++this.runId, { action: 'blob-probe', sample: new File(['abc'], 'probe.bin') }, [], report)
+            crossOriginBlob = reply.crossOriginBlob === true
+          } catch (error) {
+            operation.signal.throwIfAborted()
+            report('別 origin File 供給不可', { context: client.origin, error: String(error) })
+          }
+          environments.push({ worker: false, ...value, messageChannel: true, crossOriginIframe: true, crossOriginBlob })
         }
-        let crossOriginBlob = false
-        try {
-          const reply = await client.command(++this.runId, { action: 'blob-probe', sample: new File(['abc'], 'probe.bin') }, [], report)
-          crossOriginBlob = reply.crossOriginBlob === true
-        } catch (error) {
-          operation.signal.throwIfAborted()
-          report('別 origin File 供給不可', { context: client.origin, error: String(error) })
-        }
-        environments.push({ worker: false, ...value, messageChannel: true, crossOriginIframe: true, crossOriginBlob })
-      }
-      return environments
+        return environments
+      })
     } finally {
       if (this.operation === operation) {
         this.operation = undefined
@@ -338,11 +341,11 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B') {
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0) {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
-    const budget = new MemoryBudget(limit, report)
+    const budget = new MemoryBudget(limit, report, reserve)
     const operation = this.operation = new AbortController()
     this.state = 'running'
     this.staged = true
@@ -365,13 +368,12 @@ export class CrossSiteIframeBackend {
     try {
       if (prompt === undefined) {
         return await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>
-            dispatch({ kind: 'fixture', stage: step.stage, inputs, backend: runtime }, transfer, retained).then(result => result.packets!))
+            dispatch({ kind: 'fixture', stage: step.stage, inputs, backend: runtime }, transfer, retained).then(result => result.packets!), budget)
       }
-      budget.check('キャッシュ検証', 4 * 2 * 1024 * 1024, '親 origin Worker')
       return await generateDiagnostic(prompt, count, runtime, operation.signal, report, {
-        preflight: (inputTokens, requested) => preflightModel(budget, inputTokens, requested),
+        preflight: (inputTokens, requested) => preflightModel(budget, inputTokens, requested, runtime),
         run: dispatch,
-      })
+      }, budget)
     } finally {
       if (this.stopping) await this.stopping
       this.staged = false

@@ -1,3 +1,4 @@
+import type { WorkerBudget } from './memoryBudget'
 import { fixture } from './fixture'
 import { embedding, hash, plan, reconstruct, type TensorSpec } from './recipe'
 import { checkedPackets } from './iframeProtocol'
@@ -127,7 +128,20 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     signal.throwIfAborted()
     if (request.action === 'probe') {
       if (transaction || cleanupInProgress) throw new Error('一時 OPFS は処理中です。')
-      return workerRunner(signal, report)({ kind: 'probe' }, [], 'iframe Stage ' + stage)
+      const run = workerRunner(signal, report)
+      const { environment } = await run({ kind: 'probe' }, [], 'iframe Stage ' + stage)
+      async function testRuntime(backend: 'JSPI' | 'Asyncify') {
+        try {
+          return (await run({ kind: 'runtime-probe', backend }, [], 'iframe Stage ' + stage)).environment?.supported === true
+        } catch (error) {
+          signal.throwIfAborted()
+          report(backend + ' 利用不可', { error: String(error) })
+          return false
+        }
+      }
+      const jspi = await testRuntime('JSPI')
+      const asyncify = await testRuntime('Asyncify')
+      return { environment: { ...environment, jspi, asyncify } }
     }
     if (request.action === 'blob-probe') {
       const { sample } = request
@@ -250,9 +264,14 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         : target === 0
         ? { kind: 'embedding', backend, inputs }
         : { kind: 'decoder', stage: target, backend, inputs, contextTokens: contextTokens as number, discardFinalState: request.discardFinalState === true }
+      const governor = request.governor as WorkerBudget | undefined
+      if (governor && (![governor.limit, governor.reserve, governor.hostBytes].every(Number.isSafeInteger) ||
+          governor.limit < 1 || governor.reserve < 0 || governor.hostBytes < 0 || governor.reserve + governor.hostBytes >= governor.limit)) {
+        throw new Error('実行側メモリ予算の形式が不正です。')
+      }
       const graph = active.graph
       active.running = workerRunner(active.abort.signal, report)(
-        { ...job, prepared: { graph, maxRead: active.weights.largestRead, files: active.mode === 'direct' ? active.files : undefined } }, [graph, ...transferList(inputs)], 'iframe Stage ' + stage)
+        { ...job, governor, prepared: { graph, maxRead: active.weights.largestRead, files: active.mode === 'direct' ? active.files : undefined } }, [graph, ...transferList(inputs)], 'iframe Stage ' + stage)
       const result = await active.running
       const packets: Packets = checkedPackets(result.packets, spec.outputs.filter(output =>
         !('discardFinalState' in job && job.discardFinalState && output.name.startsWith('present'))))

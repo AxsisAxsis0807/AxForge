@@ -8,6 +8,8 @@ export type Stage = {
   external_locations: string[]
   external_reference_bytes: number
   graph_bytes: number
+  max_external_tensor_bytes: number
+  layers: number[]
   sha256: string
   recipe: (string | number[])[]
 }

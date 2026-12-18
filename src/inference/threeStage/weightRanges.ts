@@ -108,3 +108,22 @@ export function packedPosition(ranges: WeightRange[], name: string, offset: numb
   if (!range) throw new Error('供給された外部重みの範囲外です。')
   return range.packedOffset + offset - range.offset
 }
+
+// Byte union over sharded addresses. Repeated references in one graph and
+// overlap across graphs are computed separately by the caller.
+export function uniqueWeightBytes(ranges: readonly WeightRange[]) {
+  const ordered = [...ranges].sort((a, b) => a.name.localeCompare(b.name) || a.offset - b.offset)
+  let name: string | undefined
+  let end = 0
+  let bytes = 0
+  for (const range of ordered) {
+    if (name !== range.name) {
+      name = range.name
+      end = 0
+    }
+    const next = range.offset + range.length
+    bytes += Math.max(0, next - Math.max(end, range.offset))
+    end = Math.max(end, next)
+  }
+  return bytes
+}
