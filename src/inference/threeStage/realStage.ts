@@ -265,8 +265,8 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         ? { kind: 'embedding', backend, inputs }
         : { kind: 'decoder', stage: target, backend, inputs, contextTokens: contextTokens as number, discardFinalState: request.discardFinalState === true }
       const governor = request.governor as WorkerBudget | undefined
-      if (governor && (![governor.limit, governor.reserve, governor.hostBytes].every(Number.isSafeInteger) ||
-          governor.limit < 1 || governor.reserve < 0 || governor.hostBytes < 0 || governor.reserve + governor.hostBytes >= governor.limit)) {
+      if (!governor || ![governor.limit, governor.reserve, governor.hostBytes].every(Number.isSafeInteger) ||
+          governor.limit < 1 || governor.reserve < 0 || governor.hostBytes < 0 || governor.reserve + governor.hostBytes >= governor.limit) {
         throw new Error('実行側メモリ予算の形式が不正です。')
       }
       const graph = active.graph

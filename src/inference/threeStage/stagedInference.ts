@@ -23,7 +23,7 @@ export type StageCommand = { action: 'prepare'; target: number; graph: ArrayBuff
   { action: 'begin'; target: number; graph: ArrayBuffer; blobWeights?: BlobWeights } |
   { action: 'chunk'; target: number; name: string; offset: number; buffer: ArrayBuffer } |
   { action: 'seal'; target: number } |
-  { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; governor?: WorkerBudget; contextTokens?: number; discardFinalState?: boolean } |
+  { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; governor: WorkerBudget; contextTokens?: number; discardFinalState?: boolean } |
   { action: 'cancel' } | { action: 'probe' } | { action: 'blob-probe'; sample: File }
 type Command = (stage: number, id: number, fields: StageCommand, transfer?: ArrayBuffer[]) => Promise<Record<string, unknown>>
 

@@ -80,7 +80,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
         channel.port1.onmessage = () => resolve(true)
         setTimeout(() => resolve(false), 150)
       })
-      frames[0].postMessage({ version: 2, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
+      frames[0].postMessage({ version: 3, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
       const result = await heard
       channel.port1.close()
       return result
@@ -98,12 +98,25 @@ async function checkProtocol(context, origin, wrongOrigin) {
         channel.port1.onmessage = () => resolve(true)
         setTimeout(() => resolve(false), 150)
       })
-      parent.frames[0].postMessage({ version: 2, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
+      parent.frames[0].postMessage({ version: 3, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
       const result = await heard
       channel.port1.close()
       return result
     }, origin)
     assert.equal(wrongSource, false)
+
+    const oldVersion = await page.evaluate(async origin => {
+      const channel = new MessageChannel()
+      const heard = new Promise(resolve => {
+        channel.port1.onmessage = () => resolve(true)
+        setTimeout(() => resolve(false), 150)
+      })
+      frames[0].postMessage({ version: 2, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
+      const result = await heard
+      channel.port1.close()
+      return result
+    }, origin)
+    assert.equal(oldVersion, false)
 
     const result = await page.evaluate(async origin => {
       const channel = new MessageChannel()
@@ -114,7 +127,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
         receive?.()
       }
       const send = (kind, requestId, runId = 0, fields = {}, transfer = []) => {
-        channel.port1.postMessage({ version: 2, stage: 1, kind, requestId, runId, ...fields }, transfer)
+        channel.port1.postMessage({ version: 3, stage: 1, kind, requestId, runId, ...fields }, transfer)
       }
       async function waitFor(count) {
         if (messages.length >= count) return
@@ -127,7 +140,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
           }
         })
       }
-      frames[0].postMessage({ version: 2, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
+      frames[0].postMessage({ version: 3, stage: 1, kind: 'connect', requestId: 1, runId: 0 }, origin, [channel.port2])
       await waitFor(1)
       send('init', 2)
       await waitFor(2)
@@ -257,7 +270,11 @@ async function main() {
         window.blobFault = ''
         const send = MessagePort.prototype.postMessage
         MessagePort.prototype.postMessage = function (data, ...args) {
-          if (data?.blobWeights && window.blobFault) {
+          if (data?.action === 'infer' && window.blobFault === 'governor') {
+            delete data.governor
+            window.blobFault = ''
+          }
+          if (data?.blobWeights && window.blobFault !== 'governor' && window.blobFault) {
             if (window.blobFault === 'revision') data.blobWeights.revision = '0'.repeat(40)
             if (window.blobFault === 'range') data.blobWeights.ranges[0].offset++
             if (window.blobFault === 'file') data.blobWeights.files[0].size++
@@ -267,7 +284,7 @@ async function main() {
         }
         return (await file.getFile()).name
       })
-      for (const [fault, expected] of [['revision', /リビジョン/], ['range', /範囲が一致しません/], ['file', /ファイル名または容量/]]) {
+      for (const [fault, expected] of [['revision', /リビジョン/], ['range', /範囲が一致しません/], ['file', /ファイル名または容量/], ['governor', /メモリ予算の形式/]]) {
         await page.evaluate(value => { window.blobFault = value }, fault)
         await supply.click()
         await iframePanel.getByRole('alert').filter({ hasText: expected }).waitFor()
@@ -284,7 +301,8 @@ async function main() {
       await supply.click()
       await ranStaged()
       await iframePanel.getByRole('button', { name: /^12\./ }).click()
-      const { log } = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()))
+      const exported = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()))
+      const log = exported.log.slice(exported.log.findLastIndex(entry => entry.phase === 'iframe 実行経路'))
       const reads = log.filter(entry => entry.phase.endsWith('ORT Blob.slice 範囲要求'))
       assert.deepEqual([...new Set(reads.map(entry => entry.values.stage))], [1, 2, 3])
       assert.ok(reads.every(entry => entry.values.length > 0 && entry.values.length < Buffer.from(require('../src/inference/threeStage/fixture.json').weights, 'base64').length))
@@ -318,6 +336,10 @@ async function main() {
         for await (const key of root.keys()) if (key.startsWith('axforge-blob-fixture-')) return false
         return navigator.locks.request('axforge-auto-diagnostics-v1', { ifAvailable: true }, lock => !!lock)
       })
+      // Playwright receives out-of-process frame detach events asynchronously.
+      assert.equal(await frames.count(), 0)
+      await Promise.all(page.frames().slice(1).map(frame =>
+        page.waitForEvent('framedetached', { predicate: detached => detached === frame })))
       assert.equal(page.frames().length, 1)
       console.log('PASS: cross-site File supply with OPFS denial, JSPI range observations, invalid metadata rejection, output/state equality, cleanup and cache preservation')
       return
