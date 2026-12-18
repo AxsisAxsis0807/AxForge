@@ -1,7 +1,8 @@
 import type { TensorSpec } from './recipe'
 import { validatePacket, type Packets } from './tensors'
 
-export const iframeVersion = 3
+import { iframeVersion } from './buildIdentity'
+export { iframeVersion }
 export const stageIds = [1, 2, 3] as const
 export type StageId = typeof stageIds[number]
 export type Envelope = {

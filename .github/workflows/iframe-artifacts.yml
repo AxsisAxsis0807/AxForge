@@ -30,6 +30,7 @@ jobs:
       - run: npm run build -- --base=/AxForge/
       - run: npm run build -- --base=./ --outDir dist-stage
       - run: node tools/iframe/package-stage.mjs dist-stage
+      - run: node tools/iframe/check-artifacts.mjs dist dist-stage
       - uses: actions/upload-artifact@v4
         with:
           name: axforge-parent-pages

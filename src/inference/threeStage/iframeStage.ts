@@ -1,3 +1,4 @@
+import { buildIdentity, checkBuildIdentity } from './buildIdentity'
 import { fixture } from './fixture'
 import { checkedPackets, isEnvelope, stageIds, stageUrl, type Envelope, type ReplyKind } from './iframeProtocol'
 import { realStage } from './realStage'
@@ -23,8 +24,16 @@ function accept(event: MessageEvent<unknown>) {
     ports[0].close()
     return
   }
-  window.removeEventListener('message', accept)
   const port = ports[0]
+  try {
+    checkBuildIdentity(data.identity)
+  } catch (error) {
+    const { version, requestId, runId } = data
+    port.postMessage({ version, stage, requestId, runId, kind: 'error', error: String(error) })
+    port.close()
+    return
+  }
+  window.removeEventListener('message', accept)
   const specs = fixture.stages[stage - 1]
   const abort = new AbortController()
   let requestId = data.requestId
@@ -117,7 +126,7 @@ function accept(event: MessageEvent<unknown>) {
   }
   port.onmessageerror = release
   window.addEventListener('pagehide', release, { once: true })
-  reply(data, 'connected')
+  port.postMessage({ version: data.version, stage, requestId, runId: 0, kind: 'connected', identity: buildIdentity })
 }
 
 window.addEventListener('message', accept)

@@ -1,4 +1,5 @@
 /// <reference lib="webworker" />
+import { buildIdentity } from './buildIdentity'
 import { scratchDirectory } from './weightRanges'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
@@ -9,6 +10,10 @@ worker.onmessage = ({ data }) => {
 }
 async function write(data: { id: number; kind: string; buffer: ArrayBuffer; offset: number }) {
   try {
+    if (data.kind === 'identity') {
+      worker.postMessage({ id: data.id, identity: buildIdentity })
+      return
+    }
     if (data.kind === 'open') {
       const root = await navigator.storage.getDirectory()
       await root.removeEntry(scratchDirectory, { recursive: true }).catch(error => {

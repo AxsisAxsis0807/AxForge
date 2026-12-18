@@ -1,4 +1,5 @@
 import type { WorkerBudget } from './memoryBudget'
+import { checkBuildIdentity } from './buildIdentity'
 import { fixture } from './fixture'
 import { embedding, hash, plan, reconstruct, type TensorSpec } from './recipe'
 import { checkedPackets } from './iframeProtocol'
@@ -102,7 +103,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     }
   }
 
-  function io(active: Extract<Transaction, { mode: 'disk' }>, data: object, transfer: ArrayBuffer[] = [], ioSignal = active.abort.signal) {
+  function io(active: Extract<Transaction, { mode: 'disk' }>, data: { kind: string; offset?: number; buffer?: ArrayBuffer }, transfer: ArrayBuffer[] = [], ioSignal = active.abort.signal) {
     return new Promise<void>((resolve, reject) => {
       const { writer } = active
       const id = ++writerRequest
@@ -117,7 +118,14 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       const cancelled = () => finish(new DOMException('一時重み処理を中断しました。', 'AbortError'))
       if (ioSignal.aborted) return cancelled()
       ioSignal.addEventListener('abort', cancelled, { once: true })
-      writer.onmessage = ({ data }) => { if (data.id === id) finish(data.error ? new Error(data.error) : undefined) }
+      writer.onmessage = ({ data: reply }) => {
+        if (reply.id !== id) return
+        try {
+          if (reply.error) throw new Error(reply.error)
+          if (data.kind === 'identity') checkBuildIdentity(reply.identity)
+          finish()
+        } catch (error) { finish(error) }
+      }
       writer.onerror = event => { event.preventDefault(); finish(new Error(event.message || '一時書き込み Worker エラー')) }
       writer.onmessageerror = () => finish(new Error('一時書き込みの応答を復号できません。'))
       try { writer.postMessage({ ...data, id }, transfer) } catch (error) { finish(error) }
@@ -200,6 +208,8 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         if (generation !== epoch) throw new DOMException('外部重み供給を停止しました。', 'AbortError')
         const active = transaction = { mode: 'disk', target, id: request.runId, graph: graph.buffer, weights, writer, offset: 0, index: 0,
           sealed: false, writeMilliseconds: 0, ioBusy: false, unlock, lock, abort: new AbortController() }
+        await io(active, { kind: 'identity' })
+        report('一時保存 Worker 成果物照合完了', { completed: true })
         await io(active, { kind: 'open' })
         const { usage, quota } = await navigator.storage.estimate()
         if (typeof usage === 'number' && typeof quota === 'number' && weights.bytes > quota - usage) {

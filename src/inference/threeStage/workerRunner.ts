@@ -1,3 +1,4 @@
+import { checkBuildIdentity } from './buildIdentity'
 import type { Job, Reporter, Request, Result, WorkerMessage } from './protocol'
 
 type Runner = (job: Job, transfer: ArrayBuffer[], label: string) => Promise<Result>
@@ -24,12 +25,23 @@ export function workerRunner(signal: AbortSignal, report: Reporter): Runner {
           timeout = window.setTimeout(() => reject(new Error(label + ' の制限時間を超えました。')),
             job.kind === 'decoder' || job.kind === 'embedding' ? 30 * 60_000 : 120_000)
         }
-        armTimeout()
+        timeout = window.setTimeout(() => reject(new Error(label + ' のビルド識別応答がありません。')), 15_000)
         worker.onerror = event => { event.preventDefault(); reject(new Error(event.message || 'Worker エラー')) }
         worker.onmessageerror = () => reject(new Error('Worker 応答の読み取りに失敗しました。'))
+        let dispatched = false
         worker.onmessage = ({ data }: MessageEvent<WorkerMessage>) => {
-          if (data.id !== id) return
           try {
+            if ('identity' in data) {
+              if (dispatched) throw new Error('Worker の識別応答が重複しています。')
+              checkBuildIdentity(data.identity)
+              report(label + ' · Worker 成果物照合完了', { completed: true, identity: data.identity })
+              signal.throwIfAborted()
+              armTimeout()
+              worker.postMessage({ id, job } satisfies Request, transfer)
+              dispatched = true
+              return
+            }
+            if (!dispatched || data.id !== id) return
             if ('event' in data) {
               if (job.kind === 'verify' && data.event.phase === 'キャッシュ検査') armTimeout()
               report(label + ' · ' + data.event.phase, data.event.values)
@@ -38,7 +50,6 @@ export function workerRunner(signal: AbortSignal, report: Reporter): Runner {
             else resolve(data.result)
           } catch (error) { reject(error) }
         }
-        worker.postMessage({ id, job } satisfies Request, transfer)
       })
       succeeded = true
       return result
