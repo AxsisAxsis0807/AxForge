@@ -69,7 +69,7 @@ async function main() {
   const key = pipelineKey('revision', 'graph', 'JSPI', 'A', 1)
   const planBytes = { ranges: [], initializerRanges: [], bytes: 0, largestRead: 0 }
   const prepared = Uint8Array.of(1, 2, 3, 4).buffer
-  pipeline.remember(key, { graph: prepared, weights: planBytes })
+  pipeline.remember(key, { graph: prepared, weights: planBytes }, 1000)
   structuredClone(prepared, { transfer: [prepared] })
   const outbound = pipeline.read(key).graph
   assert.deepEqual(Array.from(new Uint8Array(outbound)), [1, 2, 3, 4])
@@ -81,11 +81,23 @@ async function main() {
     pipelineKey('revision', 'graph', 'JSPI', 'B', 1),
     pipelineKey('revision', 'graph', 'JSPI', 'A', 2),
   ]) assert.equal(pipeline.read(alternate), undefined)
-  pipeline.remember('overflow', { graph: new ArrayBuffer(1), weights: planBytes })
+  pipeline.remember('overflow', { graph: new ArrayBuffer(1), weights: planBytes }, 1000)
   assert.equal(pipeline.read('overflow'), undefined)
   assert.equal(pipeline.read(key).graph.byteLength, 4)
   pipeline.clear()
   assert.equal(pipeline.read(key), undefined)
+  let clock = 0
+  const timer = require('node:test').mock.method(performance, 'now', () => (clock += 2))
+  try {
+    pipeline.remember(key, { graph: new ArrayBuffer(4), weights: planBytes }, 1)
+    assert.equal(pipeline.read(key).evicted, false)
+    assert.equal(pipeline.read(key).evicted, true)
+    pipeline.remember(key, { graph: new ArrayBuffer(4), weights: planBytes }, 1)
+    assert.equal(pipeline.read(key), undefined, 'slower prepared graphs remain bypassed until the next trial')
+  } finally {
+    timer.mock.restore()
+    pipeline.clear()
+  }
   const graph = Buffer.from(fixture.stages[0].graph, 'base64')
   const { ranges, bytes } = weightPlan(graph, ['weights.bin'])
   assert.ok(bytes > 0)
@@ -105,7 +117,7 @@ async function main() {
   assert.equal(direct.externalData.length, 0)
   console.log('PASS: guarded Blob rejects unsupported access and unlisted tensor offsets')
   const { ResourceScope } = await import('../src/inference/threeStage/resourceScope.ts')
-  const { partitionLoad } = await import('../src/inference/threeStage/partitionLoad.ts')
+  const { partitionLoad, preflightModel } = await import('../src/inference/threeStage/partitionLoad.ts')
   const { uniqueWeightBytes } = await import('../src/inference/threeStage/weightRanges.ts')
   const shared = new ArrayBuffer(4)
   const scratch = new ArrayBuffer(3)
@@ -128,6 +140,12 @@ async function main() {
   assert.deepEqual((await scope.close()).map(item => item.outcome), ['failed', 'confirmed'])
   assert.deepEqual(await scope.close(), [])
   assert.equal(released.at(-1), 'device')
+  for (const backend of ['JSPI', 'Asyncify']) {
+    const managed = new MemoryBudget(2 ** 32, () => {})
+    assert.doesNotThrow(() => preflightModel(managed, 128, 16, backend))
+    assert.doesNotThrow(() => preflightModel(managed, 128, 16, backend, 64))
+    assert.throws(() => preflightModel(new MemoryBudget(16 * 2 ** 20, () => {}), 128, 16, backend, 64), /予算/)
+  }
   const partition = partitionLoad(128, 128)
   assert.deepEqual(partition.map(stage => [stage.linearAttentionLayers, stage.fullAttentionLayers]), [[9, 3], [9, 3], [6, 2]])
   assert.ok(partition[2].largestWeightReadBytes > partition[0].largestWeightReadBytes)

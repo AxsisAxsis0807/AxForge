@@ -73,11 +73,13 @@ async function main() {
       await context.unroute(brokenWasm)
       await panel.getByRole('combobox').selectOption('Asyncify')
       await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
-      await page.waitForFunction(key => {
+      await page.waitForFunction(({ key, id }) => {
         const value = JSON.parse(localStorage.getItem(key))
-        return value?.backend === 'Asyncify' && value?.outcome === 'success'
-      }, key)
-      assert.deepEqual((await journal()).result, [8, 11, 14, 17])
+        return value?.id !== id && value?.backend === 'Asyncify' && Boolean(value?.outcome)
+      }, { key, id: failed.id }, { polling: 100 })
+      const recovered = await journal()
+      assert.equal(recovered.outcome, 'success', JSON.stringify(recovered.events.slice(-8)))
+      assert.deepEqual(recovered.result, [8, 11, 14, 17])
       console.log('PASS: failed JSPI Worker terminated before switching to an independent Asyncify Worker')
     }
     const workerPath = '**/assets/stage.worker-*.js'

@@ -64,7 +64,8 @@ export async function runStagedJob(
       const hit = key && pipeline?.read(key)
       if (hit) {
         report('Pipeline Cache ヒット', { stage, target, graphBytes: hit.graph.byteLength,
-          milliseconds: performance.now() - started })
+          milliseconds: hit.copyMilliseconds, previousPreparationMilliseconds: hit.prepareMilliseconds,
+          evictedForSlowCopies: hit.evicted })
         prepared = hit.graph
         return hit.weights
       }
@@ -79,7 +80,7 @@ export async function runStagedJob(
         transferBytes: bytes + (reply.graph instanceof ArrayBuffer ? reply.graph.byteLength : 0) })
       const graph = (await checkedGraph(reply.graph, target)).graph
       const result = { graph: graph.buffer, weights: weightPlan(graph, spec.names) }
-      if (key) pipeline?.remember(key, result)
+      if (key) pipeline?.remember(key, result, performance.now() - started)
       prepared = result.graph
       return result.weights
     }, stage)

@@ -226,6 +226,7 @@ export class CrossSiteIframeBackend {
   private failedReuseSettings?: string
   private initialPassed = false
   private trial: { key: string; ids: number[] } | undefined
+  private wholePrefill: { key: string; ids: number[] } | undefined
   private activeRoute: WeightRoute | undefined
   private stopping: Promise<unknown> | undefined
   private pageHide = () => this.stop()
@@ -339,6 +340,7 @@ export class CrossSiteIframeBackend {
     if (this.state !== 'ready' || environments.length !== 3) throw new Error('先に iframe の実行環境を確認してください。')
     this.cacheCheck = undefined
     this.trial = undefined
+    this.wholePrefill = undefined
     if (!this.smallCheck) throw new Error('先に手順14で小型モデルを検証してください。')
     if (environments.some(value => value.shaderF16 !== true)) throw new Error('実4B に必要な shader-f16 を使えないステージがあります。')
     const operation = this.operation = new AbortController()
@@ -368,8 +370,11 @@ export class CrossSiteIframeBackend {
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
     const settings = JSON.stringify([route, runtime, limit, reserve])
     const policy = lifecyclePolicy(profile, route)
-    const trialKey = JSON.stringify([settings, prompt, chunkSize, profile])
+    const baselineKey = JSON.stringify([settings, prompt, profile])
+    const baseline = this.wholePrefill?.key === baselineKey ? this.wholePrefill.ids : undefined
+    const trialKey = JSON.stringify([baselineKey, chunkSize])
     const prefix = this.trial?.key === trialKey ? this.trial.ids : undefined
+    const comparison = baseline && baseline.length > (prefix?.length ?? 0) ? baseline : prefix
     if (prompt !== undefined) {
       if (this.smallCheck !== settings || this.cacheCheck !== route) throw new Error('同じ設定で手順14と14aを完了してください。')
       const sites = deploymentSites(new URL(location.href), clients.map(client => new URL(client.origin)))
@@ -380,6 +385,7 @@ export class CrossSiteIframeBackend {
       this.smallCheck = undefined
       this.cacheCheck = undefined
       this.trial = undefined
+      this.wholePrefill = undefined
     }
     const budget = new MemoryBudget(limit, report, reserve)
     let executionBudget = budget
@@ -439,8 +445,15 @@ export class CrossSiteIframeBackend {
           preflightModel(budget, inputTokens, requested, runtime, size)
         },
         run: dispatch,
-      }, budget, prefix, chunkSize)
+      }, budget, comparison, chunkSize)
       checkTrialPrefix(result.ids, prefix)
+      if (chunkSize === undefined && (!baseline || result.ids.length > baseline.length)) {
+        this.wholePrefill = { key: baselineKey, ids: result.ids }
+      }
+      if (chunkSize !== undefined) {
+        report('実4B 一括・分割 prefill の生成 ID 照合', { completed: !!baseline, chunkSize,
+          comparedTokens: Math.min(count, baseline?.length ?? 0) })
+      }
       this.trial = { key: trialKey, ids: result.ids }
       this.initialPassed = true
       report('実4B段階のトークン照合完了', { completed: true, count, comparedTokens: Math.min(count, prefix?.length ?? 0) })
@@ -482,6 +495,7 @@ export class CrossSiteIframeBackend {
     this.smallCheck = undefined
     this.cacheCheck = undefined
     this.trial = undefined
+    this.wholePrefill = undefined
     this.failedReuseSettings = undefined
     this.initialPassed = false
     window.removeEventListener('pagehide', this.pageHide)
