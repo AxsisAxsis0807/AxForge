@@ -1,3 +1,4 @@
+import { pipelineKey, type PipelineCache } from './pipelineCache'
 import type { Manifest } from '../protocol'
 import { cachedFile, readManifest } from '../storage'
 import { compareSites } from './trial'
@@ -34,7 +35,7 @@ type Command = (stage: number, id: number, fields: StageCommand, transfer?: Arra
 
 export async function runStagedJob(
   job: ModelJob, transfer: ArrayBuffer[], retained: number, id: number, command: Command, origins: string[],
-  budget: MemoryBudget, signal: AbortSignal, report: Reporter, route: WeightRoute = 'B', references?: WeightReferences,
+  budget: MemoryBudget, signal: AbortSignal, report: Reporter, route: WeightRoute = 'B', references?: WeightReferences, pipeline?: PipelineCache,
 ): Promise<Result> {
   const target = job.kind === 'embedding' ? 0 : job.kind === 'decoder' ? job.stage : -job.stage
   const stage = Math.abs(target) || 1
@@ -57,7 +58,16 @@ export async function runStagedJob(
   const files = new Map<string, File>()
   if (route === 'A' && job.backend !== 'JSPI') throw new Error('経路 A には JSPI が必要です。')
   try {
-    prepared = await budget.phase('グラフ準備と転送', origins[preparation - 1], baseBytes + graphReserve, async () => {
+    const key = pipeline && pipelineKey(plan.revision, spec.digest, job.backend, route, target)
+    const weights = await budget.phase('グラフ準備と転送', origins[preparation - 1], baseBytes + graphReserve, async () => {
+      const started = performance.now()
+      const hit = key && pipeline?.read(key)
+      if (hit) {
+        report('Pipeline Cache ヒット', { stage, target, graphBytes: hit.graph.byteLength,
+          milliseconds: performance.now() - started })
+        prepared = hit.graph
+        return hit.weights
+      }
       const file = spec.small ? undefined : await cachedFile(plan.revision, spec.path)
       if (!spec.small && (!file || file.size !== manifest?.files[spec.path] || file.size <= 0 || file.size > maxGraphBytes)) {
         throw new Error('グラフのファイルサイズが不一致です。')
@@ -67,9 +77,13 @@ export async function runStagedJob(
       const reply = await command(preparation, id, { action: 'prepare', target, graph: source }, [source])
       report('グラフ供給・準備側参照解放', { context: origins[preparation - 1], stage, readBytes: bytes,
         transferBytes: bytes + (reply.graph instanceof ArrayBuffer ? reply.graph.byteLength : 0) })
-      return (await checkedGraph(reply.graph, target)).graph.buffer
+      const graph = (await checkedGraph(reply.graph, target)).graph
+      const result = { graph: graph.buffer, weights: weightPlan(graph, spec.names) }
+      if (key) pipeline?.remember(key, result)
+      prepared = result.graph
+      return result.weights
     }, stage)
-    const weights = weightPlan(new Uint8Array(prepared), spec.names)
+    if (!prepared) throw new Error('準備済みグラフがありません。')
     const sequence = job.kind === 'embedding' ? job.inputs.input_ids.dims[1] :
       job.kind === 'decoder' ? job.inputs.position_ids?.dims[2] ??
         Object.values(job.inputs).find(packet => packet.dims.length === 3 && packet.dims[2] === 2560)?.dims[1] : 1

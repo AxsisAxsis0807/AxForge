@@ -1,3 +1,5 @@
+import { PipelineCache } from './pipelineCache'
+import { maxGraphBytes } from './realStage'
 import { lifecyclePolicy, type LifecycleProfile } from './lifecycle'
 import type { PrefillSize } from './prefill'
 import { buildIdentity, checkBuildIdentity } from './buildIdentity'
@@ -7,7 +9,7 @@ import type { TokenCount } from './protocol'
 import { generateDiagnostic, runFixture, verifyIframeCache, withDiagnosticLock } from './controller'
 import { checkedPackets, iframeVersion, isEnvelope, stageIds, stageUrl, type ReplyKind, type RequestKind, type StageId } from './iframeProtocol'
 import { runStagedJob, type StageCommand, type WeightReferences, type WeightRoute } from './stagedInference'
-import { MemoryBudget } from './memoryBudget'
+import { MemoryBudgetExceeded, MemoryBudget } from './memoryBudget'
 import type { Backend, Reporter } from './protocol'
 import type { Step } from './sequential'
 import type { Packets } from './tensors'
@@ -221,6 +223,7 @@ export class CrossSiteIframeBackend {
   private staged = false
   private smallCheck: string | undefined
   private cacheCheck: WeightRoute | undefined
+  private failedReuseSettings?: string
   private initialPassed = false
   private trial: { key: string; ids: number[] } | undefined
   private activeRoute: WeightRoute | undefined
@@ -379,6 +382,8 @@ export class CrossSiteIframeBackend {
       this.trial = undefined
     }
     const budget = new MemoryBudget(limit, report, reserve)
+    let executionBudget = budget
+    let pipeline: PipelineCache | undefined
     const operation = this.operation = new AbortController()
     this.state = 'running'
     this.staged = true
@@ -397,8 +402,16 @@ export class CrossSiteIframeBackend {
       }
     }
     const references: WeightReferences | undefined = prompt !== undefined && policy.reuseWeightReferences ? { files: new Map() } : undefined
-    const dispatch = (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) =>
-      runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin), budget, operation.signal, report, route, references)
+    const dispatch = async (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) => {
+      const retainGraph = job.kind === 'decoder' || (job.kind === 'embedding' && profile === 'Performance')
+      try {
+        return await runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin),
+          executionBudget, operation.signal, report, route, references, retainGraph ? pipeline : undefined)
+      } catch (error) {
+        if (pipeline && !operation.signal.aborted) this.failedReuseSettings = settings
+        throw error
+      }
+    }
     try {
       if (prompt === undefined) {
         const result = await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>
@@ -407,7 +420,24 @@ export class CrossSiteIframeBackend {
         return result
       }
       const result = await generateDiagnostic(prompt, count, runtime, operation.signal, report, {
-        preflight: (inputTokens, requested, size) => preflightModel(budget, inputTokens, requested, runtime, size),
+        preflight: (inputTokens, requested, size) => {
+          const capacity = profile === 'Performance' ? 4 * maxGraphBytes :
+            profile === 'Balanced' ? 3 * maxGraphBytes : 0
+          if (capacity && this.failedReuseSettings !== settings && budget.available(capacity) > 0) {
+            const candidate = new MemoryBudget(limit, report, reserve + capacity)
+            try {
+              preflightModel(candidate, inputTokens, requested, runtime, size)
+              executionBudget = candidate
+              pipeline = new PipelineCache(capacity)
+              report('Pipeline Cache 予算確保', { profile, capacity, physicalMemory: '未計測' })
+              return
+            } catch (error) {
+              if (!(error instanceof MemoryBudgetExceeded)) throw error
+            }
+          }
+          if (capacity) report('Pipeline Cache 保留', { profile, reason: this.failedReuseSettings === settings ? '前回の実行失敗' : '予算不足' })
+          preflightModel(budget, inputTokens, requested, runtime, size)
+        },
         run: dispatch,
       }, budget, prefix, chunkSize)
       checkTrialPrefix(result.ids, prefix)
@@ -416,6 +446,7 @@ export class CrossSiteIframeBackend {
       report('実4B段階のトークン照合完了', { completed: true, count, comparedTokens: Math.min(count, prefix?.length ?? 0) })
       return result
     } finally {
+      pipeline?.clear()
       references?.files.clear()
       if (this.stopping) await this.stopping
       this.staged = false
@@ -451,6 +482,7 @@ export class CrossSiteIframeBackend {
     this.smallCheck = undefined
     this.cacheCheck = undefined
     this.trial = undefined
+    this.failedReuseSettings = undefined
     this.initialPassed = false
     window.removeEventListener('pagehide', this.pageHide)
     const reason = error instanceof Error ? error : stopped()

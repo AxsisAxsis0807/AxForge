@@ -371,11 +371,9 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     tracker?.flush()
     if (weights) await resources.release(weights)
     weights = undefined
-    if (prepared) {
-      prepared.graph = new ArrayBuffer(0)
-      graph = new Uint8Array(0)
-      report('Memory Sweeper · グラフ・外部重み読み込み参照を解放')
-    }
+    if (prepared) prepared.graph = new ArrayBuffer(0)
+    graph = new Uint8Array(0)
+    report('Memory Sweeper · グラフ・外部重み読み込み参照を解放')
     if (session.inputNames.length !== Object.keys(job.inputs).length ||
         session.inputNames.some(name => !Object.hasOwn(job.inputs, name))) throw new Error('セッション入力の名前が一致しません。')
     for (const name of session.inputNames) {
@@ -386,24 +384,22 @@ async function run(job: Job, report: Reporter): Promise<Result> {
     }
     report('推論開始')
     const inferenceStarted = performance.now()
-    const outputs = await session.run(feeds)
+    const discardFinalState = job.kind === 'decoder' && job.discardFinalState
+    // Select only outputs with consumers. ORT can omit collecting state into CPU outputs.
+    const outputNames = discardFinalState ? session.outputNames.filter(name => !name.startsWith('present')) : session.outputNames
+    const outputs = discardFinalState ? await session.run(feeds, outputNames) : await session.run(feeds)
     for (const tensor of Object.values(outputs)) resources.own(tensor, '出力 Tensor', () => tensor.dispose())
     checkCapacity(0, trace.currentGpuBytes())
     report('推論完了・CPU 出力回収', { completed: true, milliseconds: performance.now() - inferenceStarted, target: job.kind })
     const packets: Packets = {}
-    for (const name of session.outputNames) {
+    for (const name of outputNames) {
       const tensor = outputs[name]
       if (job.kind === 'decoder' && name.startsWith('present')) {
         const spec = stage!.outputs.find(s => s.name === name)
         if (!spec || tensor.dims[0] !== 1 || (spec.shape.includes('total_sequence_length') && job.contextTokens !== undefined && tensor.dims[spec.shape.indexOf('total_sequence_length')] !== job.contextTokens)) {
           throw new Error('継続状態の形状不一致: ' + name)
         }
-        if (job.discardFinalState) {
-          const expected = spec.elem_type === 10 ? 'float16' : spec.elem_type === 1 ? 'float32' : undefined
-          if (tensor.type !== expected || tensor.dims.length !== spec.shape.length ||
-              spec.shape.some((d, i) => typeof d === 'number' && d !== tensor.dims[i])) throw new Error('継続状態の仕様不一致: ' + name)
-          continue
-        }
+
       }
       packets[name] = validatePacket(await packetFrom(tensor), stage?.outputs.find(s => s.name === name))
     }

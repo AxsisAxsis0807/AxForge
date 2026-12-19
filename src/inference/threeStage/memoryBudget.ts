@@ -13,6 +13,8 @@ export function memoryBytes(parts: MemoryParts) {
   return Object.values(parts).reduce((sum, bytes) => sum + bytes, 0)
 }
 
+export class MemoryBudgetExceeded extends Error {}
+
 export class MemoryBudget {
   readonly limit: number
   readonly reserve: number
@@ -40,7 +42,7 @@ export class MemoryBudget {
       phase, context, stage, managedBytes: bytes, budgetBytes: this.limit, reserveBytes: this.reserve,
       remainingBytes: this.available(bytes), parts, physicalMemory: '未計測',
     })
-    if (rejected) throw new Error(phase + ' の管理対象メモリが予算を超えます。')
+    if (rejected) throw new MemoryBudgetExceeded(phase + ' の管理対象メモリが予算を超えます。')
     return bytes
   }
 

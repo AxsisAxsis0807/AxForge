@@ -64,6 +64,28 @@ async function main() {
   assert.equal(deploymentSites(parent, [new URL('https://owner.github.io/other'), new URL('https://b.github.io/')]), 'same')
   assert.equal(deploymentSites(parent, [new URL('https://a.example.org'), new URL('https://b.example.org')]), 'unknown')
   console.log('PASS: graph operations/initializers/boundaries, corrupt node rejection, symbolic shape, sites and staged token prerequisites')
+  const { PipelineCache, pipelineKey } = await import('../src/inference/threeStage/pipelineCache.ts')
+  const pipeline = new PipelineCache(4)
+  const key = pipelineKey('revision', 'graph', 'JSPI', 'A', 1)
+  const planBytes = { ranges: [], initializerRanges: [], bytes: 0, largestRead: 0 }
+  const prepared = Uint8Array.of(1, 2, 3, 4).buffer
+  pipeline.remember(key, { graph: prepared, weights: planBytes })
+  structuredClone(prepared, { transfer: [prepared] })
+  const outbound = pipeline.read(key).graph
+  assert.deepEqual(Array.from(new Uint8Array(outbound)), [1, 2, 3, 4])
+  structuredClone(outbound, { transfer: [outbound] })
+  for (const alternate of [
+    pipelineKey('new-revision', 'graph', 'JSPI', 'A', 1),
+    pipelineKey('revision', 'new-graph', 'JSPI', 'A', 1),
+    pipelineKey('revision', 'graph', 'Asyncify', 'A', 1),
+    pipelineKey('revision', 'graph', 'JSPI', 'B', 1),
+    pipelineKey('revision', 'graph', 'JSPI', 'A', 2),
+  ]) assert.equal(pipeline.read(alternate), undefined)
+  pipeline.remember('overflow', { graph: new ArrayBuffer(1), weights: planBytes })
+  assert.equal(pipeline.read('overflow'), undefined)
+  assert.equal(pipeline.read(key).graph.byteLength, 4)
+  pipeline.clear()
+  assert.equal(pipeline.read(key), undefined)
   const graph = Buffer.from(fixture.stages[0].graph, 'base64')
   const { ranges, bytes } = weightPlan(graph, ['weights.bin'])
   assert.ok(bytes > 0)

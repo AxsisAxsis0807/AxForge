@@ -19,11 +19,11 @@ registerHooks({
   },
 })
 const fixture = require('../src/inference/threeStage/fixture.json')
-function run(graph, inputs, transfer = []) {
+function run(graph, inputs, transfer = [], fetches) {
   // Worker is stopped after result, prior to the next stage.
   const worker = new Worker(`
     const {parentPort}=require('node:worker_threads');
-    parentPort.once('message', async ({graph,weights,inputs,resolveOrt})=>{
+    parentPort.once('message', async ({graph,weights,inputs,resolveOrt,fetches})=>{
       const ort=require(resolveOrt);
       ort.env.wasm.numThreads=1;
       const s=await ort.InferenceSession.create(Uint8Array.from(Buffer.from(graph,'base64')), {
@@ -31,7 +31,7 @@ function run(graph, inputs, transfer = []) {
         extra:{'optimization.disable_specified_optimizers':'ConstantFolding'}
       });
       const feeds=Object.fromEntries(Object.entries(inputs).map(([n,p])=>[n,new ort.Tensor(p.type,new Float32Array(p.buffer),p.dims)]));
-      const outputs=await s.run(feeds);
+      const outputs=fetches ? await s.run(feeds, fetches) : await s.run(feeds);
       const result=Object.fromEntries(Object.entries(outputs).map(([n,p])=>[n,{type:p.type,dims:p.dims,buffer:Float32Array.from(p.data).buffer}]));
       for(const t of [...Object.values(feeds),...Object.values(outputs)])t.dispose();
       await s.release();
@@ -42,11 +42,49 @@ function run(graph, inputs, transfer = []) {
     worker.once('error',reject)
     worker.once('message',resolve)
     worker.once('exit',code=>{if(code!==0)reject(new Error('Worker exited '+code))})
-    worker.postMessage({graph,weights:fixture.weights,inputs,resolveOrt:require.resolve('onnxruntime-web')},transfer)
+    worker.postMessage({graph,weights:fixture.weights,inputs,fetches,resolveOrt:require.resolve('onnxruntime-web')},transfer)
   }).finally(()=>worker.terminate())
 }
 
+async function comparePrefill() {
+  const ort = require('onnxruntime-web')
+  const { inferenceWindows } = await import('../src/inference/threeStage/prefill.ts')
+  // Opset 13: Concat(kv, chunk), ReduceSum(chunk), Add(linear, sum), Identity(updated).
+  const graph = Buffer.from('CAk6tAIKKQoCa3YKBWNodW5rEgdwcmVzZW50IgZDb25jYXQqCwoEYXhpcxgAoAECCigKBWNodW5rEgNzdW0iCVJlZHVjZVN1bSoPCghrZWVwZGltcxgBoAECChsKBmxpbmVhcgoDc3VtEgd1cGRhdGVkIgNBZGQKGgoHdXBkYXRlZBIFbG9naXQiCElkZW50aXR5EhVzdGF0ZWZ1bC1wcmVmaWxsLXRlc3RaFAoCa3YSDgoMCAESCAoGEgRwYXN0WhkKBWNodW5rEhAKDggBEgoKCBIGbGVuZ3RoWhQKBmxpbmVhchIKCggIARIECgIIAWIaCgdwcmVzZW50Eg8KDQgBEgkKBxIFdG90YWxiFQoHdXBkYXRlZBIKCggIARIECgIIAWITCgVsb2dpdBIKCggIARIECgIIAUIECgAQDQ==', 'base64')
+  const prompt = Float32Array.from({ length: 259 }, (_, index) => index + 1)
+  ort.env.wasm.numThreads = 1
+  const session = await ort.InferenceSession.create(Uint8Array.from(graph), { executionProviders: ['wasm'] })
+  try {
+    for (const size of [undefined, 64, 128, 256]) {
+      let present = new Float32Array(0)
+      let updated = Float32Array.of(0)
+      let logit
+      const started = performance.now()
+      for (const { past, total, sequence } of inferenceWindows(prompt.length, 1, size)) {
+        const feeds = { kv: new ort.Tensor('float32', present, [past]),
+          chunk: new ort.Tensor('float32', prompt.subarray(past, total), [sequence]),
+          linear: new ort.Tensor('float32', updated, [1]) }
+        const output = await session.run(feeds)
+        try {
+          present = Float32Array.from(output.present.data)
+          updated = Float32Array.from(output.updated.data)
+          logit = output.logit.data[0]
+        } finally {
+          for (const tensor of [...Object.values(feeds), ...Object.values(output)]) tensor.dispose()
+        }
+      }
+      assert.deepEqual(present, prompt)
+      assert.deepEqual(updated, Float32Array.of(33670))
+      assert.equal(logit, 33670)
+      console.log(`PASS: small ONNX WASM stateful prefill size=${size ?? 'whole'}, ${(performance.now() - started).toFixed(2)} ms`)
+    }
+  } finally {
+    await session.release()
+  }
+}
+
 async function main() {
+  await comparePrefill()
   const { sequential, halfToNumber } = await import('../src/inference/threeStage/sequential.ts')
   const { float32, transferList } = await import('../src/inference/threeStage/tensors.ts')
   const { reconstruct, plan } = await import('../src/inference/threeStage/recipe.ts')
@@ -58,6 +96,10 @@ async function main() {
   const original = () => ({x:float32([0,1,2,3],[4]),state:float32([1,1,1,1],[4])})
   const ref=original()
   const expected=await run(fixture.full,ref,transferList(ref))
+  const selectedInputs = original()
+  const selected = await run(fixture.full, selectedInputs, transferList(selectedInputs), ['y'])
+  assert.deepEqual(Object.keys(selected), ['y'])
+  assert.deepEqual(selected.y, expected.y)
   const called=[]
   const measurements=[]
   const output=await sequential(fixture.stages,original(),async(step,inputs,transfer)=>{
