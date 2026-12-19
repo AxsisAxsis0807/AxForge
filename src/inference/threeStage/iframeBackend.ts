@@ -49,6 +49,7 @@ class IframeStage {
     publish: (status: StageStatus) => void
     onFailure: (stage: StageId, error: unknown) => void
     timeout: number
+    report: Reporter
   }
 
   constructor(options: IframeStage['options']) {
@@ -88,8 +89,21 @@ class IframeStage {
 
   async connect() {
     this.update({ state: '接続中' })
+    const started = performance.now()
+    let phase = 'iframe 読み込み開始'
+    const progress = (next: string, values?: Record<string, unknown>) => {
+      phase = next
+      this.options.report('Stage ' + this.options.stage + ' · ' + next, {
+        ...values, stage: this.options.stage, context: this.origin, milliseconds: performance.now() - started,
+      })
+    }
+    progress(phase, { parentVisibility: document.visibilityState })
     const frame = this.frame = document.createElement('iframe')
-    frame.hidden = true
+    // Give WebKit an in-viewport layout box while keeping this transport frame non-interactive.
+    frame.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none'
+    frame.tabIndex = -1
+    frame.setAttribute('aria-hidden', 'true')
+    frame.loading = 'eager'
     frame.title = 'AxForge Stage ' + this.options.stage
     frame.referrerPolicy = 'no-referrer'
     frame.sandbox.add('allow-scripts', 'allow-same-origin')
@@ -118,14 +132,19 @@ class IframeStage {
       }
     }
 
-    const started = performance.now()
+    this.port.start()
+    let transferred = false
     try {
       const connected = await this.exchange('connect', 'connected', 0, undefined, [], request => {
         frame.onload = () => {
           // Only this WindowProxy at the configured origin can receive the port.
           // The ACK comes back on that exclusive port, never on the global listener.
           try {
+            const bounds = frame.getBoundingClientRect()
+            progress('iframe 読み込み完了', { completed: true, frameWidth: bounds.width, frameHeight: bounds.height })
+            progress('MessageChannel 接続開始')
             frame.contentWindow!.postMessage(request, this.options.url.origin, [channel.port2])
+            transferred = true
             frame.onload = () => this.options.onFailure(this.options.stage, new Error('接続中の iframe が再読み込みされました。'))
           } catch (error) {
             this.options.onFailure(this.options.stage, error)
@@ -135,14 +154,20 @@ class IframeStage {
         document.body.appendChild(frame)
       }, { identity: buildIdentity })
       checkBuildIdentity(connected.identity)
+      progress('MessageChannel 接続完了', { completed: true })
+      if (!this.port) throw stopped()
+      this.update({ state: '初期化中' })
+      progress('init 送信開始')
+      await this.exchange('init', 'ready', 0, undefined, [], undefined, undefined, progress)
+      if (!this.port) throw stopped()
+      progress('ready 受信完了', { completed: true })
+    } catch (error) {
+      progress('接続・初期化エラー', { failedPhase: phase, error: String(error) })
+      throw error
     } finally {
-      // If delivery never happened, this endpoint still belongs to the parent.
-      channel.port2.close()
+      // After transfer the child owns port2. Only close an unsent endpoint.
+      if (!transferred) channel.port2.close()
     }
-    if (!this.port) throw stopped()
-    this.update({ state: '初期化中' })
-    await this.exchange('init', 'ready', 0)
-    if (!this.port) throw stopped()
     this.update({ state: '待機中', build: buildIdentity.build, protocol: iframeVersion, timing: '接続・初期化', milliseconds: performance.now() - started })
     this.scheduleHeartbeat()
   }
@@ -239,7 +264,7 @@ export class CrossSiteIframeBackend {
     this.timeout = timeout
   }
 
-  async connect(values: string[]) {
+  async connect(values: string[], report: Reporter = () => {}) {
     if (this.state !== 'idle') throw new Error('先に既存の接続を停止してください。')
     if (values.length !== stageIds.length) throw new Error('3 ステージの URL を指定してください。')
     const urls = values.map(stageUrl)
@@ -249,20 +274,21 @@ export class CrossSiteIframeBackend {
     window.addEventListener('pagehide', this.pageHide, { once: true })
     const clients = this.stages = stageIds.map((id, index) =>
       new IframeStage({
-        stage: id, url: urls[index], publish: this.publish, timeout: this.timeout,
+        stage: id, url: urls[index], publish: this.publish, timeout: this.timeout, report,
         onFailure: (stage, error) => {
           if (this.stages === clients) this.release(stage, error)
         },
       }))
     try {
-      await Promise.all(clients.map(async (client, index) => {
+      for (const [index, client] of clients.entries()) {
+        operation.signal.throwIfAborted()
         try {
           await client.connect()
         } catch (error) {
           if (this.stages === clients) this.release(stageIds[index], error)
           throw error
         }
-      }))
+      }
       operation.signal.throwIfAborted()
       this.state = 'ready'
     } finally {
