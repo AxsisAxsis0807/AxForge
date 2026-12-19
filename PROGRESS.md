@@ -989,3 +989,15 @@ WASM の grow、V8／JavaScriptCore 内部、ORT ネイティブ側の中間 Ten
 親の既存 Pages と、親とも互いとも異なる2つの GitHub Pages 所有者を候補とした。既存 Organization の権限・子URL・親の更新承認待ち。GitHub の一般年齢条件は13歳以上。無料の公開 Pages を候補とし、アカウント・Organization・リポジトリの新規作成と公開操作は行っていない。Cloud からの親 URL 接続は HTTP 403 だったため現行レスポンスは未確認。
 
 Actions の2つの URL 変数から3枠を事前入力し、未設定時は手入力を維持。設定時は HTTPS・異なる所有者を検査。既存 Actions で同一コミットの親子を生成・識別子照合・保存する。公開後の疎通、識別子、静的資産の HTTP／MIME、ヘッダー確認コマンドを追加。Pages のヘッダーとアプリ側の origin／MessageChannel 確認の違い、および利用者の承認手順は `docs/iphone-iframe-trial.md`。ローカルでは親子のビルド・識別子・相対アセット検査に合格。
+
+## 第3工程 · 診断と回帰
+
+接続 → 実行環境 → 小型の三分割・重み供給 → 固定キャッシュの準備を1回の選択で行い、途中の失敗・停止で後続を止める。実4Bは手順15から各出力段階の明示操作が必要。実4Bの Worker 起動・親の重い工程の前に診断ログの保存が失敗した場合は停止する。C でも実4Bの開始記録を各重い工程で要求し、保存失敗を成功扱いしない。コピー用診断情報に物理プロセス分離の未確認を明示。
+
+接続中の GitHub アカウント `AxsisAxsis0807` の Organization 一覧は空。子2つの確定には利用可能な既存 Pages 先の提示、または新規作成の承認が必要。親の既存 Pages 更新についても対象・経路の承認が必要。実4B重みの配布元と既存 Pages の HTTP は Cloud で403。公開は未実施、実4B生成・iPhone Safari・物理 RAM と物理プロセス分離は未確認。
+
+監査対象の前回15ファイルは `PROGRESS.md`、`src/inference/threeStage/` の `IframeDiagnostics.tsx`、`controller.ts`、`iframeBackend.ts`、`integrity.ts`、`lifecycle.ts`、`memoryBudget.ts`、`partitionLoad.ts`、`pipelineCache.ts`、`prefill.ts`、`stage.worker.ts`、`stagedInference.ts`、および `tests/iframe-memory.cjs`、`tests/three-stage-core.cjs`、`tests/three-stage.cjs`。Worker・セッションの常駐、B の重み本体再転送、実4Bの数値許容差は後続検証。
+
+型検査、親子 Production Build と配布物検査、固定レシピと小型 ONNX の順序・KV/線形状態、一括・分割の比較、模擬 GPU Governor に合格。Chromium／SwiftShader で A（別サイト・埋め込み OPFS 拒否下の JSPI）、B（JSPI・Asyncify と一時 OPFS）、C（JSPI・Asyncify、失敗 Worker からの復帰）を確認。A では永続ログ書き込みを失敗させ、準備が iframe を作る前に停止して実4Bボタンが無効なことも確認。これらはローカル検証。実4Bの成功や Safari 実機確認には含めない。
+
+再開位置は、親の更新と子2先の利用を承認し、同一コミットの親子を HTTPS 配備してライブ検査を実行するところ。次いで iPhone Safari で事前準備を実行し、手順15の固定短文から始める。詳細は `docs/iphone-iframe-trial.md`。

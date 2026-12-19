@@ -81,18 +81,18 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     let value: Journal = { id: crypto.randomUUID(), build: buildId, revision: plan.revision,
       check, backend, started: Date.now(), events: [], outcome: 'running' }
     let persisted = false
-    function save() {
+    function save(required = false) {
       // First event is inside the exclusive diagnostic lock. A rejected lock
       // request must not overwrite another tab's active journal.
       try {
         localStorage.setItem(journalKey, JSON.stringify(value))
+        persisted = true
       } catch {
         setCopyStatus('永続診断ログの保存に失敗しました。現在の結果はコピーできます。')
-        if (!persisted && (check === 'real-one' || check === 'real-two') && value.outcome === 'running') {
+        if ((required || !persisted) && (check === 'real-one' || check === 'real-two') && value.outcome === 'running') {
           throw new Error('開始前の診断記録を保存できません。実4Bを保留します。')
         }
       }
-      persisted = true
       setJournal(value)
     }
     function report(phase: string, values?: Record<string, unknown>) {
@@ -104,7 +104,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
         if (discard >= 0) updated.splice(discard, 1)
       }
       value = { ...value, events: updated }
-      save()
+      save(phase.endsWith(' 開始') || phase.endsWith('Worker 起動要求'))
     }
     setJournal(value)
     try {

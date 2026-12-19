@@ -360,6 +360,18 @@ async function main() {
       await Promise.all(page.frames().slice(1).map(frame =>
         page.waitForEvent('framedetached', { predicate: detached => detached === frame })))
       assert.equal(page.frames().length, 1)
+      await page.evaluate(() => {
+        const setItem = Storage.prototype.setItem
+        Storage.prototype.setItem = function (key, value) {
+          if (key === 'axforge-cross-site-diagnostics-v3') throw new DOMException('fixture', 'QuotaExceededError')
+          return setItem.call(this, key, value)
+        }
+      })
+      await iframePanel.getByRole('button', { name: '実機検証の事前準備をまとめて実行' }).click()
+      await iframePanel.getByRole('alert').filter({ hasText: '工程開始前の診断ログを保存できません' }).waitFor()
+      assert.equal(await frames.count(), 0)
+      assert.ok(await iframePanel.getByRole('button', { name: /^15\./ }).isDisabled())
+      console.log('PASS: unavailable checkpoint storage prevents automated setup from opening any iframe')
       console.log('PASS: cross-site File supply with OPFS denial, JSPI range observations, invalid metadata rejection, output/state equality, cleanup and cache preservation')
       return
     }

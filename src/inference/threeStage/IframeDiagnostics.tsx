@@ -102,14 +102,29 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     const entry = { at: Date.now(), phase, values }
     setLog(current => [...current.slice(-299), entry])
     const active = checkpoint.current
-    if (active && (completed || phase.endsWith('開始') || phase.includes('エラー') || phase === '失敗' || phase.startsWith('メモリ予算') || phase.endsWith('解放処理結果'))) {
+    if (active && (completed || phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.includes('エラー') || phase === '失敗' || phase.startsWith('メモリ予算') || phase.endsWith('解放処理結果'))) {
       // Persist bounded metadata only. Detailed runtime events stay in the current session.
       const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
-      if (phase.endsWith('開始') || phase.startsWith('メモリ予算')) flush()
+      if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算')) flush()
       else if (saveTimer.current === undefined) saveTimer.current = window.setTimeout(flush, 1000)
+    }
+  }
+
+  function routeSupported(values: Record<string, unknown>[], mode: WeightRoute) {
+    const requirements = mode === 'A' ? ['jspi', 'clone', 'blobRange', 'crossOriginBlob'] :
+      ['opfs', 'locks', runtime === 'JSPI' ? 'jspi' : 'asyncify']
+    return values.length === 3 && values.every(value =>
+      ['secureContext', 'worker', 'webgpu', 'messageChannel', ...requirements].every(key => value[key] === true))
+  }
+
+  function requireCheckpoint() {
+    const active = checkpoint.current
+    if (!active || !saveIframeCheckpoint(active)) {
+      setPersistence(false)
+      throw new Error('安全条件: 工程開始前の診断ログを保存できません。')
     }
   }
 
@@ -118,7 +133,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const budgetSet = Number.isSafeInteger(budgetBytes) && budgetBytes > 0 &&
     Number.isSafeInteger(reserveBytes) && reserveBytes >= 0 && reserveBytes < budgetBytes
 
-  async function start(kind: 'connect' | 'run' | 'environment' | 'supply' | 'cache' | TokenCount) {
+  async function start(kind: 'prepare-device' | 'connect' | 'run' | 'environment' | 'supply' | 'cache' | TokenCount) {
     if (operation.current) return
     const record: IframeCheckpoint = { build: buildId, operation: String(kind), started: Date.now(), outcome: 'running', checkpoints: [] }
     if (typeof kind === 'number' && !saveIframeCheckpoint(record)) {
@@ -137,7 +152,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     timings.current = {}
     checkpoint.current = record
     flush()
-    if (kind === 'connect' || kind === 'environment') setEnvironments([])
+    if (kind === 'connect' || kind === 'prepare-device' || kind === 'environment') setEnvironments([])
     if (typeof kind !== 'number' && kind !== 'run') {
       setCachePass(false)
       setPassed(0)
@@ -147,10 +162,37 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     setPhase(kind === 'connect' ? '接続・初期化中' : kind === 'environment' ? '実行環境確認中' :
       kind === 'cache' ? '固定キャッシュ確認中' : typeof kind === 'number' ? '実 4B 推論中' : '小型モデル比較中')
     try {
-      if (kind === 'connect') {
+      if (kind === 'connect' || kind === 'prepare-device') {
+        if (kind === 'prepare-device') {
+          report('実機準備・接続 開始')
+          requireCheckpoint()
+        }
         setFirstTrial(false); setChunkedPrefill(false); setProfile('Ultra Low Memory'); setPrompt(fixedTrialPrompt); setSitesConfirmed(false)
         await backend.connect(urls)
         setPhase('3 ステージ接続済み')
+        if (kind === 'prepare-device') {
+          report('実機準備・環境検査 開始')
+          requireCheckpoint()
+          const capabilities = await backend.checkEnvironment(report)
+          setEnvironments(capabilities)
+          if (stopping.current) throw new Error('実機準備を停止しました。')
+          if (!routeSupported(capabilities, route) || capabilities.some(value => value.shaderF16 !== true)) {
+            throw new Error('安全条件: 選択した経路と実4Bに必要な機能が揃っていません。')
+          }
+          report('実機準備・小型推論 開始')
+          requireCheckpoint()
+          const usedRuntime = route === 'A' ? 'JSPI' : runtime
+          const result = await backend.runStaged(report, budgetBytes, usedRuntime, undefined, 1, route, reserveBytes)
+          if (stopping.current) throw new Error('実機準備を停止しました。')
+          setOutput(result)
+          setSmallPass(true)
+          report('実機準備・固定キャッシュ検査 開始')
+          requireCheckpoint()
+          await backend.checkCache(report, capabilities, route)
+          if (stopping.current) throw new Error('実機準備を停止しました。')
+          setCachePass(true)
+          setPhase('実機準備完了 · 初回実4Bは手順15')
+        }
       } else if (kind === 'environment') {
         setEnvironments(await backend.checkEnvironment(report))
         setPhase('実行環境確認完了')
@@ -163,7 +205,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         setPhase('小型比較合格')
       } else {
         const result = await backend.runStaged(report, budgetBytes, route === 'A' ? 'JSPI' : runtime,
-          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined, profile)
+          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined, profile, typeof kind === 'number' ? requireCheckpoint : undefined)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
         else { setPassed(kind); setFirstTrial(true) }
@@ -210,7 +252,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   }
 
   async function copy() {
-    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, reserveBytes, timings: timings.current, ram: '未計測', lastCompleted, log }, null, 2)
+    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, reserveBytes, timings: timings.current, ram: '未計測', processIsolation: '未確認', lastCompleted, log }, null, 2)
     try {
       await navigator.clipboard.writeText(text)
       setCopyStatus('iframe 診断ログをコピーしました。')
@@ -220,10 +262,8 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     }
   }
 
-  const supports = (keys: string[]) => environments.length === 3 &&
-    environments.every(value => ['secureContext', 'worker', 'webgpu', 'messageChannel', ...keys].every(key => value[key] === true))
-  const routeA = supports(['jspi', 'clone', 'blobRange', 'crossOriginBlob'])
-  const routeB = supports(['opfs', 'locks', runtime === 'JSPI' ? 'jspi' : 'asyncify'])
+  const routeA = routeSupported(environments, 'A')
+  const routeB = routeSupported(environments, 'B')
   const routeReady = route === 'A' ? routeA : routeB
   const availability = (supported: boolean) => environments.length === 0
     ? (phase === '実行環境確認中' ? '検証中' : '未検証') : supported ? '利用可能' : '利用不可'
@@ -248,6 +288,8 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       </div>
     })}
     <div className="diagnostic-actions">
+      <button disabled={disabled || busy || live || !budgetSet || urls.some(url => !url.trim())}
+        onClick={() => void start('prepare-device')}>実機検証の事前準備をまとめて実行</button>
       <button disabled={disabled || busy || live || urls.some(url => !url.trim())} onClick={() => void start('connect')}>9. 3 ステージ接続・再接続</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('environment')}>9a. iframe 実行環境を確認</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('run')}>10. iframe 小型三分割テスト</button>

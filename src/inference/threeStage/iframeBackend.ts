@@ -306,7 +306,7 @@ export class CrossSiteIframeBackend {
     this.state = 'running'
     try {
       return await withDiagnosticLock(false, async () => {
-        const environments = []
+        const environments: Record<string, unknown>[] = []
         for (const client of this.stages) {
           operation.signal.throwIfAborted()
           let value: Record<string, unknown> | undefined
@@ -365,7 +365,7 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize, profile: LifecycleProfile = 'Ultra Low Memory') {
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize, profile: LifecycleProfile = 'Ultra Low Memory', requireCheckpoint?: () => void) {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
@@ -388,7 +388,16 @@ export class CrossSiteIframeBackend {
       this.trial = undefined
       this.wholePrefill = undefined
     }
-    const budget = new MemoryBudget(limit, report, reserve)
+    const reportBudget: Reporter = (phase, values) => {
+      report(phase, values)
+      if (phase.endsWith('開始')) requireCheckpoint?.()
+    }
+    const reportGeneration: Reporter = (phase, values) => {
+      report(phase, values)
+      // workerRunner reports this synchronously before creating the Worker.
+      if (phase.endsWith('Worker 起動要求')) requireCheckpoint?.()
+    }
+    const budget = new MemoryBudget(limit, reportBudget, reserve)
     let executionBudget = budget
     let pipeline: PipelineCache | undefined
     const operation = this.operation = new AbortController()
@@ -426,13 +435,13 @@ export class CrossSiteIframeBackend {
         this.smallCheck = settings
         return result
       }
-      const result = await generateDiagnostic(prompt, count, runtime, operation.signal, report, {
+      const result = await generateDiagnostic(prompt, count, runtime, operation.signal, reportGeneration, {
         preflight: (inputTokens, requested, size) => {
           if (size !== undefined && inputTokens <= size) throw new Error('分割比較にはチャンクサイズを超える入力トークンが必要です。')
           const capacity = profile === 'Performance' ? 4 * maxGraphBytes :
             profile === 'Balanced' ? 3 * maxGraphBytes : 0
           if (capacity && this.failedReuseSettings !== settings && budget.available(capacity) > 0) {
-            const candidate = new MemoryBudget(limit, report, reserve + capacity)
+            const candidate = new MemoryBudget(limit, reportBudget, reserve + capacity)
             try {
               preflightModel(candidate, inputTokens, requested, runtime, size)
               executionBudget = candidate
