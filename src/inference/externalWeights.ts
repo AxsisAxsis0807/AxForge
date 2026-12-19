@@ -13,7 +13,7 @@ export function createSyncWeightReader(observe?: WeightReader, trace?: Initializ
   let scratch: TransferableBuffer | undefined
   let closed = false
 
-  function open(handle: FileSystemSyncAccessHandle, size: number, path: string) {
+  function open(handle: Pick<FileSystemSyncAccessHandle, 'read'>, size: number, path: string) {
     return new class extends Uint8Array {
       override get byteLength() { return size }
       override get length() { return size }

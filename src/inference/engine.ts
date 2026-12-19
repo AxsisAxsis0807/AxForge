@@ -96,7 +96,7 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadTokenizer(revision: string) {
+export async function loadTokenizer(revision: string, allowTemplateFile = true) {
   for (const path of ['tokenizer_config.json', 'tokenizer.json']) {
     if (!(await cachedFile(revision, path))?.size) throw new Error(`${path} がありません。キャッシュを検査・修復してください。`)
   }
@@ -109,6 +109,7 @@ export async function loadTokenizer(revision: string) {
     tokenizerRevision = undefined
   }
   if (!tokenizer.chat_template) {
+    if (!allowTemplateFile) throw new Error('固定キャッシュのチャットテンプレートに公式ハッシュの記録がありません。')
     tokenizer.chat_template = await (await cachedFile(revision, 'chat_template.jinja'))?.text() ?? null
   }
   if (!tokenizer.chat_template) throw new Error('配布版にチャットテンプレートがありません。')

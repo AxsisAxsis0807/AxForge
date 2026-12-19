@@ -88,7 +88,9 @@ async function initialize(requestJspi: boolean, strictJspi: boolean): Promise<Wa
       return { backend: 'JSPI' }
     } catch (error) {
       if (strictJspi) throw error
-      return useAsyncify(`JSPI の小型モデル検査に失敗: ${String(error)}`)
+      const failure = new Error('JSPI の小型モデル検査に失敗: ' + String(error), { cause: error })
+      failure.name = 'JspiInitializationError'
+      throw failure
     }
   }
   if (strictJspi) throw new Error('WebAssembly JSPI を利用できません。')

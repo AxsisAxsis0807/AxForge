@@ -39,6 +39,8 @@ npm run preview -- --host 0.0.0.0 --port 4173 --strictPort
 `ONNXRUNTIME_NODE_INSTALL=skip` は、ブラウザビルドで使用しない ONNX Runtime Node の追加ネイティブバイナリの取得を省きます。
 公開先を別途選ぶ場合は HTTPS と JavaScript モジュール、`application/wasm` の配信を用意します。現構成の ONNX Runtime はシングルスレッドのため COOP / COEP によるクロスオリジン分離を要求しません。モデル配布元とリダイレクト先への通信には、ブラウザからの CORS 付き取得が必要です。
 
+iPhone 16e での三段階実4B試験と親子の公開設定は [実機検証手順](docs/iphone-iframe-trial.md) を参照してください。
+
 1. 画面上部の **推論検証** を開き、WebGPU と `shader-f16` の表示を確認します。
 2. 数 GB の通信とストレージが利用できる状態で **モデルをダウンロード** を選びます。
 3. 取得完了後に **モデルを読み込む** を選びます。

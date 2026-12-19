@@ -240,10 +240,10 @@ async function execute(command: Command, id: string) {
   }
 }
 
-function restart() {
+function restart(fallback?: string) {
   if (restarting) return
   restarting = true
-  emit({ type: 'restart' })
+  emit({ type: 'restart', fallback })
 }
 
 worker.onmessage = async ({ data }: MessageEvent<Request>) => {
@@ -281,17 +281,19 @@ worker.onmessage = async ({ data }: MessageEvent<Request>) => {
   }
   accept()
   let succeeded = false
+  let fallback: string | undefined
   try {
     await execute(command, id)
     succeeded = true
   } catch (error) {
     const step = command.action === 'load' ? `${stages[loadStage][0]}: ` : ''
     const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+    if (!strictJspi && error instanceof Error && error.name === 'JspiInitializationError') fallback = error.message
     emit({ type: 'error', error: step + detail })
   } finally {
     if (!restarting) setPhase(loaded ? 'ready' : 'idle')
     finish(succeeded)
-    if (!restarting && ((!succeeded && command.action === 'load') || command.action === 'release')) restart()
+    if (!restarting && (fallback || (!succeeded && command.action === 'load') || command.action === 'release')) restart(fallback)
   }
 }
 

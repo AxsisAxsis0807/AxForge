@@ -1,3 +1,8 @@
+import MemoryDiagnostics from './MemoryDiagnostics'
+import { MemoryBudget } from './memoryBudget'
+import { checkTrialPrefix, fixedTrialPrompt } from './trial'
+import { partitionLoad } from './partitionLoad'
+import IframeDiagnostics from './IframeDiagnostics'
 import CacheRecoveryPanel from '../CacheRecoveryPanel'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
@@ -25,20 +30,25 @@ function load(): Journal | undefined {
 }
 
 export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value: boolean) => void }) {
+  const [budgetMiB, setBudgetMiB] = useState('')
+  const [reserveMiB, setReserveMiB] = useState('0')
   const [backend, setBackend] = useState<Backend>('Asyncify')
   const [previous] = useState(load)
   const [journal, setJournal] = useState<Journal>()
   const [fixturePass, setFixturePass] = useState<Backend>()
   const [verified, setVerified] = useState(false)
-  const [onePass, setOnePass] = useState<{ backend: Backend; prompt: string }>()
-  const [prompt, setPrompt] = useState('1 + 1 の答えを数字だけで答えてください。')
+  const [onePass, setOnePass] = useState<{ backend: Backend; prompt: string; ids: number[] }>()
+  const [prompt, setPrompt] = useState(fixedTrialPrompt)
+  const [firstTrial, setFirstTrial] = useState(false)
   const [confirmed, setConfirmed] = useState(false)
   const [copyText, setCopyText] = useState('')
   const [copyStatus, setCopyStatus] = useState('')
   const controller = useRef<AbortController | null>(null)
   const [running, setRunning] = useState(false)
   const [repairing, setRepairing] = useState(false)
-  const blocked = running || repairing
+  const [iframeSelected, setIframeSelected] = useState(false)
+  const [iframeRunning, setIframeRunning] = useState(false)
+  const blocked = running || repairing || iframeRunning
   function recoveryRunning(value: boolean) {
     setRepairing(value)
     if (value) {
@@ -51,7 +61,11 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   useEffect(() => () => controller.current?.abort(), [])
   const totalSteps = journal ? ({ fixture: 4, verify: 1, 'real-one': 7, 'real-two': 11 } as const)[journal.check] : 0
   const finishedSteps = journal?.events.filter(e => e.phase.endsWith(' · 検査完了')).length ?? 0
-  const realAllowed = fixturePass === backend && verified && confirmed && prompt.trim() !== ''
+  const budgetBytes = Math.floor(Number(budgetMiB) * 1048576)
+  const reserveBytes = Math.floor(Number(reserveMiB) * 1048576)
+  const budgetSet = Number.isSafeInteger(budgetBytes) && Number.isSafeInteger(reserveBytes) &&
+    reserveBytes >= 0 && budgetBytes > reserveBytes
+  const realAllowed = budgetSet && fixturePass === backend && verified && confirmed && prompt.trim() !== ''
   async function start(check: Check) {
     if (controller.current) return
     if (check === 'fixture') setFixturePass(undefined)
@@ -67,11 +81,18 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     let value: Journal = { id: crypto.randomUUID(), build: buildId, revision: plan.revision,
       check, backend, started: Date.now(), events: [], outcome: 'running' }
     let persisted = false
-    function save() {
+    function save(required = false) {
       // First event is inside the exclusive diagnostic lock. A rejected lock
       // request must not overwrite another tab's active journal.
-      localStorage.setItem(journalKey, JSON.stringify(value))
-      persisted = true
+      try {
+        localStorage.setItem(journalKey, JSON.stringify(value))
+        persisted = true
+      } catch {
+        setCopyStatus('永続診断ログの保存に失敗しました。現在の結果はコピーできます。')
+        if ((required || !persisted) && (check === 'real-one' || check === 'real-two') && value.outcome === 'running') {
+          throw new Error('開始前の診断記録を保存できません。実4Bを保留します。')
+        }
+      }
       setJournal(value)
     }
     function report(phase: string, values?: Record<string, unknown>) {
@@ -83,24 +104,29 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
         if (discard >= 0) updated.splice(discard, 1)
       }
       value = { ...value, events: updated }
-      save()
+      save(phase.endsWith(' 開始') || phase.endsWith('Worker 起動要求'))
     }
     setJournal(value)
     try {
       let result: unknown
-      if (check === 'fixture') result = await runFixture(backend, abort.signal, report)
+      const budget = budgetSet ? new MemoryBudget(budgetBytes, report, reserveBytes) : undefined
+      if (check === 'fixture') result = await runFixture(backend, abort.signal, report, undefined, budget)
       else if (check === 'verify') result = await verifyCachedGraphs(abort.signal, report)
-      else result = await generateDiagnostic(prompt, check === 'real-one' ? 1 : 2, backend, abort.signal, report)
+      else {
+        const generated = await generateDiagnostic(prompt, check === 'real-one' ? 1 : 2, backend, abort.signal, report, undefined, budget,
+          check === 'real-two' ? onePass?.ids : undefined)
+        if (check === 'real-two') checkTrialPrefix(generated.ids, onePass?.ids)
+        else { setOnePass({ backend, prompt, ids: generated.ids }); setFirstTrial(true) }
+        result = generated
+      }
       value = { ...value, outcome: 'success', result, finished: Date.now() }
       save()
       if (check === 'fixture') setFixturePass(backend)
       if (check === 'verify') setVerified(true)
-      if (check === 'real-one') setOnePass({ backend, prompt })
     } catch (error) {
       value = { ...value, outcome: abort.signal.aborted ? 'cancelled' : 'failed', error: String(error), finished: Date.now() }
-      if (persisted) {
-        try { save() } catch { setJournal({ ...value, error: value.error + ' / 記録の保存に失敗しました。' }) }
-      } else setJournal(value)
+      if (persisted) save()
+      else setJournal(value)
     } finally {
       controller.current = null
       setRunning(false)
@@ -134,7 +160,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   return <section className="grid min-w-0 gap-3" aria-label="三段階推論実験">
     <strong>三段階推論実験（12 / 12 / 8 層）</strong>
     <p>既存キャッシュの固定グラフを端末内で再構築し、1 ステージずつ実行・解放します。Safari を前面に保ち、端末をロックしないでください。実 4B は未検証で、処理が長時間かかったりページが終了したりする可能性があります。</p>
-    <CacheRecoveryPanel disabled={running} onRunning={recoveryRunning} onRepaired={() => void start('verify')} />
+    <CacheRecoveryPanel disabled={running || iframeRunning} onRunning={recoveryRunning} onRepaired={() => void start('verify')} />
     <label className="grid gap-1">WASM ランタイム
       <select value={backend} disabled={blocked} onChange={e => { setBackend(e.target.value as Backend); setConfirmed(false); setOnePass(undefined) }}>
         <option value="Asyncify">Asyncify（同期 OPFS 範囲読み込み）</option>
@@ -142,20 +168,38 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       </select>
     </label>
     <div className="diagnostic-actions">
-      <button disabled={blocked} onClick={() => void start('fixture')}>4. 小型三分割テスト</button>
+      <button disabled={blocked || iframeSelected || (!!budgetMiB && !budgetSet)} onClick={() => void start('fixture')}>4. 小型三分割テスト</button>
       <button disabled={blocked} onClick={() => void start('verify')}>5. 既存キャッシュ・3 グラフ検証</button>
     </div>
     <p>小型比較: {fixturePass === backend ? '合格' : '未確認'} · グラフ検証: {verified ? '合格' : '未確認'}</p>
+    <details>
+      <summary>5a. 現行分割の負荷見積もり</summary>
+      <p>固定グラフの定義から、128 トークンの初回入力を想定した容量を計算します。</p>
+      {partitionLoad(128, 128).map(stage => <p key={stage.stage}>Stage {stage.stage} · Linear {stage.linearAttentionLayers} 層 ·
+        Full {stage.fullAttentionLayers} 層 · 重み参照 {(stage.weightReferenceBytes / 1048576).toFixed(1)} MiB ·
+        最大単一重み {(stage.largestWeightReadBytes / 1048576).toFixed(1)} MiB ·
+        段間 Tensor {(stage.intermediateTransferBytes / 1048576).toFixed(1)} MiB</p>)}
+    </details>
+    <label>5b. Sequential の管理対象メモリ予算 (MiB)
+      <input type="number" min="0.001" step="any" disabled={blocked} value={budgetMiB} onChange={e => {
+        setBudgetMiB(e.target.value); setConfirmed(false); setOnePass(undefined)
+      }} />
+    </label>
+    <label>5c. Sequential の安全余裕 (MiB)
+      <input type="number" min="0" step="any" disabled={blocked} value={reserveMiB} onChange={e => {
+        setReserveMiB(e.target.value); setConfirmed(false); setOnePass(undefined)
+      }} />
+    </label>
     <label className="grid gap-1">実 4B テスト文章
-      <textarea rows={3} disabled={blocked} value={prompt} onChange={e => { setPrompt(e.target.value); setConfirmed(false); setOnePass(undefined) }} />
+      <textarea rows={3} readOnly={!firstTrial} disabled={blocked} value={prompt} onChange={e => { setPrompt(e.target.value); setConfirmed(false); setOnePass(undefined) }} />
     </label>
     <label className="flex gap-2 items-center">
       <input type="checkbox" disabled={blocked} checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
       ページが終了する可能性を確認し、実 4B を実行する
     </label>
     <div className="diagnostic-actions">
-      <button disabled={blocked || !realAllowed} onClick={() => void start('real-one')}>6. 実 4B 1 トークン</button>
-      <button disabled={blocked || !realAllowed || onePass?.backend !== backend || onePass.prompt !== prompt}
+      <button disabled={blocked || iframeSelected || !realAllowed} onClick={() => void start('real-one')}>6. 実 4B 1 トークン</button>
+      <button disabled={blocked || iframeSelected || !realAllowed || onePass?.backend !== backend || onePass.prompt !== prompt}
         onClick={() => void start('real-two')}>7. 実 4B 2 トークン（状態継続）</button>
       {running && <button onClick={() => controller.current?.abort()}>三段階推論を中断</button>}
       <button disabled={!journal && !previous} onClick={() => void copy()}>三段階診断結果をコピー</button>
@@ -194,6 +238,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
         return <p key={index}>Token {String(v?.token ?? '?')} · Context {String(v?.contextTokens ?? '?')} · 状態 {String(v?.stateTensors ?? '?')} 個 · {typeof bytes === 'number' ? (bytes / 1048576).toFixed(2) + ' MiB' : '不明'} · logits {typeof logits === 'number' ? (logits / 1048576).toFixed(2) + ' MiB' : '不明'}</p>
       })}
     </details>}
+    {journal && <MemoryDiagnostics events={journal.events} route="C" />}
     {journal && <details>
       <summary>Worker 工程別の実測時間</summary>
       <p>起動要求から終了要求完了までの経過時間です。物理メモリの解放時間ではありません。</p>
@@ -210,6 +255,13 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     </details>}
     {copyStatus && <p role="status">{copyStatus}</p>}
     {copyText && <textarea aria-label="三段階診断コピー用" rows={6} readOnly value={copyText} />}
+    <button disabled={blocked} onClick={() => setIframeSelected(value => !value)}>
+      {iframeSelected ? '8. Sequential Worker Backend に戻す' : '8. Cross-Site Iframe Backend を選択'}
+    </button>
+    {iframeSelected && <IframeDiagnostics disabled={running || repairing} onRunning={value => {
+      setIframeRunning(value)
+      onRunning(value)
+    }} />}
     <p>RAM / GPU 物理使用量・物理解放時刻は計測不能です。キャッシュの取得は復旧操作を選んだ場合に実行します。</p>
   </section>
 }

@@ -1,0 +1,45 @@
+name: Build Cross-Site Iframe trial artifacts
+
+on:
+  push:
+    branches: [feat/cross-site-iframe-inference]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ONNXRUNTIME_NODE_INSTALL: skip
+      VITE_IFRAME_PARENT_ORIGINS: ${{ vars.AXFORGE_IFRAME_PARENT_ORIGINS || 'https://axsisaxsis0807.github.io' }}
+      VITE_IFRAME_STAGE_A_URL: ${{ vars.AXFORGE_IFRAME_STAGE_A_URL }}
+      VITE_IFRAME_STAGE_B_URL: ${{ vars.AXFORGE_IFRAME_STAGE_B_URL }}
+      VITE_IFRAME_STAGE_1_URL: ${{ vars.AXFORGE_IFRAME_STAGE_1_URL }}
+      VITE_IFRAME_STAGE_2_URL: ${{ vars.AXFORGE_IFRAME_STAGE_2_URL }}
+      VITE_IFRAME_STAGE_3_URL: ${{ vars.AXFORGE_IFRAME_STAGE_3_URL }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: node tools/iframe/pages-targets.mjs
+      - run: npm run build -- --base=/AxForge/
+      - run: npm run build -- --base=./ --outDir dist-stage
+      - run: node tools/iframe/package-stage.mjs dist-stage
+      - run: node tools/iframe/check-artifacts.mjs dist dist-stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: axforge-parent-pages
+          path: dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: axforge-iframe-stage
+          path: dist-stage
+          include-hidden-files: true

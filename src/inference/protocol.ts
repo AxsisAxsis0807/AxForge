@@ -79,7 +79,7 @@ export type Update =
   | { type: 'weights'; id: string; progress: WeightProgress }
   | { type: 'runtime'; runtime: WasmRuntime }
   | { type: 'loaded'; milliseconds: number }
-  | { type: 'restart' }
+  | { type: 'restart'; fallback?: string }
   | { type: 'stage'; id: string; stage: LoadStage; at: number }
   | { type: 'text'; text: string }
   | { type: 'metrics'; metrics: Metrics }

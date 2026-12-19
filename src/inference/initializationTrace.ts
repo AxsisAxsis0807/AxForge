@@ -105,6 +105,11 @@ export function createInitializationTrace(report: (snapshot: InitializationSnaps
 
   return {
     start, mark, measure, observeMemory, noteUnavailable, flush,
+    currentWasmBytes() {
+      observeMemory()
+      return state.memory?.currentBytes
+    },
+    currentGpuBytes: () => state.gpu?.bytesWithoutObservedDestroy ?? 0,
     sampleGpu(gpu: NonNullable<InitializationSnapshot['gpu']>) {
       if (!active) return
       state.gpu = gpu
