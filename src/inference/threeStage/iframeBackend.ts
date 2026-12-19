@@ -1,3 +1,4 @@
+import type { PrefillSize } from './prefill'
 import { buildIdentity, checkBuildIdentity } from './buildIdentity'
 import { checkTrialPrefix, checkTrialStart, deploymentSites } from './trial'
 import { preflightModel } from './partitionLoad'
@@ -357,12 +358,12 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false) {
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize) {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
     const settings = JSON.stringify([route, runtime, limit, reserve])
-    const trialKey = JSON.stringify([settings, prompt])
+    const trialKey = JSON.stringify([settings, prompt, chunkSize])
     const prefix = this.trial?.key === trialKey ? this.trial.ids : undefined
     if (prompt !== undefined) {
       if (this.smallCheck !== settings || this.cacheCheck !== route) throw new Error('同じ設定で手順14と14aを完了してください。')
@@ -403,9 +404,9 @@ export class CrossSiteIframeBackend {
         return result
       }
       const result = await generateDiagnostic(prompt, count, runtime, operation.signal, report, {
-        preflight: (inputTokens, requested) => preflightModel(budget, inputTokens, requested, runtime),
+        preflight: (inputTokens, requested, size) => preflightModel(budget, inputTokens, requested, runtime, size),
         run: dispatch,
-      }, budget, prefix)
+      }, budget, prefix, chunkSize)
       checkTrialPrefix(result.ids, prefix)
       this.trial = { key: trialKey, ids: result.ids }
       this.initialPassed = true

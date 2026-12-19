@@ -5,6 +5,7 @@ import { checkedModelTensors } from './integrity'
 import { graphSpec, maxGraphBytes } from './realStage'
 import { fixture, compareFixture, fixtureInputs } from './fixture'
 import { workerRunner } from './workerRunner'
+import { inferenceWindows, type PrefillSize } from './prefill'
 import { plan } from './recipe'
 import { sequential, halfToNumber, type StageRun } from './sequential'
 import { getPacket, type Backend, type Job, type Reporter, type Result } from './protocol'
@@ -100,10 +101,10 @@ function nextState(outputs: Packets, total: number) {
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }>
 export type ModelExecution = {
   run: (job: ModelJob, transfer: ArrayBuffer[], retainedBytes: number) => Promise<Result>
-  preflight: (inputTokens: number, count: TokenCount) => void
+  preflight: (inputTokens: number, count: TokenCount, chunkSize?: PrefillSize) => void
 }
 
-export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution, budget?: MemoryBudget, expectedPrefix?: readonly number[]) {
+export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution, budget?: MemoryBudget, expectedPrefix?: readonly number[], chunkSize?: PrefillSize) {
   return withDiagnosticLock(true, async () => {
     const run = workerRunner(signal, report)
     const preparationStart = performance.now()
@@ -115,8 +116,8 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
     if (!tokenized.ids?.length) throw new Error('入力トークンを生成できませんでした。')
     report('入力トークン計測', { inputTokens: tokenized.ids.length, requestedOutputTokens: count })
     report('モデル準備完了', { completed: true, milliseconds: performance.now() - preparationStart })
-    execution?.preflight(tokenized.ids.length, count)
-    if (budget && !execution) preflightModel(budget, tokenized.ids.length, count, backend)
+    execution?.preflight(tokenized.ids.length, count, chunkSize)
+    if (budget && !execution) preflightModel(budget, tokenized.ids.length, count, backend, chunkSize)
     const runModel = (job: ModelJob, transfer: ArrayBuffer[], label: string, retained: number) => {
       if (execution) return execution.run(job, transfer, retained)
       if (!budget) return run(job, transfer, label)
@@ -136,7 +137,7 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
         report('初回トークン TTFT', { completed: true, milliseconds: performance.now() - preparationStart })
       }
       report(phase, values)
-    }, runModel, expectedPrefix)
+    }, runModel, expectedPrefix, chunkSize)
     const decoded = await run({ kind: 'decode', ids: generated, governor }, [], 'デコード')
     return { ids: generated, text: decoded.text ?? '', milliseconds: performance.now() - started }
   })
@@ -145,19 +146,20 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
 type TokenStageRunner = (job: ModelJob, transfer: ArrayBuffer[], label: string, retainedBytes: number) => Promise<Result>
 
 export async function generateTokens(initialIds: number[], count: TokenCount, backend: Backend, signal: AbortSignal,
-  report: Reporter, runModel: TokenStageRunner, expectedPrefix?: readonly number[]) {
-  let ids = initialIds
+  report: Reporter, runModel: TokenStageRunner, expectedPrefix?: readonly number[], chunkSize?: PrefillSize) {
   let state = startState()
-  let past = 0
   const generated: number[] = []
   const started = performance.now()
   let firstTokenAt = started
   let previousTokenAt = started
-  for (let step = 0; step < count; step++) {
+  for (const window of inferenceWindows(initialIds.length, count, chunkSize)) {
     signal.throwIfAborted()
-    const length = ids.length
+    const { past, sequence: length, total, token } = window
+    const step = token - 1
+    const ids = window.prefill ? initialIds.slice(past, total) : [generated[step - 1]]
+    const label = window.prefill && chunkSize ? `Prefill ${past}–${total}` : `Token ${token}`
     const input = { input_ids: int64(ids.map(BigInt), [1, length]) }
-    const result = await runModel({ kind: 'embedding', inputs: input, backend }, transferList(input), `Token ${step + 1} · 埋め込み`, transferList(state).reduce((size, buffer) => size + buffer.byteLength, 0))
+    const result = await runModel({ kind: 'embedding', inputs: input, backend }, transferList(input), `${label} · 埋め込み`, transferList(state).reduce((size, buffer) => size + buffer.byteLength, 0))
     checkedModelTensors(result.packets!, graphSpec(0).outputs, length, past + length)
     const positions = Array.from({ length: 3 * length }, (_, i) => BigInt(past + i % length))
     const initial: Packets = {
@@ -168,11 +170,11 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     }
     // After transfer, the previous token/state buffers must not be reused.
     state = {}
-    const final = step + 1 === count
+    const final = window.emitsToken && token === count
     const output = await sequential(plan.stages, initial, async (part, inputs, transfer, retainedBytes) => {
       checkedModelTensors(inputs, part.inputs, length, past + length)
       const result = await runModel({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: final,
-        contextTokens: past + length }, transfer, `Token ${step + 1} · Stage ${part.stage}`, retainedBytes)
+        contextTokens: past + length }, transfer, `${label} · Stage ${part.stage}`, retainedBytes)
       const outputs = part.outputs.filter(spec => !final || !spec.name.startsWith('present'))
       checkedModelTensors(result.packets!, outputs, length, past + length)
       report('推論境界 Tensor 照合完了', { completed: true, token: step + 1, stage: part.stage,
@@ -180,6 +182,10 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
       return result.packets!
     }, measurement => report('Stage テンソル容量計測', { token: step + 1, ...measurement }),
     name => !final || !name.startsWith('present'), final)
+    signal.throwIfAborted()
+    state = final ? {} : nextState(output, total)
+    if (window.prefill && chunkSize) report('Prefill チャンク完了', { completed: true, offset: past, length, contextTokens: total })
+    if (!window.emitsToken) continue
     const logits = output.logits
     if (!logits || !['float16', 'float32'].includes(logits.type) || logits.dims.length !== 3 || logits.dims[0] !== 1 || logits.dims[1] !== 1) {
       throw new Error('最終 logits の型または形状が不正です。')
@@ -196,20 +202,17 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     if (expectedPrefix?.[step] !== undefined && id !== expectedPrefix[step]) {
       throw new Error('同じ設定の前段階と生成トークンの先頭が一致しません。')
     }
-    past += length
-    state = step + 1 < count ? nextState(output, past) : {}
     if (step + 1 < count) report('継続状態サイズ計測', {
       token: step + 1,
-      contextTokens: past,
+      contextTokens: total,
       stateTensors: Object.keys(state).length,
       stateBytes: Object.values(state).reduce((sum, packet) => sum + packet.buffer.byteLength, 0),
       logitsBytes: logits.buffer.byteLength,
     })
     generated.push(id)
-    ids = [id]
     const generatedAt = performance.now()
     if (step === 0) firstTokenAt = generatedAt
-    report('実 4B トークン計算完了', { completed: true, token: step + 1, id, contextTokens: past, milliseconds: generatedAt - started, intervalMilliseconds: generatedAt - previousTokenAt })
+    report('実 4B トークン計算完了', { completed: true, token: step + 1, id, contextTokens: total, milliseconds: generatedAt - started, intervalMilliseconds: generatedAt - previousTokenAt })
     previousTokenAt = generatedAt
     // This is a fixed-count diagnostic, not normal chat. The second step uses
     // exactly the previous output state; no context reset or EOS suppression.

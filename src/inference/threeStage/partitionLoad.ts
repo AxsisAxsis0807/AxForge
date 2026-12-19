@@ -1,3 +1,4 @@
+import { inferenceWindows, type PrefillSize } from './prefill'
 import { graphSpec, maxGraphBytes } from './realStage'
 import { initialWasmBytes, memoryBytes, type MemoryBudget } from './memoryBudget'
 import type { Backend, TokenCount } from './protocol'
@@ -35,12 +36,10 @@ export function tensorBytes(specs: TensorSpec[], sequence: number, total: number
   }, 0)
 }
 
-export function preflightModel(budget: MemoryBudget, tokens: number, count: TokenCount, backend: Backend = 'Asyncify') {
+export function preflightModel(budget: MemoryBudget, tokens: number, count: TokenCount, backend: Backend = 'Asyncify', chunkSize?: PrefillSize) {
   const state = tensorBytes(plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_'))), tokens, tokens)
   budget.check('初期推論状態の確保', state, '親ページ')
-  for (let step = 0; step < count; step++) {
-    const sequence = step ? 1 : tokens
-    const total = tokens + step
+  for (const { sequence, total } of inferenceWindows(tokens, count, chunkSize)) {
     const stateBytes = tensorBytes(plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_'))), sequence, total)
     for (const target of [0, 1, 2, 3]) {
       const spec = graphSpec(target)

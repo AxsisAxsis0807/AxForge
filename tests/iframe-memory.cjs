@@ -138,28 +138,43 @@ async function main() {
   const { generateTokens } = await import('../src/inference/threeStage/controller.ts')
   const { plan } = await import('../src/inference/threeStage/recipe.ts')
   const { zero, view } = await import('../src/inference/threeStage/tensors.ts')
-  for (const count of [2, 4, 8, 16]) {
+  const { inferenceWindows } = await import('../src/inference/threeStage/prefill.ts')
+  const longInput = Array.from({ length: 259 }, (_, i) => 100 + i)
+  let reference
+  for (const [initialIds, count, size] of [
+    ...[2, 4, 8, 16].map(count => [[11, 12], count, undefined]),
+    ...[undefined, 64, 128, 256].map(size => [longInput, 2, size]),
+  ]) {
+    const windows = [...inferenceWindows(initialIds.length, count, size)]
+    assert.deepEqual(windows.filter(window => window.prefill).flatMap(window =>
+      initialIds.slice(window.past, window.total)), initialIds)
     const calls = []
     const timings = []
-    const result = await generateTokens([11, 12], count, 'Asyncify', new AbortController().signal, (phase, values) => {
+    let pass = -1
+    const result = await generateTokens(initialIds, count, 'Asyncify', new AbortController().signal, (phase, values) => {
       if (phase === '連続生成速度') timings.push(values)
     }, async (job, transfers) => {
       if (job.kind === 'embedding') {
+        pass++
         const input = job.inputs.input_ids
         const sequence = input.dims[1]
         calls.push(['embedding', Array.from(view(input), Number)])
         structuredClone(null, { transfer: transfers })
         return { packets: { inputs_embeds: zero({ name: 'inputs_embeds', elem_type: 1, shape: [1, sequence, 2560] }, [1, sequence, 2560]) } }
       }
-      const continued = job.contextTokens > 2
-      const final = job.contextTokens === count + 1
-      const sequence = continued ? 1 : 2
+      const window = windows[pass]
+      const continued = window.past > 0
+      const final = pass === windows.length - 1
+      const sequence = window.sequence
+      assert.equal(job.contextTokens, window.total)
       const part = plan.stages[job.stage - 1]
       const dims = { batch_size: 1, sequence_length: sequence, total_token_count: sequence,
         total_sequence_length: job.contextTokens, num_logits_to_keep: 1 }
       calls.push([job.stage, job.contextTokens])
       if (job.stage === 1) {
-        assert.deepEqual(Array.from(view(job.inputs.position_ids), Number), continued ? Array(3).fill(job.contextTokens - 1) : [0, 1, 0, 1, 0, 1])
+        assert.deepEqual(Array.from(view(job.inputs.position_ids), Number), Array.from({ length: 3 * sequence }, (_, i) => window.past + i % sequence)
+        )
+        assert.deepEqual(Array.from(view(job.inputs.attention_mask), Number), Array(window.total).fill(1))
       }
       if (continued) {
         const states = Object.entries(job.inputs).filter(([name]) => name.startsWith('past_'))
@@ -174,17 +189,23 @@ async function main() {
         if (final && spec.name.startsWith('present')) continue
         const packet = zero(spec, spec.shape.map(axis => typeof axis === 'number' ? axis : dims[axis]))
         if (spec.name.startsWith('present')) new Uint8Array(packet.buffer)[0] = job.stage
-        if (spec.name === 'logits') new Uint16Array(packet.buffer)[job.contextTokens + 5] = 0x3c00
+        if (spec.name === 'logits') new Uint16Array(packet.buffer)[job.contextTokens % 100 + 5] = 0x3c00
         packets[spec.name] = packet
       }
       return { packets }
-    })
-    assert.deepEqual(result.generated, Array.from({ length: count }, (_, step) => 7 + step))
-    for (let step = 0; step < count; step++) {
-      assert.deepEqual(calls.slice(step * 4, step * 4 + 4), [
-        ['embedding', step === 0 ? [11, 12] : [6 + step]], [1, step + 2], [2, step + 2], [3, step + 2],
-      ])
+    }, undefined, size)
+    const expected = windows.filter(window => window.emitsToken).map(window => window.total % 100 + 5)
+    assert.deepEqual(result.generated, expected)
+    if (initialIds === longInput) {
+      reference ??= result.generated
+      assert.deepEqual(result.generated, reference)
     }
+    windows.forEach((window, index) => {
+      assert.deepEqual(calls.slice(index * 4, index * 4 + 4), [
+        ['embedding', window.prefill ? initialIds.slice(window.past, window.total) : [expected[window.token - 2]]],
+        [1, window.total], [2, window.total], [3, window.total],
+      ])
+    })
     assert.equal(timings.length, 1)
     assert.equal(timings[0].tokens, count - 1)
     assert.ok(timings[0].tokensPerSecond > 0)
