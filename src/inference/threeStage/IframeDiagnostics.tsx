@@ -13,8 +13,12 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   disabled: boolean
   onRunning: (value: boolean) => void
 }) {
-  const [urls, setUrls] = useState(() => stageIds.map(stage =>
-    (import.meta.env['VITE_IFRAME_STAGE_' + stage + '_URL'] as string | undefined) ?? ''))
+  const [urls, setUrls] = useState(() => {
+    const first = import.meta.env.VITE_IFRAME_STAGE_A_URL
+    const second = import.meta.env.VITE_IFRAME_STAGE_B_URL
+    if (first && second) return [first, second, first]
+    return stageIds.map(stage => (import.meta.env['VITE_IFRAME_STAGE_' + stage + '_URL'] as string | undefined) ?? '')
+  })
   const [stages, setStages] = useState<StageStatus[]>([])
   const [busy, setBusy] = useState(false)
   const [phase, setPhase] = useState('未接続')

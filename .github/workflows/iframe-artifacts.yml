@@ -15,6 +15,8 @@ jobs:
     env:
       ONNXRUNTIME_NODE_INSTALL: skip
       VITE_IFRAME_PARENT_ORIGINS: ${{ vars.AXFORGE_IFRAME_PARENT_ORIGINS || 'https://axsisaxsis0807.github.io' }}
+      VITE_IFRAME_STAGE_A_URL: ${{ vars.AXFORGE_IFRAME_STAGE_A_URL }}
+      VITE_IFRAME_STAGE_B_URL: ${{ vars.AXFORGE_IFRAME_STAGE_B_URL }}
       VITE_IFRAME_STAGE_1_URL: ${{ vars.AXFORGE_IFRAME_STAGE_1_URL }}
       VITE_IFRAME_STAGE_2_URL: ${{ vars.AXFORGE_IFRAME_STAGE_2_URL }}
       VITE_IFRAME_STAGE_3_URL: ${{ vars.AXFORGE_IFRAME_STAGE_3_URL }}
@@ -27,6 +29,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - run: node tools/iframe/pages-targets.mjs
       - run: npm run build -- --base=/AxForge/
       - run: npm run build -- --base=./ --outDir dist-stage
       - run: node tools/iframe/package-stage.mjs dist-stage

@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 15
     env:
       ONNXRUNTIME_NODE_INSTALL: skip
+      VITE_IFRAME_STAGE_A_URL: ${{ vars.AXFORGE_IFRAME_STAGE_A_URL }}
+      VITE_IFRAME_STAGE_B_URL: ${{ vars.AXFORGE_IFRAME_STAGE_B_URL }}
       VITE_IFRAME_STAGE_1_URL: ${{ vars.AXFORGE_IFRAME_STAGE_1_URL }}
       VITE_IFRAME_STAGE_2_URL: ${{ vars.AXFORGE_IFRAME_STAGE_2_URL }}
       VITE_IFRAME_STAGE_3_URL: ${{ vars.AXFORGE_IFRAME_STAGE_3_URL }}
@@ -31,6 +33,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - run: node tools/iframe/pages-targets.mjs
       - run: npm run build -- --base=/AxForge/
       - uses: actions/upload-pages-artifact@v4
         with:
