@@ -3,9 +3,11 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const parent = new URL('https://axsisaxsis0807.github.io/AxForge/')
+const childrenOnly = process.argv.includes('--children')
+const checkLive = childrenOnly || process.argv.includes('--live')
 const stages = [process.env.VITE_IFRAME_STAGE_A_URL, process.env.VITE_IFRAME_STAGE_B_URL]
 if (!stages.some(Boolean)) {
-  if (process.argv.includes('--live')) throw Error('Specify both stage Pages URLs.')
+  if (checkLive) throw Error('Specify both stage Pages URLs.')
   console.log('Artifact build without predefined stage URLs.')
 } else {
   const endpoints = stages.map(value => {
@@ -19,14 +21,14 @@ if (!stages.some(Boolean)) {
   assert.equal(new Set([parent.hostname, ...endpoints.map(url => url.hostname)]).size, 3,
     'Parent and stages require three separate GitHub Pages owners.')
   console.log('HTTPS Pages targets verified:', ...endpoints.map(url => url.href))
-  if (process.argv.includes('--live')) {
+  if (checkLive) {
     const expected = JSON.parse(readFileSync(resolve(process.env.AXFORGE_PARENT_DIST ?? 'dist', 'axforge-build.json'), 'utf8'))
     async function fetchAsset(url, options = {}) {
       const response = await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(20000) })
       assert.ok(response.ok, `${url}: HTTP ${response.status}`)
       return response
     }
-    for (const endpoint of [parent, ...endpoints]) {
+    for (const endpoint of childrenOnly ? endpoints : [parent, ...endpoints]) {
       const identity = await fetchAsset(new URL('axforge-build.json', endpoint))
       assert.deepEqual(await identity.json(), expected, endpoint.href)
       const page = await fetchAsset(endpoint)

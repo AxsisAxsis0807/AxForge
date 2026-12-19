@@ -1001,3 +1001,12 @@ Actions の2つの URL 変数から3枠を事前入力し、未設定時は手�
 型検査、親子 Production Build と配布物検査、固定レシピと小型 ONNX の順序・KV/線形状態、一括・分割の比較、模擬 GPU Governor に合格。Chromium／SwiftShader で A（別サイト・埋め込み OPFS 拒否下の JSPI）、B（JSPI・Asyncify と一時 OPFS）、C（JSPI・Asyncify、失敗 Worker からの復帰）を確認。A では永続ログ書き込みを失敗させ、準備が iframe を作る前に停止して実4Bボタンが無効なことも確認。これらはローカル検証。実4Bの成功や Safari 実機確認には含めない。
 
 再開位置は、親の更新と子2先の利用を承認し、同一コミットの親子を HTTPS 配備してライブ検査を実行するところ。次いで iPhone Safari で事前準備を実行し、手順15の固定短文から始める。詳細は `docs/iphone-iframe-trial.md`。
+
+## 実機検証 Pages 配備の承認後チェックポイント
+
+開始 `3000ac727839ab0ac4cc9a13c7776e8b8c4d230e`。親 Pages の API は既存 URL `https://axsisaxsis0807.github.io/AxForge/` と Actions 配備方式を示した。直近配備は main の `cd4506e96033f95bc462e17463097a6666a1dffa`。接続中のアカウントは親リポジトリの管理権限を持つ。Pages 環境の許可ブランチは現在 main のみ。
+
+- 希望の Organization 名 `axforge-prep` と `axforge-runtime` の公開 GitHub ページは HTTP 404。新規登録画面での可用性は未確定。既存のアカウントの Organization 所属は API で空。作成画面はサインインを求め、共有ブラウザーの安全な認証フォームは再試行しても起動できなかった。Organization・子リポジトリ・子 Pages の作成、親 Pages の公開更新は未実施。
+- 子リポジトリ名の配備案は両方とも `axforge-stage`。予定 URL は `https://axforge-prep.github.io/axforge-stage/iframe-stage.html`、`https://axforge-runtime.github.io/axforge-stage/iframe-stage.html`。3所有者の HTTPS 設定、親子のビルド識別子と相対アセットの照合にローカルで合格。既存の親 URL の Cloud HTTP 検査は403で、公開ページの親子接続・WASM は未確認。
+- Draft PR を維持したまま親を配備できるよう、既存 Pages ワークフローに明示的な `deploy_trial` を追加。子2先が公開済みで、現在のコミットの識別子・HTML・JS・WASM 配信が一致するときに限って親の配備へ進む。通常の main 配備と同じ環境・URLを使用。ドラフトブランチの配備許可は子の公開を確認してから追加する。
+- 再開に必要な利用者操作は、既存個人アカウントの [Organization 作成画面](https://github.com/organizations/plan) で Free を選び子2件を作成すること。別名の場合は所有者名を共有する。GitHub 接続から子リポジトリを管理できない場合は、GitHub 接続のリポジトリ対象に子を含める。以降は同じコミットの成果物を子2件へ配備し、疎通確認後に親を更新する。iPhone 試験は `docs/iphone-iframe-trial.md` に従う。

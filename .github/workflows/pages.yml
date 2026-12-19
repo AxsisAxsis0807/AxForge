@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      deploy_trial:
+        description: Deploy the draft trial after both child Pages pass checks
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,7 +19,10 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' ||
+      (github.event_name == 'workflow_dispatch' && inputs.deploy_trial &&
+       github.ref == 'refs/heads/feat/cross-site-iframe-inference')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -35,6 +43,10 @@ jobs:
       - run: npm ci
       - run: node tools/iframe/pages-targets.mjs
       - run: npm run build -- --base=/AxForge/
+      - if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
+        env:
+          AXFORGE_STAGE_DIST: dist
+        run: node tools/iframe/pages-targets.mjs --children
       - uses: actions/upload-pages-artifact@v4
         with:
           path: dist
