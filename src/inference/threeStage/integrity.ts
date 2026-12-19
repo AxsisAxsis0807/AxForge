@@ -99,7 +99,7 @@ export function graphIntegrity(source: Uint8Array, staged: readonly Stage[], ori
   }
 }
 
-export function checkedModelTensors(packets: Packets, specs: TensorSpec[], sequence: number, total: number) {
+export function checkedModelTensors(packets: Packets, specs: TensorSpec[], sequence: number, total: number, checkFinite = false) {
   const symbols: Record<string, number> = {
     batch_size: 1, sequence_length: sequence, total_token_count: sequence,
     total_sequence_length: total, past_sequence_length: total - sequence, num_logits_to_keep: 1,
@@ -109,6 +109,15 @@ export function checkedModelTensors(packets: Packets, specs: TensorSpec[], seque
     const packet = validatePacket(packets[spec.name], spec)
     if (spec.shape.some((axis, index) => packet.dims[index] !== (typeof axis === 'number' ? axis : symbols[axis ?? '']))) {
       throw new Error('固定 Tensor の実行時 shape が不一致です: ' + spec.name)
+    }
+    if (checkFinite) {
+      // The pinned decoder can use negative infinity in blocked causal bias cells.
+      const causalBias = spec.name === '/model/gqa_attention_bias/Expand/output_0'
+      const masked = (index: number) => causalBias && index % total > total - sequence + Math.floor(index / total)
+      const invalid = packet.type === 'float16'
+        ? new Uint16Array(packet.buffer).some((bits, index) => (bits & 0x7c00) === 0x7c00 && !(bits === 0xfc00 && masked(index)))
+        : packet.type === 'float32' && new Float32Array(packet.buffer).some((value, index) => !Number.isFinite(value) && !(value === -Infinity && masked(index)))
+      if (invalid) throw new Error('Tensor に NaN または Infinity が含まれます: ' + spec.name)
     }
   }
 }

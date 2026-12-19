@@ -1,4 +1,4 @@
-import { inferenceWindows, type PrefillSize } from './prefill'
+import { checkDiagnosticContext, inferenceWindows, type PrefillSize } from './prefill'
 import { graphSpec, maxGraphBytes } from './realStage'
 import { initialWasmBytes, memoryBytes, type MemoryBudget } from './memoryBudget'
 import type { Backend, TokenCount } from './protocol'
@@ -37,18 +37,26 @@ export function tensorBytes(specs: TensorSpec[], sequence: number, total: number
 }
 
 export function preflightModel(budget: MemoryBudget, tokens: number, count: TokenCount, backend: Backend = 'Asyncify', chunkSize?: PrefillSize) {
-  const state = tensorBytes(plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_'))), tokens, tokens)
-  budget.check('初期推論状態の確保', state, '親ページ')
+  checkDiagnosticContext(tokens, count)
+  const pastSpecs = plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_')))
+  budget.check('初期推論状態の確保', tensorBytes(pastSpecs, 1, 1), '親ページ')
   for (const { sequence, total } of inferenceWindows(tokens, count, chunkSize)) {
-    const stateBytes = tensorBytes(plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_'))), sequence, total)
+    // Previous state can coexist with the next state from already completed stages.
+    const previousState = tensorBytes(pastSpecs, sequence, total)
+    const boundarySpecs = new Map(plan.stages.flatMap(stage => stage.inputs
+      .filter(input => !input.name.startsWith('past_')).map(input => [input.name, input] as const)))
+    const boundaryBytes = tensorBytes([...boundarySpecs.values()], sequence, total)
+    let completedState = 0
     for (const target of [0, 1, 2, 3]) {
       const spec = graphSpec(target)
       const feeds = tensorBytes(spec.inputs.filter(input => !input.name.startsWith('past_')), sequence, total)
       const outputs = tensorBytes(spec.outputs, sequence, total)
       budget.check('推論工程の事前見積もり',
-        stageMemory(backend, { retained: stateBytes, feeds, clones: feeds, outputs, graph: maxGraphBytes,
+        stageMemory(backend, { retained: previousState + completedState + boundaryBytes,
+          feeds, clones: feeds, outputs, graph: maxGraphBytes,
           weights: spec.referenceBytes, largest: spec.part?.max_external_tensor_bytes ?? spec.referenceBytes }).parts,
         '親ページ・実行側 Worker', target)
+      completedState += tensorBytes(spec.outputs.filter(output => output.name.startsWith('present')), sequence, total)
     }
   }
 }

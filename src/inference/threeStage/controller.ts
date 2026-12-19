@@ -5,7 +5,7 @@ import { checkedModelTensors } from './integrity'
 import { graphSpec, maxGraphBytes } from './realStage'
 import { fixture, compareFixture, fixtureInputs } from './fixture'
 import { workerRunner } from './workerRunner'
-import { inferenceWindows, type PrefillSize } from './prefill'
+import { checkDiagnosticContext, inferenceWindows, type PrefillSize } from './prefill'
 import { plan } from './recipe'
 import { sequential, halfToNumber, type StageRun } from './sequential'
 import { getPacket, type Backend, type Job, type Reporter, type Result } from './protocol'
@@ -114,6 +114,7 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
     const governor: WorkerBudget | undefined = budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: 0 }
     const tokenized = await run({ kind: 'tokenize', prompt, governor }, [], 'トークナイザー')
     if (!tokenized.ids?.length) throw new Error('入力トークンを生成できませんでした。')
+    checkDiagnosticContext(tokenized.ids.length, count)
     report('入力トークン計測', { inputTokens: tokenized.ids.length, requestedOutputTokens: count })
     report('モデル準備完了', { completed: true, milliseconds: performance.now() - preparationStart })
     execution?.preflight(tokenized.ids.length, count, chunkSize)
@@ -147,6 +148,10 @@ type TokenStageRunner = (job: ModelJob, transfer: ArrayBuffer[], label: string, 
 
 export async function generateTokens(initialIds: number[], count: TokenCount, backend: Backend, signal: AbortSignal,
   report: Reporter, runModel: TokenStageRunner, expectedPrefix?: readonly number[], chunkSize?: PrefillSize) {
+  const vocabSize = plan.stages.at(-1)!.outputs.find(spec => spec.name === 'logits')!.shape.at(-1)
+  if (typeof vocabSize !== 'number' || initialIds.some(id => !Number.isSafeInteger(id) || id < 0 || id >= vocabSize)) {
+    throw new Error('入力トークン ID が固定モデルの語彙範囲外です。')
+  }
   let state: { position: number; packets: Packets } | undefined = { position: 0, packets: startState() }
   const generated: number[] = []
   const started = performance.now()
@@ -162,7 +167,7 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     const input = { input_ids: int64(ids.map(BigInt), [1, length]) }
     const result = await runModel({ kind: 'embedding', inputs: input, backend }, transferList(input), `${label} · 埋め込み`, bufferBytes(transferList(state.packets)))
     signal.throwIfAborted()
-    checkedModelTensors(result.packets!, graphSpec(0).outputs, length, past + length)
+    checkedModelTensors(result.packets!, graphSpec(0).outputs, length, total, true)
     const positions = Array.from({ length: 3 * length }, (_, i) => BigInt(past + i % length))
     const initial = state.packets
     initial.inputs_embeds = getPacket(result, 'inputs_embeds')
@@ -178,7 +183,7 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
       const result = await runModel({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: final,
         contextTokens: past + length }, transfer, `${label} · Stage ${part.stage}`, retainedBytes)
       const outputs = part.outputs.filter(spec => !final || !spec.name.startsWith('present'))
-      checkedModelTensors(result.packets!, outputs, length, past + length)
+      checkedModelTensors(result.packets!, outputs, length, total, true)
       report('推論境界 Tensor 照合完了', { completed: true, token: step + 1, stage: part.stage,
         inputs: part.inputs.length, outputs: outputs.length, contextTokens: past + length })
       return result.packets!
@@ -197,7 +202,6 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     let id = -1
     for (let i = 0; i < values.length; i++) {
       const value = logits.type === 'float16' ? halfToNumber(values[i]) : values[i]
-      if (Number.isNaN(value) || value === Infinity) throw new Error('logits に無効な値が含まれます。')
       if (value > best) { best = value; id = i }
     }
     if (id < 0) throw new Error('生成トークンがありません。')

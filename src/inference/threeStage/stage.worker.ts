@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 /// <reference types="@webgpu/types" />
+import { diagnosticInputLimit } from './prefill'
 import { buildIdentity } from './buildIdentity'
 import type * as Ort from 'onnxruntime-web/webgpu'
 import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions, inventoryCacheFiles } from '../storage'
@@ -76,7 +77,7 @@ async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' }>, repo
   const input = tokenizer(formatted, { add_special_tokens: false })
   try {
     const length = input.input_ids.dims.at(-1) ?? 0
-    if (length < 1 || length > 128 || input.input_ids.dims[0] !== 1) throw new Error('入力はチャット形式で 1〜128 トークンにしてください。')
+    if (length < 1 || length > diagnosticInputLimit || input.input_ids.dims[0] !== 1) throw new Error(`入力はチャット形式で 1〜${diagnosticInputLimit} トークンにしてください。`)
     const ids = Array.from(input.input_ids.data, Number)
     if (ids.some(id => !Number.isSafeInteger(id) || id < 0)) throw new Error('トークン ID が不正です。')
     return { ids }

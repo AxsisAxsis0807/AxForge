@@ -22,6 +22,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const [reserveMiB, setReserveMiB] = useState('0')
   const [route, setRoute] = useState<WeightRoute>('B')
   const [runtime, setRuntime] = useState<Backend>('Asyncify')
+  const [chunkedPrefill, setChunkedPrefill] = useState(false)
   const [prompt, setPrompt] = useState(fixedTrialPrompt)
   const [sitesConfirmed, setSitesConfirmed] = useState(false)
   const [firstTrial, setFirstTrial] = useState(false)
@@ -156,7 +157,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         setPhase('小型比較合格')
       } else {
         const result = await backend.runStaged(report, budgetBytes, route === 'A' ? 'JSPI' : runtime,
-          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed)
+          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
         else { setPassed(kind); setFirstTrial(true) }
@@ -271,6 +272,10 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       </select>
     </label>
     <p>実 RAM は未計測です。予算は管理対象バッファと既知の処理量の見積もりに適用します。経路 A は JSPI で必要範囲を読み込みます。経路 B は一時 OPFS に書き込み、終了時に削除します。</p>
+    <label>
+      <input type="checkbox" checked={chunkedPrefill} disabled={busy || disabled || !firstTrial}
+        onChange={event => { setChunkedPrefill(event.target.checked); setPassed(0) }} /> 実験用の64トークン分割 prefill
+    </label>
     <label>実4B の入力
       <textarea value={prompt} readOnly={!firstTrial} disabled={busy || disabled} onChange={event => { setPrompt(event.target.value); setPassed(0) }} />
     </label>

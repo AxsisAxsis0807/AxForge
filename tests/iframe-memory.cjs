@@ -43,6 +43,18 @@ async function main() {
   assert.throws(() => incomplete.finish(), /不足/)
   assert.throws(() => checkedModelTensors({ x: { type: 'float32', dims: [2], buffer: new ArrayBuffer(8) } },
     [{ name: 'x', elem_type: 1, shape: ['sequence_length'] }], 1, 1), /shape/)
+  const { checkDiagnosticContext } = await import('../src/inference/threeStage/prefill.ts')
+  assert.doesNotThrow(() => checkDiagnosticContext(128, 16))
+  assert.throws(() => checkDiagnosticContext(129, 1), /診断範囲/)
+  for (const bits of [0x7e00, 0x7c00, 0xfc00]) {
+    assert.throws(() => checkedModelTensors({ x: { type: 'float16', dims: [1], buffer: Uint16Array.of(bits).buffer } },
+      [{ name: 'x', elem_type: 10, shape: [1] }], 1, 1, true), /NaN または Infinity/)
+  }
+  const bias = '/model/gqa_attention_bias/Expand/output_0'
+  const biasSpec = [{ name: bias, elem_type: 10, shape: [1, 1, 2, 2] }]
+  const biasPacket = bits => ({ [bias]: { type: 'float16', dims: [1, 1, 2, 2], buffer: Uint16Array.from(bits).buffer } })
+  assert.doesNotThrow(() => checkedModelTensors(biasPacket([0, 0xfc00, 0, 0]), biasSpec, 2, 2, true))
+  assert.throws(() => checkedModelTensors(biasPacket([0xfc00, 0, 0, 0]), biasSpec, 2, 2, true), /Infinity/)
   assert.throws(() => checkTrialStart(2, fixedTrialPrompt), /直前/)
   assert.doesNotThrow(() => checkTrialStart(2, fixedTrialPrompt, [8]))
   assert.throws(() => checkTrialStart(1, 'long prompt'), /固定入力/)

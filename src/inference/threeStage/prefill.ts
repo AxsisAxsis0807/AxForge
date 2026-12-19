@@ -1,3 +1,16 @@
+import { diagnosticTokenCounts } from './protocol'
+
+export const diagnosticInputLimit = 128
+export const diagnosticContextLimit = diagnosticInputLimit + Math.max(...diagnosticTokenCounts) - 1
+
+export function checkDiagnosticContext(inputTokens: number, outputTokens: number) {
+  if (!Number.isSafeInteger(inputTokens) || inputTokens < 1 || inputTokens > diagnosticInputLimit ||
+      !diagnosticTokenCounts.some(count => count === outputTokens) ||
+      inputTokens + outputTokens - 1 > diagnosticContextLimit) {
+    throw new Error('検証済み診断範囲（入力・生成・全コンテキスト）を超えています。')
+  }
+}
+
 export type PrefillSize = 64 | 128 | 256
 
 export function* inferenceWindows(inputTokens: number, count: number, chunkSize?: PrefillSize) {
