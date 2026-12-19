@@ -301,6 +301,7 @@ export class CrossSiteIframeBackend {
     this.smallCheck = undefined
     this.cacheCheck = undefined
     this.trial = undefined
+    this.wholePrefill = undefined
     const operation = this.operation = new AbortController()
     this.state = 'running'
     try {
@@ -427,6 +428,7 @@ export class CrossSiteIframeBackend {
       }
       const result = await generateDiagnostic(prompt, count, runtime, operation.signal, report, {
         preflight: (inputTokens, requested, size) => {
+          if (size !== undefined && inputTokens <= size) throw new Error('分割比較にはチャンクサイズを超える入力トークンが必要です。')
           const capacity = profile === 'Performance' ? 4 * maxGraphBytes :
             profile === 'Balanced' ? 3 * maxGraphBytes : 0
           if (capacity && this.failedReuseSettings !== settings && budget.available(capacity) > 0) {

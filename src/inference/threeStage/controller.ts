@@ -1,6 +1,6 @@
 import type { TokenCount } from './protocol'
 import { bufferBytes, type MemoryBudget, type WorkerBudget } from './memoryBudget'
-import { preflightModel, stageMemory, tensorBytes } from './partitionLoad'
+import { modelSequence, preflightModel, stageMemory, tensorBytes } from './partitionLoad'
 import { checkedModelTensors } from './integrity'
 import { graphSpec, maxGraphBytes } from './realStage'
 import { fixture, compareFixture, fixtureInputs } from './fixture'
@@ -123,9 +123,7 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
       if (execution) return execution.run(job, transfer, retained)
       if (!budget) return run(job, transfer, label)
       const spec = graphSpec(job.kind === 'embedding' ? 0 : job.stage)
-      const sequence = job.kind === 'embedding' ? job.inputs.input_ids.dims[1] :
-        Object.values(job.inputs).find(packet => packet.dims.length === 3 && packet.dims[2] === 2560)?.dims[1]
-      if (!sequence) throw new Error('テンソル予算の系列長が不明です。')
+      const sequence = modelSequence(job.kind === 'embedding' ? 0 : job.stage, job.inputs)
       const feeds = bufferBytes(transferList(job.inputs))
       const estimate = stageMemory(backend, { retained, feeds, clones: feeds - bufferBytes(transfer),
         graph: maxGraphBytes, weights: spec.referenceBytes, largest: spec.part?.max_external_tensor_bytes ?? spec.referenceBytes,

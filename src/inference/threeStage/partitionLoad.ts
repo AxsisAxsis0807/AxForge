@@ -36,6 +36,16 @@ export function tensorBytes(specs: TensorSpec[], sequence: number, total: number
   }, 0)
 }
 
+export function modelSequence(target: number, inputs: import('./tensors').Packets) {
+  for (const spec of graphSpec(target).inputs) {
+    const axis = spec.shape.indexOf('sequence_length')
+    if (axis < 0) continue
+    const length = inputs[spec.name]?.dims[axis]
+    if (Number.isSafeInteger(length) && length > 0) return length
+  }
+  throw new Error('推論入力の系列長を特定できません。')
+}
+
 export function preflightModel(budget: MemoryBudget, tokens: number, count: TokenCount, backend: Backend = 'Asyncify', chunkSize?: PrefillSize) {
   checkDiagnosticContext(tokens, count)
   const pastSpecs = plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_')))

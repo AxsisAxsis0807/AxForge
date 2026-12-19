@@ -9,7 +9,7 @@ import type { Backend, Job, Reporter, Result } from './protocol'
 import { plan } from './recipe'
 import { checkedGraph, decodeBase64, graphSpec, maxGraphBytes } from './realStage'
 import { transferList, type Packets } from './tensors'
-import { stageMemory, tensorBytes } from './partitionLoad'
+import { modelSequence, stageMemory, tensorBytes } from './partitionLoad'
 import type { BlobWeights } from './stagedWeights'
 import { chunkLimit, weightPlan } from './weightRanges'
 
@@ -85,10 +85,7 @@ export async function runStagedJob(
       return result.weights
     }, stage)
     if (!prepared) throw new Error('準備済みグラフがありません。')
-    const sequence = job.kind === 'embedding' ? job.inputs.input_ids.dims[1] :
-      job.kind === 'decoder' ? job.inputs.position_ids?.dims[2] ??
-        Object.values(job.inputs).find(packet => packet.dims.length === 3 && packet.dims[2] === 2560)?.dims[1] : 1
-    if (!sequence || !Number.isSafeInteger(sequence)) throw new Error('推論入力の系列長を特定できません。')
+    const sequence = job.kind === 'fixture' ? 1 : modelSequence(target, job.inputs)
     const total = job.kind === 'decoder' ? job.contextTokens ?? sequence : sequence
     const outputs = tensorBytes(spec.outputs, sequence, total)
     // The JSPI stream has an additional 1 MiB scratch in the pinned runtime.
@@ -96,7 +93,7 @@ export async function runStagedJob(
       feedBytes: feeds, retainedBytes: retained, estimatedOutputBytes: outputs, maxTensorReadBytes: weights.largestRead,
       route, stagedDiskBytes: route === 'B' ? weights.bytes : 0, estimatedWeightPayloadBytes: Math.max(weights.bytes, spec.referenceBytes) })
     const estimate = stageMemory(job.backend, { retained, feeds, clones, outputs, graph: prepared.byteLength,
-      weights: weights.bytes, largest: weights.largestRead })
+      weights: Math.max(weights.bytes, spec.referenceBytes), largest: Math.max(weights.largestRead, spec.part?.max_external_tensor_bytes ?? 0) })
     const governor = { hostBytes: estimate.hostBytes, limit: budget.limit, reserve: budget.reserve }
     budget.check('セッション・GPU・推論', estimate.parts, origins[stage - 1], stage)
     let sample: File | undefined
