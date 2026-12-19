@@ -75,7 +75,7 @@ async function main() {
       await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
       await page.waitForFunction(({ key, id }) => {
         const value = JSON.parse(localStorage.getItem(key))
-        return value?.id !== id && value?.backend === 'Asyncify' && Boolean(value?.outcome)
+        return value?.id !== id && value?.backend === 'Asyncify' && typeof value.finished === 'number'
       }, { key, id: failed.id }, { polling: 100 })
       const recovered = await journal()
       assert.equal(recovered.outcome, 'success', JSON.stringify(recovered.events.slice(-8)))
