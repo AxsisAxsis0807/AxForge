@@ -210,6 +210,17 @@ async function main() {
     assert.equal(timings[0].tokens, count - 1)
     assert.ok(timings[0].tokensPerSecond > 0)
   }
+  const interrupted = new AbortController()
+  let startedJobs = 0
+  await assert.rejects(generateTokens([11, 12], 1, 'Asyncify', interrupted.signal, () => {},
+    async (job, transfers) => {
+      startedJobs++
+      assert.equal(job.kind, 'embedding')
+      structuredClone(null, { transfer: transfers })
+      interrupted.abort()
+      return {}
+    }), { name: 'AbortError' })
+  assert.equal(startedJobs, 1, 'a cancelled embedding must not start a decoder')
   console.log('PASS: mocked 2/4/8/16 token paths preserve KV and linear state, extend positions, prune final state and measure continuation')
   console.log('PASS: ONNX range validation, packed range boundaries, preflight and exclusion, chunk shrink, ACK backpressure, detach and cancellation')
 }

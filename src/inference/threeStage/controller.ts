@@ -147,7 +147,7 @@ type TokenStageRunner = (job: ModelJob, transfer: ArrayBuffer[], label: string, 
 
 export async function generateTokens(initialIds: number[], count: TokenCount, backend: Backend, signal: AbortSignal,
   report: Reporter, runModel: TokenStageRunner, expectedPrefix?: readonly number[], chunkSize?: PrefillSize) {
-  let state = startState()
+  let state: { position: number; packets: Packets } | undefined = { position: 0, packets: startState() }
   const generated: number[] = []
   const started = performance.now()
   let firstTokenAt = started
@@ -155,23 +155,25 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
   for (const window of inferenceWindows(initialIds.length, count, chunkSize)) {
     signal.throwIfAborted()
     const { past, sequence: length, total, token } = window
+    if (state?.position !== past) throw new Error('継続状態の位置が一致しません。')
     const step = token - 1
     const ids = window.prefill ? initialIds.slice(past, total) : [generated[step - 1]]
     const label = window.prefill && chunkSize ? `Prefill ${past}–${total}` : `Token ${token}`
     const input = { input_ids: int64(ids.map(BigInt), [1, length]) }
-    const result = await runModel({ kind: 'embedding', inputs: input, backend }, transferList(input), `${label} · 埋め込み`, transferList(state).reduce((size, buffer) => size + buffer.byteLength, 0))
+    const result = await runModel({ kind: 'embedding', inputs: input, backend }, transferList(input), `${label} · 埋め込み`, bufferBytes(transferList(state.packets)))
+    signal.throwIfAborted()
     checkedModelTensors(result.packets!, graphSpec(0).outputs, length, past + length)
     const positions = Array.from({ length: 3 * length }, (_, i) => BigInt(past + i % length))
-    const initial: Packets = {
-      ...state, inputs_embeds: getPacket(result, 'inputs_embeds'),
-      attention_mask: int64(Array.from({ length: past + length }, () => 1n), [1, past + length]),
-      position_ids: int64(positions, [3, 1, length]),
-      num_logits_to_keep: int64([1n], []),
-    }
-    // After transfer, the previous token/state buffers must not be reused.
-    state = {}
+    const initial = state.packets
+    initial.inputs_embeds = getPacket(result, 'inputs_embeds')
+    initial.attention_mask = int64(Array.from({ length: total }, () => 1n), [1, total])
+    initial.position_ids = int64(positions, [3, 1, length])
+    initial.num_logits_to_keep = int64([1n], [])
+    // sequential consumes the map and transfers each buffer after its last use.
+    state = undefined
     const final = window.emitsToken && token === count
     const output = await sequential(plan.stages, initial, async (part, inputs, transfer, retainedBytes) => {
+      signal.throwIfAborted()
       checkedModelTensors(inputs, part.inputs, length, past + length)
       const result = await runModel({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: final,
         contextTokens: past + length }, transfer, `${label} · Stage ${part.stage}`, retainedBytes)
@@ -183,7 +185,7 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     }, measurement => report('Stage テンソル容量計測', { token: step + 1, ...measurement }),
     name => !final || !name.startsWith('present'), final)
     signal.throwIfAborted()
-    state = final ? {} : nextState(output, total)
+    if (!final) state = { position: total, packets: nextState(output, total) }
     if (window.prefill && chunkSize) report('Prefill チャンク完了', { completed: true, offset: past, length, contextTokens: total })
     if (!window.emitsToken) continue
     const logits = output.logits
@@ -202,11 +204,11 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     if (expectedPrefix?.[step] !== undefined && id !== expectedPrefix[step]) {
       throw new Error('同じ設定の前段階と生成トークンの先頭が一致しません。')
     }
-    if (step + 1 < count) report('継続状態サイズ計測', {
+    if (state) report('継続状態サイズ計測', {
       token: step + 1,
       contextTokens: total,
-      stateTensors: Object.keys(state).length,
-      stateBytes: Object.values(state).reduce((sum, packet) => sum + packet.buffer.byteLength, 0),
+      stateTensors: Object.keys(state.packets).length,
+      stateBytes: bufferBytes(transferList(state.packets)),
       logitsBytes: logits.buffer.byteLength,
     })
     generated.push(id)
@@ -217,7 +219,6 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     // This is a fixed-count diagnostic, not normal chat. The second step uses
     // exactly the previous output state; no context reset or EOS suppression.
   }
-  state = {}
   const continuationMilliseconds = performance.now() - firstTokenAt
   if (count > 1 && continuationMilliseconds > 0) {
     report('連続生成速度', { completed: true, tokens: count - 1, milliseconds: continuationMilliseconds,
