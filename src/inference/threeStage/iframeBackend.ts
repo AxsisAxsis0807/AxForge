@@ -1,3 +1,4 @@
+import { lifecyclePolicy, type LifecycleProfile } from './lifecycle'
 import type { PrefillSize } from './prefill'
 import { buildIdentity, checkBuildIdentity } from './buildIdentity'
 import { checkTrialPrefix, checkTrialStart, deploymentSites } from './trial'
@@ -358,12 +359,13 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize) {
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize, profile: LifecycleProfile = 'Ultra Low Memory') {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
     const settings = JSON.stringify([route, runtime, limit, reserve])
-    const trialKey = JSON.stringify([settings, prompt, chunkSize])
+    const policy = lifecyclePolicy(profile, route)
+    const trialKey = JSON.stringify([settings, prompt, chunkSize, profile])
     const prefix = this.trial?.key === trialKey ? this.trial.ids : undefined
     if (prompt !== undefined) {
       if (this.smallCheck !== settings || this.cacheCheck !== route) throw new Error('同じ設定で手順14と14aを完了してください。')
@@ -381,7 +383,7 @@ export class CrossSiteIframeBackend {
     this.state = 'running'
     this.staged = true
     this.activeRoute = route
-    report('iframe 実行経路', { route, runtime, completed: true })
+    report('iframe 実行経路', { route, runtime, profile, ...policy, completed: true })
     const command = async (stage: number, id: number, fields: StageCommand, transfer: ArrayBuffer[] = []) => {
       if (fields.action !== 'cancel') operation.signal.throwIfAborted()
       try {
@@ -394,7 +396,7 @@ export class CrossSiteIframeBackend {
         throw error
       }
     }
-    const references: WeightReferences | undefined = prompt !== undefined && route === 'A' ? { files: new Map() } : undefined
+    const references: WeightReferences | undefined = prompt !== undefined && policy.reuseWeightReferences ? { files: new Map() } : undefined
     const dispatch = (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) =>
       runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin), budget, operation.signal, report, route, references)
     try {
@@ -414,6 +416,7 @@ export class CrossSiteIframeBackend {
       report('実4B段階のトークン照合完了', { completed: true, count, comparedTokens: Math.min(count, prefix?.length ?? 0) })
       return result
     } finally {
+      references?.files.clear()
       if (this.stopping) await this.stopping
       this.staged = false
       this.activeRoute = undefined

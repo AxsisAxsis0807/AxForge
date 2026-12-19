@@ -1,3 +1,4 @@
+import { lifecycleProfiles, type LifecycleProfile } from './lifecycle'
 import MemoryDiagnostics from './MemoryDiagnostics'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
@@ -22,6 +23,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const [reserveMiB, setReserveMiB] = useState('0')
   const [route, setRoute] = useState<WeightRoute>('B')
   const [runtime, setRuntime] = useState<Backend>('Asyncify')
+  const [profile, setProfile] = useState<LifecycleProfile>('Ultra Low Memory')
   const [chunkedPrefill, setChunkedPrefill] = useState(false)
   const [prompt, setPrompt] = useState(fixedTrialPrompt)
   const [sitesConfirmed, setSitesConfirmed] = useState(false)
@@ -142,7 +144,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       kind === 'cache' ? '固定キャッシュ確認中' : typeof kind === 'number' ? '実 4B 推論中' : '小型モデル比較中')
     try {
       if (kind === 'connect') {
-        setFirstTrial(false); setPrompt(fixedTrialPrompt); setSitesConfirmed(false)
+        setFirstTrial(false); setChunkedPrefill(false); setProfile('Ultra Low Memory'); setPrompt(fixedTrialPrompt); setSitesConfirmed(false)
         await backend.connect(urls)
         setPhase('3 ステージ接続済み')
       } else if (kind === 'environment') {
@@ -157,7 +159,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         setPhase('小型比較合格')
       } else {
         const result = await backend.runStaged(report, budgetBytes, route === 'A' ? 'JSPI' : runtime,
-          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined)
+          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined, profile)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
         else { setPassed(kind); setFirstTrial(true) }
@@ -275,6 +277,13 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     <label>
       <input type="checkbox" checked={chunkedPrefill} disabled={busy || disabled || !firstTrial}
         onChange={event => { setChunkedPrefill(event.target.checked); setPassed(0) }} /> 実験用の64トークン分割 prefill
+    </label>
+    <label>実験用のリソース再利用
+      <select value={profile} disabled={busy || disabled || !firstTrial} onChange={event => {
+        setProfile(event.target.value as LifecycleProfile); setPassed(0)
+      }}>
+        {lifecycleProfiles.map(value => <option key={value}>{value}</option>)}
+      </select>
     </label>
     <label>実4B の入力
       <textarea value={prompt} readOnly={!firstTrial} disabled={busy || disabled} onChange={event => { setPrompt(event.target.value); setPassed(0) }} />
