@@ -1,4 +1,4 @@
-name: Verify published AxForge children
+name: Verify published AxForge parent and children
 on:
   push:
     branches: [trial-pages-verification]
@@ -22,7 +22,7 @@ jobs:
           node-version: 24
       - run: npm ci
       - run: GITHUB_SHA=4a999fc10dce6682df4c126c6a69712aba98c495 npm run build -- --base=/AxForge/
-      - run: node tools/iframe/pages-targets.mjs --children
+      - run: node tools/iframe/pages-targets.mjs --live
       - run: |
           npm install --no-save --package-lock=false playwright
           npx playwright install --with-deps chromium

@@ -1,5 +1,4 @@
 const assert = require('node:assert/strict')
-const { resolve, sep } = require('node:path')
 const { chromium } = require('playwright')
 
 async function main() {
@@ -7,20 +6,11 @@ async function main() {
   try {
     const page = await browser.newPage()
     const base = 'https://axsisaxsis0807.github.io/AxForge/'
-    const directory = resolve('dist')
-    // Load the release candidate at the real parent origin in this test only.
-    // Child requests go to the actual deployed Pages sites unchanged.
-    await page.route(base + '**', async route => {
-      const pathname = new URL(route.request().url()).pathname.slice('/AxForge/'.length)
-      const file = resolve(directory, pathname || 'index.html')
-      assert.ok(file.startsWith(directory + sep))
-      await route.fulfill({ path: file })
-    })
     const expected = new Set([process.env.VITE_IFRAME_STAGE_A_URL, process.env.VITE_IFRAME_STAGE_B_URL])
     const loaded = new Set()
-    page.on('response', response => {
+    page.on('response', async response => {
       const url = response.url().split('?')[0]
-      if (expected.has(url) && response.ok()) loaded.add(url)
+      if (expected.has(url) && response.ok() && (await response.request().allHeaders())['sec-fetch-site'] === 'cross-site') loaded.add(url)
     })
     await page.goto(base)
     await page.getByRole('button', { name: '推論検証', exact: true }).click()
@@ -37,7 +27,7 @@ async function main() {
       throw error
     }
     assert.deepEqual(loaded, expected)
-    console.log('PASS: live cross-site children connected to release candidate and returned 8, 11, 14, 17')
+    console.log('PASS: live cross-site children connected to published parent and returned 8, 11, 14, 17')
   } finally {
     await browser.close()
   }
