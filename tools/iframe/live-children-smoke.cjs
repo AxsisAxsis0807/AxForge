@@ -3,7 +3,7 @@ const { resolve, sep } = require('node:path')
 const { chromium } = require('playwright')
 
 async function main() {
-  const browser = await chromium.launch()
+  const browser = await chromium.launch({ channel: 'chromium', args: ['--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface'] })
   try {
     const page = await browser.newPage()
     const base = 'https://axsisaxsis0807.github.io/AxForge/'
@@ -30,7 +30,12 @@ async function main() {
     await panel.getByRole('button', { name: /^9\./ }).click()
     await panel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
     await panel.getByRole('button', { name: /^10\./ }).click()
-    await panel.getByText('小型比較合格 · 出力 8, 11, 14, 17', { exact: true }).waitFor({ timeout: 45000 })
+    try {
+      await panel.getByText('小型比較合格 · 出力 8, 11, 14, 17', { exact: true }).waitFor({ timeout: 45000 })
+    } catch (error) {
+      console.error(await panel.innerText())
+      throw error
+    }
     assert.deepEqual(loaded, expected)
     console.log('PASS: live cross-site children connected to release candidate and returned 8, 11, 14, 17')
   } finally {
