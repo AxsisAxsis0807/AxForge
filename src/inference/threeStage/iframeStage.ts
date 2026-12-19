@@ -1,7 +1,7 @@
 import { buildIdentity, checkBuildIdentity } from './buildIdentity'
 import { fixture } from './fixture'
 import { checkedPackets, isEnvelope, stageIds, stageUrl, type Envelope, type ReplyKind } from './iframeProtocol'
-import { realStage } from './realStage'
+import type { realStage } from './realStage'
 import { transferList, type Packets } from './tensors'
 import { workerRunner } from './workerRunner'
 
@@ -38,19 +38,20 @@ function accept(event: MessageEvent<unknown>) {
   const abort = new AbortController()
   let requestId = data.requestId
   let lastRun = 0
-  let initialized = false
+  let real: ReturnType<typeof realStage> | undefined
+  let initializing = false
   let running = false
   let realBusy = false
   let realRun = 0
   let eventRequest: Envelope | undefined
-  const real = realStage(stage, abort.signal, (phase, values) => {
-    if (!eventRequest || abort.signal.aborted) return
-    const { version, stage, requestId, runId } = eventRequest
+  function report(request: Envelope, phase: string, values?: Record<string, unknown>) {
+    if (abort.signal.aborted) return
+    const { version, stage, requestId, runId } = request
     port.postMessage({ version, stage, requestId, runId, kind: 'stage-event', phase, values })
-  })
+  }
   function release() {
     abort.abort()
-    void real.cleanup().catch(() => {})
+    void real?.cleanup().catch(() => {})
     port.onmessage = null
     port.onmessageerror = null
     port.close()
@@ -65,9 +66,9 @@ function accept(event: MessageEvent<unknown>) {
     for (const extra of ports) extra.close()
     if (ports.length || !isEnvelope(request) || request.stage !== stage || request.requestId <= requestId) return
     const isControl = request.runId === 0 && ['release', 'ping', 'init'].some(kind => request.kind === kind)
-    const isReal = request.kind === 'real' && initialized && request.runId > 0 &&
+    const isReal = request.kind === 'real' && real && request.runId > 0 &&
       request.runId >= realRun && (request.action === 'cancel' || (!running && !realBusy))
-    const isNewRun = request.kind === 'run' && initialized && !running && !realBusy && !real.active() && request.runId > lastRun
+    const isNewRun = request.kind === 'run' && real && !running && !realBusy && !real.active() && request.runId > lastRun
     if (!isControl && !isNewRun && !isReal) return
     requestId = request.requestId
     switch (request.kind) {
@@ -77,13 +78,33 @@ function accept(event: MessageEvent<unknown>) {
       case 'ping':
         reply(request, 'pong')
         return
-      case 'init':
-        if (!initialized) {
-          initialized = true
+      case 'init': {
+        if (real || initializing) return
+        initializing = true
+        const received = performance.now()
+        const progress = (phase: string, completed = false) => report(request, phase, {
+          completed, childMilliseconds: performance.now() - received, childVisibility: document.visibilityState,
+        })
+        try {
+          progress('init 受信完了', true)
+          progress('内部初期化開始')
+          const { realStage } = await import('./realStage')
+          if (abort.signal.aborted) return
+          real = realStage(stage, abort.signal, (phase, values) => {
+            if (eventRequest) report(eventRequest, phase, values)
+          })
+          progress('内部初期化完了', true)
+          progress('ready 送信開始')
           reply(request, 'ready')
+        } catch (error) {
+          reply(request, 'error', undefined, ('内部初期化: ' + String(error)).slice(0, 1000))
+        } finally {
+          initializing = false
         }
         return
+      }
       case 'real': {
+        if (!real) return
         const cancelling = request.action === 'cancel'
         if (cancelling) realRun = request.runId
         if (!cancelling) {
@@ -125,6 +146,7 @@ function accept(event: MessageEvent<unknown>) {
     }
   }
   port.onmessageerror = release
+  port.start()
   window.addEventListener('pagehide', release, { once: true })
   port.postMessage({ version: data.version, stage, requestId, runId: 0, kind: 'connected', identity: buildIdentity })
 }

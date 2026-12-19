@@ -22,6 +22,8 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
   const [stages, setStages] = useState<StageStatus[]>([])
   const [busy, setBusy] = useState(false)
   const [phase, setPhase] = useState('未接続')
+  const [preparationStarted, setPreparationStarted] = useState<number>()
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [output, setOutput] = useState<number[] | { ids: number[]; text: string }>()
   const [budgetMiB, setBudgetMiB] = useState('')
   const [reserveMiB, setReserveMiB] = useState('0')
@@ -78,6 +80,13 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       backend.stop()
     }
   }, [backend])
+  useEffect(() => {
+    if (preparationStarted === undefined) return
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((performance.now() - preparationStarted) / 1000))
+    }, 250)
+    return () => window.clearInterval(timer)
+  }, [preparationStarted])
   const connected = stages.length === 3 && stages.every(stage => stage.state === '待機中')
   const live = stages.some(stage => !stage.state.endsWith('解放済み'))
 
@@ -104,7 +113,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     const active = checkpoint.current
     if (active && (completed || phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.includes('エラー') || phase === '失敗' || phase.startsWith('メモリ予算') || phase.endsWith('解放処理結果'))) {
       // Persist bounded metadata only. Detailed runtime events stay in the current session.
-      const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error']
+      const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'failedPhase', 'parentVisibility', 'childVisibility', 'childMilliseconds', 'frameWidth', 'frameHeight', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
@@ -152,6 +161,10 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     timings.current = {}
     checkpoint.current = record
     flush()
+    if (kind === 'connect' || kind === 'prepare-device') {
+      setElapsedSeconds(0)
+      setPreparationStarted(performance.now())
+    }
     if (kind === 'connect' || kind === 'prepare-device' || kind === 'environment') setEnvironments([])
     if (typeof kind !== 'number' && kind !== 'run') {
       setCachePass(false)
@@ -159,7 +172,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       if (kind !== 'cache') setSmallPass(false)
     }
     if (typeof kind === 'number') setPassed(kind === 1 ? 0 : kind / 2)
-    setPhase(kind === 'connect' ? '接続・初期化中' : kind === 'environment' ? '実行環境確認中' :
+    setPhase(kind === 'connect' || kind === 'prepare-device' ? '接続・初期化中' : kind === 'environment' ? '実行環境確認中' :
       kind === 'cache' ? '固定キャッシュ確認中' : typeof kind === 'number' ? '実 4B 推論中' : '小型モデル比較中')
     try {
       if (kind === 'connect' || kind === 'prepare-device') {
@@ -168,9 +181,13 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
           requireCheckpoint()
         }
         setFirstTrial(false); setChunkedPrefill(false); setProfile('Ultra Low Memory'); setPrompt(fixedTrialPrompt); setSitesConfirmed(false)
-        await backend.connect(urls)
+        await backend.connect(urls, (step, values) => {
+          report(step, values)
+          if (!stopping.current && !values?.error) setPhase(step)
+        })
         setPhase('3 ステージ接続済み')
         if (kind === 'prepare-device') {
+          setPhase('実行環境確認中')
           report('実機準備・環境検査 開始')
           requireCheckpoint()
           const capabilities = await backend.checkEnvironment(report)
@@ -179,6 +196,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
           if (!routeSupported(capabilities, route) || capabilities.some(value => value.shaderF16 !== true)) {
             throw new Error('安全条件: 選択した経路と実4Bに必要な機能が揃っていません。')
           }
+          setPhase('小型モデル比較中')
           report('実機準備・小型推論 開始')
           requireCheckpoint()
           const usedRuntime = route === 'A' ? 'JSPI' : runtime
@@ -186,6 +204,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
           if (stopping.current) throw new Error('実機準備を停止しました。')
           setOutput(result)
           setSmallPass(true)
+          setPhase('固定キャッシュ確認中')
           report('実機準備・固定キャッシュ検査 開始')
           requireCheckpoint()
           await backend.checkCache(report, capabilities, route)
@@ -224,6 +243,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
       flush()
       operation.current = false
       if (mounted.current) {
+        setPreparationStarted(undefined)
         setBusy(false)
         onRunning(false)
       }
@@ -351,6 +371,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
         onClick={() => void start(count)}>{15 + index}. iframe 実 4B {count} トークン</button>)}
     </div>
     <p role="status">{phase}{output && <> · 出力 {Array.isArray(output) ? output.join(', ') : JSON.stringify(output)}</>}</p>
+    {preparationStarted !== undefined && <p role="timer">経過時間 {elapsedSeconds} 秒</p>}
     <MemoryDiagnostics events={log} route={route} />
     {lastCompleted !== '未実行' && <p>最後に完了した工程 {lastCompleted}</p>}
     <p>経路 A {availability(routeA)} · 経路 B {availability(routeB)} · 経路 C は手順8で Sequential を選択して検証</p>

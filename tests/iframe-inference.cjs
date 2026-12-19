@@ -139,6 +139,7 @@ async function checkProtocol(context, origin, wrongOrigin) {
       const messages = []
       let receive
       channel.port1.onmessage = ({ data }) => {
+        if (data.kind === 'stage-event') return
         messages.push([data.kind, data.requestId, data.runId])
         receive?.()
       }
@@ -226,6 +227,15 @@ async function main() {
     await iframePanel.getByRole('button', { name: /^12\./ }).click()
     await iframePanel.getByText('iframe 診断ログをコピーしました。').waitFor()
     const log = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()))
+    const connectionSteps = [
+      'iframe 読み込み開始', 'iframe 読み込み完了', 'MessageChannel 接続開始', 'MessageChannel 接続完了',
+      'init 送信開始', 'init 受信完了', '内部初期化開始', '内部初期化完了', 'ready 送信開始', 'ready 受信完了',
+    ]
+    const connectionLog = log.log.filter(entry => connectionSteps.some(step => entry.phase.endsWith(' · ' + step)))
+    assert.deepEqual(connectionLog.map(entry => entry.phase),
+      [1, 2, 3].flatMap(stage => connectionSteps.map(step => 'Stage ' + stage + ' · ' + step)))
+    for (const entry of connectionLog) assert.ok(entry.values.milliseconds >= 0)
+    console.log('PASS: each iframe mounts after the preceding ready, with all initialization milestones recorded')
     for (const runId of [1, 2]) {
       const events = log.log.filter(entry => entry.values?.runId === runId)
       assert.deepEqual(events.map(entry => entry.phase), ['iframe Stage 1', 'iframe Stage 2', 'iframe Stage 3'])
@@ -244,7 +254,39 @@ async function main() {
     assert.equal(await frames.count(), 0)
     console.log('PASS: four local origins, ordered fixture, two repeat runs, heartbeat, stop/reconnect and navigation failure')
 
+    const initRoute = stages[1].origin + stagePath + 'assets/realStage-*.js'
+    let failImport
+    const holdImport = new Promise(resolve => { failImport = resolve })
+    await context.route(initRoute, async route => {
+      await holdImport
+      await route.fulfill({ contentType: 'text/javascript', body: 'throw new Error("test init module failure")' })
+    })
+    try {
+      await connect.click()
+      await iframePanel.getByRole('status').filter({ hasText: 'Stage 2 · 内部初期化開始' }).waitFor()
+      await iframePanel.getByRole('timer').filter({ hasText: /経過時間 [1-9]/ }).waitFor()
+      assert.equal(await frames.count(), 2)
+      failImport()
+      await iframePanel.getByRole('alert').filter({ hasText: 'test init module failure' }).first().waitFor()
+      assert.equal(await frames.count(), 0)
+      console.log('PASS: Stage 2 wait and elapsed time are visible; init exception releases stages without mounting Stage 3')
+    } finally {
+      failImport()
+      await context.unroute(initRoute)
+    }
+
     const workerRoute = stages[0].origin + stagePath + 'assets/stage.worker-*.js'
+    await context.route(workerRoute, route => route.fulfill({
+      contentType: 'text/javascript', body: 'throw new Error("test stage Worker failure")',
+    }))
+    await connect.click()
+    await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
+    await run.click()
+    await iframePanel.getByRole('alert').filter({ hasText: 'test stage Worker failure' }).first().waitFor()
+    assert.equal(await frames.count(), 0)
+    await context.unroute(workerRoute)
+    console.log('PASS: a Worker startup exception reaches the parent and tears down all stages')
+
     await context.route(workerRoute, route => route.fulfill({ contentType: 'text/javascript', body: 'self.onmessage = () => {}' }))
     await connect.click()
     await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()

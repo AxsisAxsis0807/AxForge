@@ -1010,3 +1010,13 @@ Actions の2つの URL 変数から3枠を事前入力し、未設定時は手�
 - 子リポジトリ名の配備案は両方とも `axforge-stage`。予定 URL は `https://axforge-prep.github.io/axforge-stage/iframe-stage.html`、`https://axforge-runtime.github.io/axforge-stage/iframe-stage.html`。3所有者の HTTPS 設定、親子のビルド識別子と相対アセットの照合にローカルで合格。既存の親 URL の Cloud HTTP 検査は403で、公開ページの親子接続・WASM は未確認。
 - Draft PR を維持したまま親を配備できるよう、既存 Pages ワークフローに明示的な `deploy_trial` を追加。子2先が公開済みで、現在のコミットの識別子・HTML・JS・WASM 配信が一致するときに限って親の配備へ進む。通常の main 配備と同じ環境・URLを使用。ドラフトブランチの配備許可は子の公開を確認してから追加する。
 - 再開に必要な利用者操作は、既存個人アカウントの [Organization 作成画面](https://github.com/organizations/plan) で Free を選び子2件を作成すること。別名の場合は所有者名を共有する。GitHub 接続から子リポジトリを管理できない場合は、GitHub 接続のリポジトリ対象に子を含める。以降は同じコミットの成果物を子2件へ配備し、疎通確認後に親を更新する。iPhone 試験は `docs/iphone-iframe-trial.md` に従う。
+
+## iPhone 16e Safari 初期化タイムアウト
+
+調査基点は公開ビルド `4a999fc10dce6682df4c126c6a69712aba98c495`（PR #13 の先頭）。利用者の計測は iPhone 16e Safari、A／JSPI、管理対象1536 MiB、安全余裕256 MiB、Ultra Low Memory。Stage 1〜3 が17ms以内に初期化開始、完了記録なし、約66秒後に Stage 2 の init がタイムアウトして全解放。実4Bには未到達。
+
+- 修正前は `Promise.all` で iframe の挿入、load 待ち、ポート移譲、connected 待ち、init/ready 往復が3本同時に進んだ。親の「初期化中」は connected とビルド照合の後、init を送る前の記録。子は connect 時に `realStage` の状態・関数を用意し、init ではフラグを立てて即座に ready を返した。Worker、ORT セッション、実4B重みの読込・予算判定は後続工程。init 受信と ready 送信を観測していないため、停止箇所は未確定。親のタイマーは connect と init にそれぞれ既定30秒で、発火時刻はイベントループの実行状況にも依存する。報告された約66秒の内訳や物理 RAM の状態を示す計測はない。
+- 修正後は Stage 1 の ready を受けてから Stage 2 の iframe を挿入し、同様に Stage 3 へ進む。中断・通信エラー・タイムアウトで後続の起動を止め、接続中・接続済みのリソースを解放する。connect と init の制限時間は維持。両端でポートを明示開始し、移譲済みの端点の close は子に任せる。現行 WebKit ソースでは移譲後の旧端点の close は処理なし。旧 iOS 搭載版での挙動は未確認。
+- 親で iframe 読み込み、ポート送信・接続確認、init 送信、ready 受信を記録する。子から init 受信、内部初期化の開始と完了、ready 送信直前を返す。親のステージ経過時間と子の init 受信からの経過時間は別時計で記録する。親・子の visibility と iframe のレイアウト寸法を記録し、失敗時は最後の工程と例外を保存する。子の実行ハンドラーを init 中に読み込むことで、そのモジュールの読み込みや評価の例外を専用ポート経由で親へ返す。Worker 起動・通信・実行の例外は既存の runner と子の応答経由で伝える。親は事前準備中の工程と総経過秒数を表示する。
+- WebKit の `HTMLIFrameElement` は CSS の `display:none` で描画要素を作らない。遅延読み込みは交差を待ち、`Page` は非表示・アイドル等の状態でタイマーを抑制する。`MessagePort` も実行コンテキストが停止中は配信処理を予約しない。これらは異なる条件であり、元の `hidden` 属性だけで iPhone Safari がポート通信を停止した証拠はない。実装では `hidden` を外し、明示 eager、画面内1px四方、透明、入力・フォーカス対象外にした。端末でのスケジューリング改善は再試験で確認する。 [WebKit iframe](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/html/HTMLIFrameElement.cpp) · [WebKit Page](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/page/Page.cpp) · [WebKit MessagePort](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/dom/MessagePort.cpp)
+- 固定モデル、キャッシュ、管理対象メモリ予算と安全余裕、重み供給 A/B、Sequential C、ライフサイクル設定は従来の処理を使う。
