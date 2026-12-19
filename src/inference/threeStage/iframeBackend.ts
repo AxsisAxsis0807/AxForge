@@ -5,7 +5,7 @@ import { preflightModel } from './partitionLoad'
 import type { TokenCount } from './protocol'
 import { generateDiagnostic, runFixture, verifyIframeCache, withDiagnosticLock } from './controller'
 import { checkedPackets, iframeVersion, isEnvelope, stageIds, stageUrl, type ReplyKind, type RequestKind, type StageId } from './iframeProtocol'
-import { runStagedJob, type StageCommand, type WeightRoute } from './stagedInference'
+import { runStagedJob, type StageCommand, type WeightReferences, type WeightRoute } from './stagedInference'
 import { MemoryBudget } from './memoryBudget'
 import type { Backend, Reporter } from './protocol'
 import type { Step } from './sequential'
@@ -394,8 +394,9 @@ export class CrossSiteIframeBackend {
         throw error
       }
     }
+    const references: WeightReferences | undefined = prompt !== undefined && route === 'A' ? { files: new Map() } : undefined
     const dispatch = (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) =>
-      runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin), budget, operation.signal, report, route)
+      runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin), budget, operation.signal, report, route, references)
     try {
       if (prompt === undefined) {
         const result = await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>

@@ -1,3 +1,4 @@
+import type { Manifest } from '../protocol'
 import { cachedFile, readManifest } from '../storage'
 import { compareSites } from './trial'
 import { fixture } from './fixture'
@@ -20,6 +21,9 @@ function repliesBytes(value: unknown) {
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }> |
   { kind: 'fixture'; stage: number; inputs: Packets; backend: Backend }
 export type WeightRoute = 'A' | 'B'
+// Lives inside one real inference trial under the existing model-cache lock.
+export type WeightReferences = { manifest?: Manifest; files: Map<string, File> }
+
 export type StageCommand = { action: 'prepare'; target: number; graph: ArrayBuffer } |
   { action: 'begin'; target: number; graph: ArrayBuffer; blobWeights?: BlobWeights } |
   { action: 'chunk'; target: number; name: string; offset: number; buffer: ArrayBuffer } |
@@ -30,7 +34,7 @@ type Command = (stage: number, id: number, fields: StageCommand, transfer?: Arra
 
 export async function runStagedJob(
   job: ModelJob, transfer: ArrayBuffer[], retained: number, id: number, command: Command, origins: string[],
-  budget: MemoryBudget, signal: AbortSignal, report: Reporter, route: WeightRoute = 'B',
+  budget: MemoryBudget, signal: AbortSignal, report: Reporter, route: WeightRoute = 'B', references?: WeightReferences,
 ): Promise<Result> {
   const target = job.kind === 'embedding' ? 0 : job.kind === 'decoder' ? job.stage : -job.stage
   const stage = Math.abs(target) || 1
@@ -43,7 +47,8 @@ export async function runStagedJob(
   const baseBytes = retained + feeds
   // Source and reconstructed graph plus digest input copies. OPFS File handles are not buffered.
   const graphReserve = target < 0 ? 4096 : 4 * maxGraphBytes
-  const manifest = target < 0 ? undefined : await readManifest()
+  const manifest = target < 0 ? undefined : references?.manifest ?? await readManifest()
+  if (references && manifest) references.manifest = manifest
   if (target >= 0 && manifest?.revision !== plan.revision) throw new Error('固定リビジョンのキャッシュを検証してください。')
   let prepared: ArrayBuffer | undefined
   let begun = false
@@ -98,10 +103,16 @@ export async function runStagedJob(
     }
     for (const name of spec.names) {
       const path = 'onnx/' + name
-      const file = target < 0 ? sample ?? new File([decodeBase64(fixture.weights)], name) : await cachedFile(plan.revision, path)
+      const existing = references?.files.get(path)
+      const file = target < 0 ? sample ?? new File([decodeBase64(fixture.weights)], name) :
+        existing ?? await cachedFile(plan.revision, path)
       if (!file || (target >= 0 && file.size !== manifest?.files[path]) ||
           weights.ranges.some(range => range.name === name && range.offset + range.length > file.size)) {
         throw new Error('外部重みの供給範囲またはファイルサイズが不正です: ' + name)
+      }
+      if (target >= 0 && references) {
+        references.files.set(path, file)
+        if (existing) report('固定重み File 参照を再利用', { stage, revision: plan.revision, path, payloadBufferedBytes: 0 })
       }
       files.set(name, file)
     }
