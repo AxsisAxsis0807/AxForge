@@ -4,7 +4,7 @@ const { chromium } = require('playwright')
 async function main() {
   const browser = await chromium.launch({ channel: 'chromium', args: ['--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface'] })
   try {
-    const page = await browser.newPage()
+    const page = await browser.newPage({ permissions: ['clipboard-read', 'clipboard-write'] })
     const base = 'https://axsisaxsis0807.github.io/AxForge/'
     const expected = new Set([process.env.VITE_IFRAME_STAGE_A_URL, process.env.VITE_IFRAME_STAGE_B_URL])
     const loaded = new Set()
@@ -27,6 +27,14 @@ async function main() {
       throw error
     }
     assert.deepEqual(loaded, expected)
+    await panel.getByRole('button', { name: /^12\./ }).click()
+    await panel.getByText('iframe 診断ログをコピーしました。').waitFor()
+    const { log } = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()))
+    assert.deepEqual(log.filter(({ phase }) => / · (iframe 読み込み開始|ready 受信完了)$/.test(phase))
+      .map(({ phase }) => phase), [1, 2, 3].flatMap(stage => [
+        'Stage ' + stage + ' · iframe 読み込み開始', 'Stage ' + stage + ' · ready 受信完了',
+      ]))
+    console.log('PASS: published parent waits for each stage to become ready before mounting the next')
     console.log('PASS: live cross-site children connected to published parent and returned 8, 11, 14, 17')
   } finally {
     await browser.close()
