@@ -9,8 +9,9 @@ import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } fro
 import type { WeightRoute } from './stagedInference'
 import type { Backend, JournalEvent, TokenCount } from './protocol'
 
-export default function IframeDiagnostics({ disabled, onRunning }: {
+export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunning }: {
   disabled: boolean
+  headBudgetPassed: boolean
   onRunning: (value: boolean) => void
 }) {
   const [urls, setUrls] = useState(() => {
@@ -289,7 +290,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     ? (phase === '実行環境確認中' ? '検証中' : '未検証') : supported ? '利用可能' : '利用不可'
   const siteStatus = connected ? deploymentSites(new URL(location.href), stages.map(stage => new URL(stage.origin))) : 'unknown'
   const sitesReady = siteStatus === 'distinct' || (siteStatus === 'unknown' && sitesConfirmed)
-  const canGenerate = sitesReady && routeReady && connected && smallPass && cachePass && confirmed && budgetSet && !!prompt.trim() && !disabled && !busy
+  const canGenerate = headBudgetPassed && sitesReady && routeReady && connected && smallPass && cachePass && confirmed && budgetSet && !!prompt.trim() && !disabled && !busy
   return <section className="grid gap-2" aria-label="別サイト iframe 診断">
     <p>各ステージの iframe URL を設定し、小型モデルで出力を比較します。ブラウザーのプロセス分離や物理 RAM の解放時刻はこの診断では計測できません。</p>
     {stageIds.map(stage => {
@@ -377,7 +378,7 @@ export default function IframeDiagnostics({ disabled, onRunning }: {
     <p>経路 A {availability(routeA)} · 経路 B {availability(routeB)} · 経路 C は手順8で Sequential を選択して検証</p>
     <p>{environments.length === 0 ? '接続後に手順9aで機能を確認してください。' :
       routeReady && smallPass
-        ? cachePass ? '実4Bを試す場合は確認欄を選び、手順15から進めてください。' : '手順14で検証成功。実4Bを試す場合は手順14aで固定キャッシュを確認してください。'
+        ? cachePass ? headBudgetPassed ? '実4Bを試す場合は確認欄を選び、手順15から進めてください。' : 'Output Head 分離とメモリ予算を確認し、全工程が1280 MiB以内であることを確認してください。' : '手順14で検証成功。実4Bを試す場合は手順14aで固定キャッシュを確認してください。'
         : routeReady ? '予算を入力し、手順14で選択中の経路を検証してください。' :
         '利用可能な経路を手順13aで選択してください。Sequential は手順8から選べます。'}</p>
     {environments.map((value, index) => <p key={index}>Stage {index + 1} · {

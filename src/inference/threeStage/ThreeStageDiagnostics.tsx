@@ -47,11 +47,13 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   const [running, setRunning] = useState(false)
   const [repairing, setRepairing] = useState(false)
   const [iframeSelected, setIframeSelected] = useState(false)
+  const [headBudgetPassed, setHeadBudgetPassed] = useState(false)
   const [iframeRunning, setIframeRunning] = useState(false)
   const blocked = running || repairing || iframeRunning
   function recoveryRunning(value: boolean) {
     setRepairing(value)
     if (value) {
+      setHeadBudgetPassed(false)
       setVerified(false)
       setOnePass(undefined)
       setConfirmed(false)
@@ -65,11 +67,12 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   const reserveBytes = Math.floor(Number(reserveMiB) * 1048576)
   const budgetSet = Number.isSafeInteger(budgetBytes) && Number.isSafeInteger(reserveBytes) &&
     reserveBytes >= 0 && budgetBytes > reserveBytes
-  const realAllowed = budgetSet && fixturePass === backend && verified && confirmed && prompt.trim() !== ''
+  const realAllowed = headBudgetPassed && budgetSet && fixturePass === backend && verified && confirmed && prompt.trim() !== ''
   async function start(check: Check) {
     if (controller.current) return
     if (check === 'fixture') setFixturePass(undefined)
     if (check === 'verify') setVerified(false)
+    if (check === 'head') setHeadBudgetPassed(false)
     if (check === 'real-one') setOnePass(undefined)
     setConfirmed(false)
     setCopyText('')
@@ -112,8 +115,13 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       const budget = budgetSet ? new MemoryBudget(budgetBytes, report, reserveBytes) : undefined
       if (check === 'fixture') result = await runFixture(backend, abort.signal, report, undefined, budget)
       else if (check === 'verify') result = await verifyCachedGraphs(abort.signal, report)
-      else if (check === 'head') result = await diagnoseOutputHead(abort.signal, report,
-        new MemoryBudget(modelBudgetBytes, report, modelReserveBytes))
+      else if (check === 'head') {
+        const diagnosis = await diagnoseOutputHead(abort.signal, report,
+          new MemoryBudget(modelBudgetBytes, report, modelReserveBytes))
+        abort.signal.throwIfAborted()
+        setHeadBudgetPassed(diagnosis.withinBudget)
+        result = diagnosis
+      }
       else {
         const generated = await generateDiagnostic(prompt, check === 'real-one' ? 1 : 2, backend, abort.signal, report, undefined, budget,
           check === 'real-two' ? onePass?.ids : undefined)
@@ -263,7 +271,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     <button disabled={blocked} onClick={() => setIframeSelected(value => !value)}>
       {iframeSelected ? '8. Sequential Worker Backend に戻す' : '8. Cross-Site Iframe Backend を選択'}
     </button>
-    {iframeSelected && <IframeDiagnostics disabled={running || repairing} onRunning={value => {
+    {iframeSelected && <IframeDiagnostics disabled={running || repairing} headBudgetPassed={headBudgetPassed} onRunning={value => {
       setIframeRunning(value)
       onRunning(value)
     }} />}

@@ -178,6 +178,7 @@ async function checkHeadDiagnosticWithoutCache(page) {
   assert(saved.events.some(event => event.phase.includes('Output Head 診断')))
   assert(!saved.events.some(event => /ORT 構成|推論開始/.test(event.phase)))
   assert.deepEqual(modelRequests, [])
+  assert(await page.getByRole('button', { name: '6. 実 4B 1 トークン', exact: true }).isDisabled())
   console.log('PASS: read-only Head diagnostics persist missing-cache failure without inference or model download')
 }
 

@@ -9,6 +9,10 @@ on:
         description: Deploy the draft trial after both child Pages pass checks
         type: boolean
         default: false
+      previous_pages_run:
+        description: Workflow run of the currently published parent Pages artifact
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -24,6 +28,9 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.deploy_trial &&
        github.ref == 'refs/heads/feat/cross-site-iframe-inference')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 15
     env:
       ONNXRUNTIME_NODE_INSTALL: skip
@@ -47,6 +54,19 @@ jobs:
         env:
           AXFORGE_STAGE_DIST: dist
         run: node tools/iframe/pages-targets.mjs --children
+      - if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
+        env:
+          PREVIOUS_PAGES_RUN: ${{ inputs.previous_pages_run }}
+        run: '[[ "$PREVIOUS_PAGES_RUN" =~ ^[0-9]+$ ]]'
+      - if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
+        uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: previous-pages
+          run-id: ${{ inputs.previous_pages_run }}
+          github-token: ${{ github.token }}
+      - if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
+        run: python3 tools/iframe/retain-pages-assets.py previous-pages/artifact.tar dist
       - uses: actions/upload-pages-artifact@v4
         with:
           path: dist
@@ -64,3 +84,28 @@ jobs:
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
+  verify-trial:
+    needs: deploy
+    if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ONNXRUNTIME_NODE_INSTALL: skip
+      VITE_IFRAME_STAGE_A_URL: ${{ vars.AXFORGE_IFRAME_STAGE_A_URL }}
+      VITE_IFRAME_STAGE_B_URL: ${{ vars.AXFORGE_IFRAME_STAGE_B_URL }}
+      AXFORGE_STAGE_DIST: dist
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build -- --base=/AxForge/
+      - run: node tools/iframe/pages-targets.mjs --live
+      - run: |
+          npm install --no-save --package-lock=false playwright
+          npx playwright install --with-deps chromium
+          node tests/iframe-pages-smoke.cjs

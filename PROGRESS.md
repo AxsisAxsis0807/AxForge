@@ -1137,3 +1137,26 @@ python tools/three_stage/split_decoder.py decoder.onnx split-with-head --separat
 - 既存 Chromium 回帰は A のクロスサイト File／JSPI、B の一時 OPFS／Asyncify・JSPI、C の Sequential、Worker 二重実行防止、iframe 通信、予算超過拒否、停止・解放、キャッシュ保持・範囲再開・復旧 UI に合格。実機固有の経路は未検証。
 - TypeScript、親子 Production Build、同一ビルド識別子と子の相対資産パス照合に合格。既存の Vite バンドルサイズ警告あり。
 - 再開は実機で診断操作を実行し、ログに分離境界と各工程の残り予算が揃うことを確認するところから。固定実4B ONNX の分離成立、実4B の1280 MiB以内、分離前後の実重み出力比較、iPhone Safari、物理 RAM、実4B の A/B/C での一連の実行は未確認。現時点は実モデルを合格扱いしない。
+
+# AxForge 低メモリ推論最適化 第3回／全3回
+
+開始 `df4bd483a274a2d12740c275097221c2cc94afc3`。PR #13 の Draft・未マージと先頭を照合。前回の構造分離・推論・診断、固定モデルと既存キャッシュの条件を再確認した。
+
+| 周 | 監査結果 |
+| --- | --- |
+| 1 · ONNX 分離 | 固定 SHA、最終層の後の logits 専用区間、元ノード列、実行側の再照合を追跡。小型では Python 版と一致。実4Bの境界は未確認。 |
+| 2 · 重み・演算・境界 | 初期化子とノードの保存、元の全出力集合、外部範囲上限、dtype・shape の検査を確認。Stage 3 最大初期化子を Head に移せない場合は拒否。 |
+| 3 · メモリ | 想定最大コンテキストの診断結果が未合格でもボタンから実行できる欠落を修正。UI は現セッションの合格を必須とし、実行側でも固定予算で一括・64分割を再検査する。経路別の個別予算検査とスクラッチ2倍は維持。 |
+| 4 · 排他 | 親の Web Locks、工程予算の排他、iframe の取引IDと次工程前の解放応答、C の直列 await を確認。 |
+| 5 · 解放 | Tensor とセッションの解放、GPUDevice の破棄、Worker 終了要求、一時 OPFS の削除の順序を確認。物理回収は未確認。 |
+| 6 · 状態確定 | Head 後に全出力の形状・有限値を確認し、継続状態を確定する。小型の2ステップで全体グラフと一致。 |
+| 7 · 停止・失敗 | Abort 後に部分結果を返さないこと、後続工程の停止と一時 OPFS の解放、古い応答の排除を確認。 |
+| 8 · Worker 一意性 | 起動チャンクの逆参照ビルド検査、識別応答の重複拒否、別ビルドへの送信拒否、1 Worker 1処理を確認。 |
+| 9 · A/B/C と Prefill | 小型の JSPI・Asyncify、既存の A/B/C、分割窓の位置と継続状態を検証。実モデルの比較は未確認。 |
+| 10 · OPFS・配備 | 診断はキャッシュを読み取る。配備時は子の旧アセットを残し、親の更新フローに現行配備のハッシュ付きファイルを引き継ぐ検査を追加。既存の HTTPS オリジンを使用。 |
+
+実機手順では最初に「Output Head 分離とメモリ予算を確認」を実行する。A／JSPI、Ultra Low Memory、1536 MiB／256 MiB、固定 Qwen3.5 4B q4f16。番号と表示名を含む実機手順は [iPhone 16e Safari の実機操作](docs/iphone-iframe-trial.md#iphone-16e-safari-の実機操作)。iPhone 側の OPFS、実4Bの構造・1280 MiB上限、実4B出力、物理 RAM と GPU 回収は未確認。
+
+ローカル検証は TypeScript、親子 Production Build と識別子・相対パス照合、Python／ORT WASM の分割比較、Chromium JSPI・Asyncify の小型分離比較、予算拒否、Worker 解放、固定グラフ不一致の拒否、キャッシュ欠損時に推論・ダウンロードを始めないことを確認。親アセット引き継ぎは、旧ハッシュを追加し現行ファイルを上書きしないことと、旧成果物の識別子が公開中の親と異なる場合に停止することを模擬アーカイブで確認。
+
+配備対象は [親](https://axsisaxsis0807.github.io/AxForge/)、[準備側](https://axforge-prep.github.io/axforge-stage/)、[実行側](https://axforge-runtime.github.io/axforge-stage/)。子2先を先に更新し、親のワークフローが公開中の子の同一ビルド・通信プロトコル・資産を照合してから親を更新する。デプロイ結果は配備用ソースコミットと区別して追記する。

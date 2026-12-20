@@ -145,6 +145,15 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
     budget.check('固定キャッシュ検証', { graphAndDigestCopies: 8 * maxGraphBytes }, '親 Worker')
     const checked = await run({ kind: 'verify', exactRanges: true, strict: true, splitHead: true }, [], '固定キャッシュ')
     if (checked.hashes?.length !== 3 || checked.split?.length !== 2) throw new Error('分割グラフを検証できませんでした。')
+    if (!checked.embeddingLoad) throw new Error('埋め込みグラフの重み容量を確認できませんでした。')
+    const fixedBudget = new MemoryBudget(modelBudgetBytes, (phase, values) => {
+      if (phase === 'メモリ予算超過・開始拒否') report(phase, values)
+    }, modelReserveBytes)
+    // Check the same windows as the read-only diagnostic before any model work.
+    for (const window of [undefined, 64] as const) {
+      preflightModel(fixedBudget, 128, 16, backend, window, checked.split, checked.embeddingLoad)
+    }
+    report('固定上限で全推論工程の事前見積もり完了', { completed: true, backend })
     const governor: WorkerBudget | undefined = budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: 0 }
     const tokenized = await run({ kind: 'tokenize', prompt, governor }, [], 'トークナイザー')
     if (!tokenized.ids?.length) throw new Error('入力トークンを生成できませんでした。')
