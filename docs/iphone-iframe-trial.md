@@ -6,14 +6,14 @@
 
 子は親と異なる GitHub Pages 所有者2つの HTTPS サイトを使う。Stage 1・3 に子A、Stage 2 に子B。同じ所有者の別リポジトリは同じ `OWNER.github.io` ホストになるため、この構成の代わりにはならない。カスタムドメインでは Public Suffix List に基づく schemeful site の照合が別途必要。ブラウザーの物理プロセス分離・RAM は未確認。
 
-第一候補は、既存 GitHub アカウントから管理・公開権限を持つ既存 Organization 2つの公開 Pages。GitHub Free の公開リポジトリで Pages を利用でき、この構成ではカード登録・有料プランを必要としない。GitHub の一般年齢条件は13歳以上で、現地法と利用する Organization の権限・規則も適用される。子サイトの所有者・権限・空きパスは未確定。利用者はまず既存の権限がある候補を指定し、提供元の設定や登録状況を確認する。 [GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages) · [GitHub 利用規約](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#b-account-terms) · [Public Suffix List](https://publicsuffix.org/list/)
+準備側は `https://axforge-prep.github.io/axforge-stage/`、実行側は `https://axforge-runtime.github.io/axforge-stage/`。
 
-## 承認後の公開
+## 既存3サイトの更新順序
 
-1. 親の試験版公開と、子A・Bの公開リポジトリ／公開先パスを承認する。現在の親を置き換える場合は現行版へ戻せる既存デプロイを控える。候補が無ければ Organization やリポジトリの新規作成は個別承認を要する。
-2. AxForge の Actions リポジトリ変数 `AXFORGE_IFRAME_STAGE_A_URL` と `AXFORGE_IFRAME_STAGE_B_URL` に、末尾が `/iframe-stage.html` の完全な HTTPS URL を設定する。両方未設定なら汎用成果物になり、親の画面から3枠を入力できる。1つだけの設定や同じ Pages 所有者はビルドで拒否する。
-3. 承認したコミットの **Build Cross-Site Iframe trial artifacts** を実行し、同じ実行の `axforge-parent-pages` と `axforge-iframe-stage` を取得する。子2サイトには後者の同じ内容を Pages の公開ディレクトリへ展開する。ドットファイル `.nojekyll` を含め、HTML、JS、WASM の相対配置を維持する。親には前者を既存 `/AxForge/` の Pages フローで配信する。現在の通常 Pages ワークフローが公開するのは main のみ。ドラフトから出した成果物を親へ公開する操作は別途承認と対象の Pages デプロイ権限を要する。
-4. 公開後、成果物をローカルに展開し、2つの公開 URL を `VITE_IFRAME_STAGE_A_URL`・`VITE_IFRAME_STAGE_B_URL`、成果物ディレクトリを `AXFORGE_PARENT_DIST`・`AXFORGE_STAGE_DIST` に指定して `node tools/iframe/pages-targets.mjs --live` を実行する。HTTPS、公開レスポンス、親子のビルド ID／プロトコル、JS と WASM の MIME を確認する。Actions の成果物の存在と公開 URL の到達性は別に記録する。
+1. Draft PR #13 の候補 SHA で親子の成果物を生成し、ビルド ID と通信プロトコルを照合する。
+2. 子2サイトは `axforge-iframe-stage` の同じ内容を追加する。HTML・識別子を更新し、同梱の `.nojekyll`・相対パスと、既存のハッシュ付きファイルを保持する。両子の Pages 配備完了を確認する。
+3. 親の **Deploy AxForge to GitHub Pages** を Draft のブランチで起動する。入力 `deploy_trial=true` と `previous_pages_run` に公開中の親を配備した Actions 実行 ID を指定する。ワークフローは先に公開子の識別子・HTML・JS・WASM を照合する。現在の公開親と一致する直前の成果物から旧ハッシュ付きファイルを引き継いでから、親を更新する。
+4. 同じ Actions 実行の `verify-trial` では公開3サイトの配信情報と Chromium の公開スモークを確認する。公開ブラウザーの小型試験と、固定4Bの状態を保持する端末上の検証は記録を分ける。
 
 GitHub Pages では生成した `_headers` がレスポンスに反映される前提を置かない。CSP ヘッダーを設定できる配信先では同梱の `frame-ancestors` を適用する。Pages ではアプリが親の正確な origin、親 Window、専用 MessageChannel、ビルド識別子を検査する。公開確認で CSP・Permissions-Policy の応答を記録し、Safari 側では secure context と iframe 内 Worker の WebGPU／shader-f16、JSPI、Asyncify を実際にプローブする。A は親の File 参照を受け取るため、子の埋め込み OPFS が使えない場合も選べる。B は子側 OPFS と Web Locks を必要とする。C は親側の Sequential。
 

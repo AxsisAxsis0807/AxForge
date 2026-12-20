@@ -1160,3 +1160,10 @@ python tools/three_stage/split_decoder.py decoder.onnx split-with-head --separat
 ローカル検証は TypeScript、親子 Production Build と識別子・相対パス照合、Python／ORT WASM の分割比較、Chromium JSPI・Asyncify の小型分離比較、予算拒否、Worker 解放、固定グラフ不一致の拒否、キャッシュ欠損時に推論・ダウンロードを始めないことを確認。親アセット引き継ぎは、旧ハッシュを追加し現行ファイルを上書きしないことと、旧成果物の識別子が公開中の親と異なる場合に停止することを模擬アーカイブで確認。
 
 配備対象は [親](https://axsisaxsis0807.github.io/AxForge/)、[準備側](https://axforge-prep.github.io/axforge-stage/)、[実行側](https://axforge-runtime.github.io/axforge-stage/)。子2先を先に更新し、親のワークフローが公開中の子の同一ビルド・通信プロトコル・資産を照合してから親を更新する。デプロイ結果は配備用ソースコミットと区別して追記する。
+
+### 配備記録
+
+- 公開ビルド ID `77119750313de1dfa0655608ebe5a0f8df676812`、プロトコル `3`。子2先は同じ配備コミット `2363f3046f046980dfd39ddd28401dbbe3d2e465`。旧アセットは削除せず、新しいハッシュ付きファイルと入口・識別情報を反映した。 [候補成果物](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50619248561) · [準備側の配備](https://github.com/axforge-prep/axforge-stage/actions/runs/50619372918) · [実行側の配備](https://github.com/axforge-runtime/axforge-stage/actions/runs/50619377314)
+- 両子の配備完了後、親のビルドで公開子の ID／プロトコル、HTML・JS・WASM を照合。直前の親成果物（Run `50588244794`）が公開中の親と一致することを検査し、旧ハッシュ付きファイルを保持して親を更新した。 [親の配備と公開確認](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50619468272)
+- 公開スモーク `verify-trial`（Job `156193916416`）は合格。公開3サイトの同一ビルド ID／プロトコルと HTML・JS・WASM、iframe の順次接続、環境プローブ、小型の一体型・旧3分割・新4分割の JSPI／Asyncify 出力・状態、キャッシュ欠損時の Head 診断の失敗記録と取得なしの停止、A の予算超過拒否と小型完走、停止後の iframe 解放と試験用 OPFS ファイル保持を確認した。 [公開検査](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50619468272/job/156193916416)
+- ローカルの再実行では Worker、Sequential、iframe（同一サイトの別 origin／クロスサイト）、OPFS 復旧・復旧 UI、Node の分離・Prefill・予算・GPU の各試験の終了コードがすべて 0。Python 4件も合格。iPhone の既存キャッシュを使った正常系の Head 診断と実4Bの段階試験は未確認。
