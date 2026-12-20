@@ -79,22 +79,15 @@ export function supportsJspi() {
   return typeof wasm.Suspending === 'function' && typeof wasm.promising === 'function'
 }
 
-async function initialize(requestJspi: boolean, strictJspi: boolean): Promise<WasmRuntime> {
-  if (requestJspi && supportsJspi()) {
-    try {
-      const runtime = configure(await importRuntime(true), jspiModule, jspiBinary)
-      await verifySmallOnnx(runtime, 'wasm', true)
-      install(runtime)
-      return { backend: 'JSPI' }
-    } catch (error) {
-      if (strictJspi) throw error
-      const failure = new Error('JSPI の小型モデル検査に失敗: ' + String(error), { cause: error })
-      failure.name = 'JspiInitializationError'
-      throw failure
-    }
+async function initialize(backend: WasmRuntime['backend'], fallback: string | undefined, verify: boolean): Promise<WasmRuntime> {
+  if (backend === 'JSPI') {
+    const runtime = configure(await importRuntime(true), jspiModule, jspiBinary)
+    if (verify) await verifySmallOnnx(runtime, 'wasm', true)
+    install(runtime)
+    return { backend: 'JSPI' }
   }
-  if (strictJspi) throw new Error('WebAssembly JSPI を利用できません。')
-  return useAsyncify(requestJspi ? 'この Worker は WebAssembly JSPI 非対応です。' : undefined)
+  install(configure(await importRuntime(false), asyncifyModule, asyncifyBinary))
+  return { backend, fallback }
 }
 
 function install(runtime: Runtime) {
@@ -103,14 +96,80 @@ function install(runtime: Runtime) {
   Tensor = runtime.Tensor
 }
 
-async function useAsyncify(fallback?: string): Promise<WasmRuntime> {
-  install(configure(await importRuntime(false), asyncifyModule, asyncifyBinary))
-  return { backend: 'Asyncify', fallback }
+type RuntimeState =
+  | { status: 'uninitialized' }
+  | { status: 'released' }
+  | { status: 'initializing'; key: string; pending: Promise<WasmRuntime> }
+  | { status: 'configured' | 'ready'; key: string; runtime: WasmRuntime }
+  | { status: 'failed'; error: unknown }
+
+let state: RuntimeState = { status: 'uninitialized' }
+
+function prepareOrt(requestJspi: boolean, strictJspi: boolean, verify: boolean): Promise<WasmRuntime> {
+  const useJspi = requestJspi && supportsJspi()
+  if (strictJspi && !useJspi) return Promise.reject(new Error('WebAssembly JSPI を利用できません。'))
+  const backend = useJspi ? 'JSPI' : 'Asyncify'
+  const fallback = requestJspi && !useJspi ? 'この Worker は WebAssembly JSPI 非対応です。' : undefined
+  const key = JSON.stringify([backend, verify, strictJspi, fallback])
+  if (state.status === 'failed') {
+    return Promise.reject(new Error('ORT 初期化に失敗したため別の Worker が必要です。', { cause: state.error }))
+  }
+  if (state.status === 'released') return Promise.reject(new Error('ORT の使用を終了した Worker です。'))
+  if (state.status !== 'uninitialized') {
+    if (state.key !== key) return Promise.reject(new Error('この Worker には異なる ORT 構成が設定されています。'))
+    return state.status === 'initializing' ? state.pending : Promise.resolve({ ...state.runtime, fallback })
+  }
+  const pending = initialize(backend, fallback, verify).then(runtime => {
+    state = { status: verify && useJspi ? 'ready' : 'configured', key, runtime }
+    return runtime
+  }, error => {
+    state = { status: 'failed', error }
+    if (verify && useJspi && !strictJspi) {
+      const failure = new Error('JSPI の小型モデル検査に失敗: ' + String(error), { cause: error })
+      failure.name = 'JspiInitializationError'
+      throw failure
+    }
+    throw error
+  })
+  state = { status: 'initializing', key, pending }
+  return pending
 }
 
-let initialization: Promise<WasmRuntime> | undefined
 export function initializeOrt(requestJspi: boolean, strictJspi = false) {
-  return initialization ??= initialize(requestJspi, strictJspi)
+  return prepareOrt(requestJspi, strictJspi, true)
+}
+
+// The stage Worker loads the pinned JS module here. ORT initializes its WASM
+// backend lazily when this same Worker creates the first model session.
+export function configureStageOrt(backend: WasmRuntime['backend']) {
+  return prepareOrt(backend === 'JSPI', backend === 'JSPI', false)
+}
+
+let creatingStageSession = false
+export async function createStageSession(graph: Uint8Array<ArrayBuffer>, options: Ort.InferenceSession.SessionOptions,
+  kind: 'fixture-session-create' | 'model-session-create', trace: InitializationTrace) {
+  const configured = state
+  if ((configured.status !== 'configured' && configured.status !== 'ready') || creatingStageSession) {
+    throw new Error('ORT セッションを作成できる状態ではありません。')
+  }
+  creatingStageSession = true
+  try {
+    const session = await trace.measure(kind, () => InferenceSession.create(graph, options))
+    state = { ...configured, status: 'ready' }
+    return session
+  } catch (error) {
+    state = { status: 'failed', error }
+    throw error
+  } finally {
+    creatingStageSession = false
+  }
+}
+
+export function finishStageOrt() {
+  // The caller releases owned resources and the runner terminates the Worker.
+  // ORT has no public API to destroy the WASM instance itself.
+  if (state.status !== 'failed') state = { status: 'released' }
+  return state.status
 }
 
 export function probeOnnx(backend: WasmRuntime['backend'], provider: 'wasm' | 'webgpu', stage: (name: string) => void,
@@ -175,10 +234,11 @@ async function verifySmallOnnx(runtime: Runtime, provider: 'wasm' | 'webgpu', js
     }(bytes) : new Uint8Array(bytes)
   if (activeTrace && data instanceof Blob) observeBlobReads(data, 'weights.bin', () => {}, activeTrace)
   activeTrace?.mark('external-reference', 'api', { path: 'weights.bin', bytes: data instanceof Blob ? data.size : data.byteLength })
-  const session = await runtime.InferenceSession.create(graph, {
+  const create = () => runtime.InferenceSession.create(graph, {
     executionProviders: [provider],
     externalData: [{ path: 'weights.bin', data: data as File | Uint8Array<ArrayBuffer> }],
   })
+  const session = await (trace ? trace.measure('probe-session-create', create) : create())
   try {
     const input = new runtime.Tensor('float32', [3], [1])
     try {

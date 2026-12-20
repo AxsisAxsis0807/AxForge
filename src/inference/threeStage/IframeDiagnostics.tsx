@@ -112,9 +112,13 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
     const entry = { at: Date.now(), phase, values }
     setLog(current => [...current.slice(-299), entry])
     const active = checkpoint.current
-    if (active && (completed || phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.includes('エラー') || phase === '失敗' || phase.startsWith('メモリ予算') || phase.endsWith('解放処理結果'))) {
+    if (active && (completed || phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.includes('エラー') || phase === '失敗' || phase.startsWith('メモリ予算') || phase.endsWith('解放処理結果') ||
+        /(?:ORT 使用終了|ランタイム診断計測|Tokenizer ORT 構成計測|初期化失敗工程)$/.test(phase))) {
       // Persist bounded metadata only. Detailed runtime events stay in the current session.
-      const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'failedPhase', 'parentVisibility', 'childVisibility', 'childMilliseconds', 'frameWidth', 'frameHeight', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error']
+      const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'failedPhase', 'parentVisibility', 'childVisibility', 'childMilliseconds', 'frameWidth', 'frameHeight', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error', 'status', 'physicalRelease', 'observedWasmBytes',
+        'moduleLoads', 'wasmInstantiationAttemptsObserved', 'wasmInstancesObserved', 'smallProbeSessionCreates',
+        'fixtureSessionCreates', 'modelSessionCreates', 'moduleLoadMilliseconds', 'wasmInstantiationMillisecondsObserved',
+        'workersCreated', 'workersTerminated']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]

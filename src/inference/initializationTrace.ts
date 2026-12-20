@@ -1,5 +1,6 @@
 export type TraceStage = 'runtime-js' | 'wasm-acquire' | 'wasm-instantiate' | 'wasm-capacity' |
   'graph-reference' | 'graph-read' | 'external-reference' | 'external-read' | 'tensor-range' |
+  'probe-session-create' | 'model-session-create' | 'fixture-session-create' |
   'scratch-allocation' | 'session-create' | 'initialization-release' | 'gpu-buffer' | 'gpu-staging' | 'gpu-map' | 'gpu-copy' |
   'gpu-write' | 'gpu-submit' | 'gpu-release' | 'gpu-error' | 'gpu-lost'
 type Source = 'measured' | 'api' | 'estimate'
@@ -16,6 +17,8 @@ export type InitializationSnapshot = {
   memory?: { firstBytes: number; previousBytes: number; currentBytes: number; maxBytes: number; observedGrowths: number }
   gpu?: { createRequests: number; maxRequestedBytes: number; maxStagingBytes: number; buffersWithoutObservedDestroy: number;
     bytesWithoutObservedDestroy: number; peakBytesWithoutObservedDestroy: number; submittedStagingCopyBytes: number; queueWriteBytes: number }
+  ort: { moduleLoads: number; wasmInstantiationAttemptsObserved: number; wasmInstancesObserved: number;
+    smallProbeSessionCreates: number; fixtureSessionCreates: number; modelSessionCreates: number }
   unavailable: string[]
 }
 
@@ -27,7 +30,10 @@ const unavailable = [
 const timestamp = () => performance.timeOrigin + performance.now()
 
 export function createInitializationTrace(report: (snapshot: InitializationSnapshot) => void) {
-  const state: InitializationSnapshot = { stages: {}, unavailable: [...unavailable] }
+  const state: InitializationSnapshot = { stages: {}, unavailable: [...unavailable], ort: {
+    moduleLoads: 0, wasmInstantiationAttemptsObserved: 0, wasmInstancesObserved: 0,
+    smallProbeSessionCreates: 0, fixtureSessionCreates: 0, modelSessionCreates: 0,
+  } }
   const seen = new Set<string>()
   let dirty = false
   let active = true
@@ -57,6 +63,11 @@ export function createInitializationTrace(report: (snapshot: InitializationSnaps
 
   function start(stage: TraceStage, source: Source, fields?: Fields) {
     if (!active) return () => {}
+    if (stage === 'runtime-js') state.ort.moduleLoads++
+    if (stage === 'wasm-instantiate') state.ort.wasmInstantiationAttemptsObserved++
+    if (stage === 'probe-session-create') state.ort.smallProbeSessionCreates++
+    if (stage === 'fixture-session-create') state.ort.fixtureSessionCreates++
+    if (stage === 'model-session-create') state.ort.modelSessionCreates++
     const at = timestamp()
     const summary = state.stages[stage] ??= { count: 0, failures: 0, firstAt: at, lastAt: at, totalMs: 0 }
     const started = { stage, at, source, fields }
@@ -74,7 +85,10 @@ export function createInitializationTrace(report: (snapshot: InitializationSnaps
       summary.count++
       summary.totalMs += durationMs
       if (failed) summary.failures++
-      else state.lastSucceeded = summary.lastFinish
+      else {
+        if (stage === 'wasm-instantiate') state.ort.wasmInstancesObserved++
+        state.lastSucceeded = summary.lastFinish
+      }
       if (typeof values?.bytes === 'number') summary.maxBytes = Math.max(summary.maxBytes ?? 0, values.bytes)
       dirty = true
       if (first || failed) flush()
@@ -108,6 +122,15 @@ export function createInitializationTrace(report: (snapshot: InitializationSnaps
     currentWasmBytes() {
       observeMemory()
       return state.memory?.currentBytes
+    },
+    ortMeasurements() {
+      observeMemory()
+      return {
+        ...state.ort,
+        moduleLoadMilliseconds: state.stages['runtime-js']?.totalMs ?? 0,
+        wasmInstantiationMillisecondsObserved: state.stages['wasm-instantiate']?.totalMs ?? 0,
+        observedWasmBytes: state.memory?.currentBytes ?? '未確認',
+      }
     },
     currentGpuBytes: () => state.gpu?.bytesWithoutObservedDestroy ?? 0,
     sampleGpu(gpu: NonNullable<InitializationSnapshot['gpu']>) {

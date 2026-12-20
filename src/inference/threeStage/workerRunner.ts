@@ -3,17 +3,22 @@ import type { Job, Reporter, Request, Result, WorkerMessage } from './protocol'
 
 type Runner = (job: Job, transfer: ArrayBuffer[], label: string) => Promise<Result>
 
+let workersCreated = 0
+let workersTerminated = 0
+
 export function workerRunner(signal: AbortSignal, report: Reporter): Runner {
   return async (job, transfer, label) => {
     signal.throwIfAborted()
     const id = crypto.randomUUID()
     report(label + ' · Worker 起動要求', { id })
     const worker = new Worker(new URL('./stage.worker.ts', import.meta.url), { type: 'module' })
+    workersCreated++
     let timeout: number | undefined
     let onAbort: (() => void) | undefined
     let onPageHide: (() => void) | undefined
     let succeeded = false
     try {
+      report(label + ' · Worker 生成', { id, workersCreated })
       const result = await new Promise<Result>((resolve, reject) => {
         onAbort = () => reject(new DOMException('利用者による中断', 'AbortError'))
         onPageHide = () => reject(new DOMException('ページ離脱', 'AbortError'))
@@ -61,7 +66,7 @@ export function workerRunner(signal: AbortSignal, report: Reporter): Runner {
       worker.onerror = null
       worker.onmessageerror = null
       worker.terminate()
-      report(label + ' · Worker 終了要求完了', { completed: true, physicalRelease: '未確認' })
+      report(label + ' · Worker 終了要求完了', { id, completed: true, workersCreated, workersTerminated: ++workersTerminated, physicalRelease: '未確認' })
       if (succeeded) report(label + ' · 検査完了')
     }
   }

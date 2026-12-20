@@ -45,9 +45,19 @@ async function checkProductionWorker(page) {
   }, entries[0])
 
   for (const [index, backend] of ['Asyncify', 'JSPI'].entries()) {
-    assert.deepEqual(probes[index], [
-      { identity }, { id: 'first', result: { environment: { supported: true } } },
-    ], backend + ' must send one identity and execute only the first request')
+    const [hello, ...messages] = probes[index]
+    assert.deepEqual(hello, { identity })
+    assert(messages.every(message => message.id === 'first'), backend + ' must execute only the first request')
+    const result = messages.at(-1).result
+    assert.equal(result.environment.supported, true)
+    assert.deepEqual(result.runtimeDiagnostic, {
+      identity, backend, origin: new URL(base).origin, ortVersion: '1.31.0-dev.20260914-8d85527a0',
+    })
+    const trace = messages.filter(message => message.event?.phase === '詳細計測').at(-1).event.values.trace
+    assert.equal(trace.ort.moduleLoads, 1)
+    assert.equal(trace.ort.smallProbeSessionCreates, 1)
+    assert.equal(trace.ort.modelSessionCreates, 0)
+    assert(trace.ort.wasmInstancesObserved >= 1)
   }
   console.log('PASS: production worker sends one identity and executes one request in each runtime')
 }
@@ -87,6 +97,134 @@ async function checkIdentityRejection(page) {
   assert.equal(outcomes[1].dispatched, 0)
   assert.match(outcomes[1].message, /識別情報が不一致/)
   console.log('PASS: runner rejects duplicate identity and refuses to dispatch on a build mismatch')
+}
+
+async function checkRuntimeLifecycle(page) {
+  await page.goto(dev + '@vite/client')
+  const workerRoute = '**/runtime-lifecycle-test.worker.js?*'
+  await page.route(workerRoute, route => route.fulfill({
+    contentType: 'text/javascript',
+    body: `(${async () => {
+      const ort = await import('/src/inference/ortRuntime.ts')
+      const { createInitializationTrace } = await import('/src/inference/initializationTrace.ts')
+      const { searchParams } = new URL(location.href)
+      const backend = searchParams.get('backend')
+      const fail = searchParams.get('fail') === 'true'
+      if (fail) {
+        const rejectAllocation = async () => { throw new RangeError('test WASM allocation failure') }
+        WebAssembly.instantiate = rejectAllocation
+        WebAssembly.instantiateStreaming = rejectAllocation
+      }
+      let snapshot
+      const trace = createInitializationTrace(value => { snapshot = value; })
+      ort.setOrtTrace(trace)
+      const first = ort.configureStageOrt(backend)
+      const shared = first === ort.configureStageOrt(backend)
+      const mismatch = await ort.configureStageOrt(backend === 'JSPI' ? 'Asyncify' : 'JSPI')
+        .then(() => '', error => error.message)
+      await first
+      const attemptedBeforeCreate = snapshot.ort.wasmInstantiationAttemptsObserved
+      const { graph, bytes } = ort.smallOnnxFixture()
+      const adapter = await navigator.gpu.requestAdapter()
+      const device = await adapter.requestDevice()
+      ort.env.webgpu.device = device
+      let failure, retryError, output
+      try {
+        const session = await ort.createStageSession(graph,
+          { executionProviders: ['webgpu'], externalData: [{ path: 'weights.bin',
+            data: backend === 'JSPI' ? new Blob([bytes]) : new Uint8Array(bytes) }] },
+          'model-session-create', trace)
+        const input = new ort.Tensor('float32', [3], [1])
+        const { y } = await session.run({ x: input })
+        output = (await y.getData())[0]
+        y.dispose()
+        input.dispose()
+        await session.release()
+      } catch (error) {
+        failure = String(error)
+        retryError = await ort.configureStageOrt(backend).then(() => '', error => error.message)
+      } finally {
+        device.destroy()
+      }
+      const state = ort.finishStageOrt()
+      trace.close()
+      postMessage({ backend, shared, mismatch, output, failure, retryError, state, attemptedBeforeCreate, ort: snapshot.ort })
+    }})()`,
+  }))
+  const results = await page.evaluate(async () => {
+    const { workerRunner } = await import('/src/inference/threeStage/workerRunner.ts')
+    const { generateDiagnostic } = await import('/src/inference/threeStage/controller.ts')
+    const events = []
+    const report = (phase, values) => events.push({ phase, values })
+    const signal = new AbortController().signal
+    const run = workerRunner(signal, report)
+    const { runtimeDiagnostic } = await run({ kind: 'runtime-probe', backend: 'JSPI' }, [], 'probe')
+    const errors = []
+    for (const diagnostic of [
+      undefined,
+      { ...runtimeDiagnostic, identity: { ...runtimeDiagnostic.identity, build: 'stale' } },
+      { ...runtimeDiagnostic, ortVersion: 'stale' },
+      { ...runtimeDiagnostic, origin: 'https://elsewhere.invalid' },
+      { ...runtimeDiagnostic, backend: 'Asyncify' },
+    ]) {
+      const job = { kind: 'embedding', inputs: {}, backend: 'JSPI', runtimeDiagnostic: diagnostic }
+      await run(job, [], 'rejected').then(() => errors.push('accepted'), error => errors.push(error.message))
+    }
+    const earlyError = await generateDiagnostic('test', 1, 'JSPI', signal, report, undefined, undefined,
+      undefined, undefined, undefined).then(() => 'accepted', error => error.message)
+    const aborted = new AbortController()
+    const cancelled = workerRunner(aborted.signal, (phase) => {
+      if (phase.endsWith('Worker 生成')) aborted.abort()
+    })
+    const abortError = await cancelled({ kind: 'runtime-probe', backend: 'Asyncify' }, [], 'cancelled')
+      .then(() => 'accepted', error => error.name)
+    const retry = await run({ kind: 'runtime-probe', backend: 'JSPI' }, [], 'retry')
+
+    const native = []
+    for (const [backend, fail] of [['JSPI', true], ['JSPI', false], ['Asyncify', false]]) {
+      const src = new URL('/runtime-lifecycle-test.worker.js', location.href)
+      src.search = new URLSearchParams({ backend, fail })
+      const worker = new Worker(src, { type: 'module' })
+      let timeout
+      try {
+        native.push(await new Promise((resolve, reject) => {
+          timeout = setTimeout(() => reject(new Error(backend + ' runtime test timed out')), 30_000)
+          worker.onmessage = ({ data }) => resolve(data)
+          worker.onerror = event => reject(new Error(event.message || 'runtime test worker failed'))
+        }))
+      } finally {
+        clearTimeout(timeout)
+        worker.terminate()
+      }
+    }
+    return { errors, earlyError, abortError, retry: retry.environment, native, events }
+  })
+  await page.unroute(workerRoute)
+  assert.equal(results.errors.length, 5)
+  for (const error of results.errors) assert.match(error, /診断が必要|識別情報が不一致/)
+  assert.match(results.earlyError, /診断が必要/)
+  assert.equal(results.abortError, 'AbortError')
+  assert.equal(results.retry.supported, true)
+  assert.equal(results.events.filter(({ phase }) => phase === 'rejected · Worker 終了要求完了').length, 5)
+  for (const value of results.native) {
+    assert(value.shared)
+    assert.match(value.mismatch, /異なる ORT 構成/)
+    assert.equal(value.attemptedBeforeCreate, 0)
+    assert.equal(value.ort.moduleLoads, 1)
+    assert.equal(value.ort.smallProbeSessionCreates, 0)
+    assert.equal(value.ort.modelSessionCreates, 1)
+    assert(value.ort.wasmInstantiationAttemptsObserved >= 1)
+  }
+  assert(results.native[0].failure)
+  assert.equal(results.native[0].ort.wasmInstancesObserved, 0)
+  assert.equal(results.native[0].state, 'failed')
+  assert.match(results.native[0].retryError, /別の Worker/)
+  for (const value of results.native.slice(1)) {
+    assert.equal(value.ort.wasmInstancesObserved, 1)
+    assert.equal(value.state, 'released')
+    assert.equal(value.output, 5)
+  }
+  console.log('PASS: distinct diagnostic and model sessions, identity rejection, initialization failure, and fresh Worker retry')
 }
 
 async function compareBrowserHead(page) {
@@ -191,7 +329,10 @@ async function main() {
     await page.goto(base)
     await checkProductionWorker(page)
     await checkIdentityRejection(page)
-    if (process.env.TEST_BROWSER !== 'webkit') await compareBrowserHead(page)
+    if (process.env.TEST_BROWSER !== 'webkit') {
+      await checkRuntimeLifecycle(page)
+      await compareBrowserHead(page)
+    }
     await checkHeadCertification(page)
     await checkHeadDiagnosticWithoutCache(page)
   } finally {

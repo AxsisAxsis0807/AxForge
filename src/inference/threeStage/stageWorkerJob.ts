@@ -1,3 +1,4 @@
+import { checkRuntimeDiagnostic, runtimeDiagnostic } from './runtimeDiagnostic'
 /// <reference types="@webgpu/types" />
 import { diagnosticInputLimit } from './prefill'
 import type * as Ort from 'onnxruntime-web/webgpu'
@@ -68,7 +69,18 @@ async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' }>, repo
       { filePayloadEstimate: fileBytes, decodedTextEstimate: 2 * fileBytes }, '親 Worker')
   }
   const ort = await import('../ortRuntime')
-  await ort.initializeOrt(false)
+  const trace = createInitializationTrace(snapshot => report('詳細計測', { trace: snapshot }))
+  ort.setOrtTrace(trace)
+  try {
+    await ort.initializeOrt(false)
+  } catch (error) {
+    report('初期化失敗工程', { failedPhase: 'tokenizer ORT module configuration', error: String(error) })
+    throw error
+  } finally {
+    ort.setOrtTrace()
+    trace.close()
+    report('Tokenizer ORT 構成計測', { ...trace.ortMeasurements(), physicalRelease: '未確認' })
+  }
   const { loadTokenizer } = await import('../engine')
   const tokenizer = await loadTokenizer(saved.revision, Object.hasOwn(saved.digests ?? {}, 'chat_template.jinja'))
   if (job.kind === 'decode') return { text: tokenizer.decode(job.ids, { skip_special_tokens: true }) }
@@ -154,10 +166,20 @@ async function probe(report: Reporter): Promise<Result> {
 export async function run(job: Job, report: Reporter): Promise<Result> {
   if (job.kind === 'probe') return probe(report)
   if (job.kind === 'runtime-probe') {
-    const ort = await import('../ortRuntime')
-    if (job.backend === 'JSPI' && !ort.supportsJspi()) return { environment: { supported: false } }
-    await ort.probeOnnx(job.backend, 'wasm', () => {}, createInitializationTrace(() => {}), job.backend === 'Asyncify')
-    return { environment: { supported: true } }
+    const trace = createInitializationTrace(snapshot => report('詳細計測', { trace: snapshot }))
+    let failedPhase = 'ORT module loader'
+    try {
+      const ort = await import('../ortRuntime')
+      if (job.backend === 'JSPI' && !ort.supportsJspi()) return { environment: { supported: false } }
+      failedPhase = 'ORT module configuration'
+      await ort.probeOnnx(job.backend, 'wasm', phase => { failedPhase = phase; report(phase) }, trace, job.backend === 'Asyncify')
+      return { environment: { supported: true }, runtimeDiagnostic: runtimeDiagnostic(job.backend, self.location.origin) }
+    } catch (error) {
+      report('初期化失敗工程', { failedPhase, error: String(error) })
+      throw error
+    } finally {
+      report('ランタイム診断計測', { ...trace.ortMeasurements(), physicalRelease: '未確認' })
+    }
   }
   if (job.kind === 'tokenize' || job.kind === 'decode') return tokenize(job, report)
   if (job.kind === 'verify') {
@@ -251,6 +273,10 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     return { hashes, split, embeddingLoad, stageBytes: job.exactRanges ? splitStageBytes ?? stageBytes : undefined }
   }
   const isFixture = job.kind === 'fixture'
+  if (!isFixture) {
+    checkRuntimeDiagnostic(job.runtimeDiagnostic, job.backend, self.location.origin)
+    report('ORT 診断成果物照合完了', { completed: true, ...job.runtimeDiagnostic })
+  }
   const prepared = job.prepared
   const stage = job.kind === 'decoder' ? job.split?.part ?? plan.stages.find(s => s.stage === job.stage) : undefined
   if (job.kind === 'decoder' && stage?.stage !== job.stage) throw new Error('分割番号が不正です。')
@@ -282,7 +308,10 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
   }
   report('グラフハッシュ確認・準備完了', { bytes: graph.byteLength })
   const trace = createInitializationTrace(snapshot => report('詳細計測', { trace: snapshot }))
-  const ort = await import('../ortRuntime')
+  const ort = await import('../ortRuntime').catch(error => {
+    report('初期化失敗工程', { failedPhase: 'ORT module loader', error: String(error) })
+    throw error
+  })
   ort.setOrtTrace(trace)
   const resources = new ResourceScope()
   let gpuFailure: Error | undefined
@@ -299,12 +328,16 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
   let tracker: ReturnType<typeof trackWeights> | undefined
   const feeds: Record<string, Ort.Tensor> = {}
   const interval = setInterval(() => { trace.observeMemory(); trace.flush(); tracker?.flush() }, 1000)
+  let initializationPhase: string | undefined = 'ORT module configuration'
   try {
     const wasmStarted = performance.now()
     report('ORT 構成開始', { requested: job.backend })
-    const runtime = await ort.initializeOrt(job.backend === 'JSPI', job.backend === 'JSPI')
+    const runtime = isFixture
+      ? await ort.initializeOrt(job.backend === 'JSPI', job.backend === 'JSPI')
+      : await ort.configureStageOrt(job.backend)
     report('ORT 構成完了', { backend: runtime.backend, completed: true, milliseconds: performance.now() - wasmStarted,
-      wasmMayInitializeDuringSession: runtime.backend === 'Asyncify' })
+      wasmMayInitializeDuringSession: !isFixture || runtime.backend === 'Asyncify' })
+    initializationPhase = 'WebGPU device'
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
     if (!adapter || (!isFixture && !adapter.features.has('shader-f16'))) throw new Error('必要な WebGPU / shader-f16 が利用できません。')
     report('WebGPU 利用確認', { completed: true, shaderF16: adapter.features.has('shader-f16') })
@@ -347,6 +380,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
       maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
       maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage })
     report('GPU デバイス初期化完了', { completed: true, milliseconds: performance.now() - gpuStarted })
+    initializationPhase = 'external weights'
     report('外部重み参照準備開始')
     let externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>
     if (prepared) {
@@ -384,10 +418,12 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     report('セッション作成開始', { referenceBytes: stage?.external_reference_bytes, backend: runtime.backend,
       disabledOptimizers: 'ConstantFolding' })
     const start = performance.now()
-    const session = await ort.InferenceSession.create(graph, {
+    initializationPhase = 'ORT session creation (including lazy WASM initialization)'
+    const session = await ort.createStageSession(graph, {
       executionProviders: ['webgpu'], externalData, preferredOutputLocation: 'cpu',
       extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' },
-    })
+    }, isFixture ? 'fixture-session-create' : 'model-session-create', trace)
+    initializationPhase = undefined
     resources.own(session, 'ORT セッション', async () => {
       report('セッション解放開始')
       await session.release()
@@ -434,6 +470,9 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     }
     report('CPU 出力回収完了', { count: Object.keys(packets).length, bytes: Object.values(packets).reduce((n, p) => n + p.buffer.byteLength, 0) })
     return { packets }
+  } catch (error) {
+    if (initializationPhase) report('初期化失敗工程', { failedPhase: initializationPhase, error: String(error) })
+    throw error
   } finally {
     const releaseStarted = performance.now()
     clearInterval(interval)
@@ -448,6 +487,8 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
           physicalRelease: '未確認', milliseconds: performance.now() - releaseStarted })
         if (failures.length) throw new AggregateError(failures.map(item => item.error), 'リソース解放に失敗しました。')
       } finally {
+        const status = ort.finishStageOrt()
+        report('ORT 使用終了', { status, ...trace.ortMeasurements(), physicalRelease: '未確認' })
         try { trace.close() } finally { ort.setOrtTrace() }
       }
     }

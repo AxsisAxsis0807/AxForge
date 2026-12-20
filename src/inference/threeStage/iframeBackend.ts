@@ -1,3 +1,4 @@
+import { checkRuntimeDiagnostic, type RuntimeDiagnostic } from './runtimeDiagnostic'
 import { cachedFile } from '../storage'
 import { plan } from './recipe'
 import { PipelineCache } from './pipelineCache'
@@ -249,6 +250,7 @@ export class CrossSiteIframeBackend {
   private operation: AbortController | undefined
   private runId = 0
   private staged = false
+  private runtimeDiagnostics = new Map<IframeStage, RuntimeDiagnostic[]>()
   private smallCheck: string | undefined
   private cacheCheck: WeightRoute | undefined
   private failedReuseSettings?: string
@@ -327,6 +329,7 @@ export class CrossSiteIframeBackend {
 
   async checkEnvironment(report: Reporter) {
     if (this.state !== 'ready') throw new Error('3 ステージに接続してください。')
+    this.runtimeDiagnostics.clear()
     this.smallCheck = undefined
     this.cacheCheck = undefined
     this.trial = undefined
@@ -342,6 +345,9 @@ export class CrossSiteIframeBackend {
           try {
             const reply = await client.command(++this.runId, { action: 'probe' }, [], report)
             value = reply.environment as Record<string, unknown> | undefined
+            if (Array.isArray(reply.runtimeDiagnostics)) {
+              this.runtimeDiagnostics.set(client, reply.runtimeDiagnostics)
+            }
           } catch (error) {
             operation.signal.throwIfAborted()
             report('iframe Worker 環境検査失敗', { context: client.origin, error: String(error) })
@@ -407,6 +413,10 @@ export class CrossSiteIframeBackend {
     const comparison = baseline && baseline.length > (prefix?.length ?? 0) ? baseline : prefix
     if (prompt !== undefined) {
       if (this.smallCheck !== settings || this.cacheCheck !== route) throw new Error('同じ設定で手順14と14aを完了してください。')
+      for (const client of clients) {
+        const diagnostic = this.runtimeDiagnostics.get(client)?.find(value => value?.backend === runtime)
+        checkRuntimeDiagnostic(diagnostic, runtime, client.origin)
+      }
       const sites = deploymentSites(new URL(location.href), clients.map(client => new URL(client.origin)))
       if (sites === 'same' || (sites === 'unknown' && !sitesConfirmed)) throw new Error('親・準備側・実行側の別サイト構成を確認してください。')
       checkTrialStart(count, prompt, prefix, this.initialPassed)
@@ -545,6 +555,7 @@ export class CrossSiteIframeBackend {
   }
 
   private release(failedStage?: StageId, error?: unknown) {
+    this.runtimeDiagnostics.clear()
     this.smallCheck = undefined
     this.cacheCheck = undefined
     this.trial = undefined

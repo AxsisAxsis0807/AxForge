@@ -1,3 +1,4 @@
+import { checkRuntimeDiagnostic, type RuntimeDiagnostic } from './runtimeDiagnostic'
 import { splitPinnedHead, type SplitGraph } from './outputHead'
 import type { WorkerBudget } from './memoryBudget'
 import { checkBuildIdentity } from './buildIdentity'
@@ -58,6 +59,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
   } & ({ mode: 'direct'; files: File[] } |
     { mode: 'disk'; writer: Worker; unlock: () => void; lock: Promise<unknown> })
   let transaction: Transaction | undefined
+  const diagnostics = new Map<'JSPI' | 'Asyncify', RuntimeDiagnostic>()
   let certifiedHead: StageCertification | undefined
   let certifying = false
   type StageCertification = Map<number, SplitGraph['part']>
@@ -142,11 +144,15 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     signal.throwIfAborted()
     if (request.action === 'probe') {
       if (transaction || cleanupInProgress) throw new Error('一時 OPFS は処理中です。')
+      diagnostics.clear()
       const run = workerRunner(signal, report)
       const { environment } = await run({ kind: 'probe' }, [], 'iframe Stage ' + stage)
       async function testRuntime(backend: 'JSPI' | 'Asyncify') {
         try {
-          return (await run({ kind: 'runtime-probe', backend }, [], 'iframe Stage ' + stage)).environment?.supported === true
+          const { runtimeDiagnostic } = await run({ kind: 'runtime-probe', backend }, [], 'iframe Stage ' + stage)
+          checkRuntimeDiagnostic(runtimeDiagnostic, backend, location.origin)
+          diagnostics.set(backend, runtimeDiagnostic)
+          return true
         } catch (error) {
           signal.throwIfAborted()
           report(backend + ' 利用不可', { error: String(error) })
@@ -155,7 +161,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       }
       const jspi = await testRuntime('JSPI')
       const asyncify = await testRuntime('Asyncify')
-      return { environment: { ...environment, jspi, asyncify } }
+      return { environment: { ...environment, jspi, asyncify }, runtimeDiagnostics: [...diagnostics.values()] }
     }
     if (request.action === 'blob-probe') {
       const { sample } = request
@@ -284,6 +290,8 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       const { backend } = request
       if (active.mode === 'direct' && backend !== 'JSPI') throw new Error('Blob 直接供給には JSPI が必要です。')
       const spec = graphSpec(target, active.override)
+      const runtimeDiagnostic = diagnostics.get(backend)
+      if (!spec.small) checkRuntimeDiagnostic(runtimeDiagnostic, backend, location.origin)
       const inputs = checkedPackets(request.packets, spec.inputs)
       report('ステージ状態受領・実行側', { completed: true,
         messageDeliveryMilliseconds: typeof request.sentAt === 'number'
@@ -297,8 +305,8 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       const job: Extract<Job, { kind: 'embedding' | 'decoder' | 'fixture' }> = spec.small
         ? { kind: 'fixture', backend, inputs, graph: spec.small, weights: fixture.weights }
         : target === 0
-        ? { kind: 'embedding', backend, inputs }
-        : { kind: 'decoder', stage: target, backend, inputs, split: active.override ? { part: active.override, graph: active.graph } : undefined, contextTokens: contextTokens as number, discardFinalState: request.discardFinalState === true }
+        ? { kind: 'embedding', backend, inputs, runtimeDiagnostic }
+        : { kind: 'decoder', stage: target, backend, inputs, runtimeDiagnostic, split: active.override ? { part: active.override, graph: active.graph } : undefined, contextTokens: contextTokens as number, discardFinalState: request.discardFinalState === true }
       const governor = request.governor as WorkerBudget | undefined
       if (!governor || ![governor.limit, governor.reserve, governor.hostBytes].every(Number.isSafeInteger) ||
           governor.limit < 1 || governor.reserve < 0 || governor.hostBytes < 0 || governor.reserve + governor.hostBytes >= governor.limit) {

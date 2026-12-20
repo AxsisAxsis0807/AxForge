@@ -1,3 +1,4 @@
+import type { RuntimeDiagnostic } from './runtimeDiagnostic'
 import MemoryDiagnostics from './MemoryDiagnostics'
 import { MemoryBudget, modelBudgetBytes, modelReserveBytes } from './memoryBudget'
 import { checkTrialPrefix, fixedTrialPrompt } from './trial'
@@ -35,7 +36,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   const [backend, setBackend] = useState<Backend>('Asyncify')
   const [previous] = useState(load)
   const [journal, setJournal] = useState<Journal>()
-  const [fixturePass, setFixturePass] = useState<Backend>()
+  const [fixturePass, setFixturePass] = useState<RuntimeDiagnostic>()
   const [verified, setVerified] = useState(false)
   const [onePass, setOnePass] = useState<{ backend: Backend; prompt: string; ids: number[] }>()
   const [prompt, setPrompt] = useState(fixedTrialPrompt)
@@ -61,13 +62,13 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     onRunning(value)
   }
   useEffect(() => () => controller.current?.abort(), [])
-  const totalSteps = journal ? ({ fixture: 4, verify: 1, head: 1, 'real-one': 8, 'real-two': 13 } as const)[journal.check] : 0
+  const totalSteps = journal ? ({ fixture: 5, verify: 1, head: 1, 'real-one': 8, 'real-two': 13 } as const)[journal.check] : 0
   const finishedSteps = journal?.events.filter(e => e.phase.endsWith(' · 検査完了')).length ?? 0
   const budgetBytes = Math.floor(Number(budgetMiB) * 1048576)
   const reserveBytes = Math.floor(Number(reserveMiB) * 1048576)
   const budgetSet = Number.isSafeInteger(budgetBytes) && Number.isSafeInteger(reserveBytes) &&
     reserveBytes >= 0 && budgetBytes > reserveBytes
-  const realAllowed = headBudgetPassed && budgetSet && fixturePass === backend && verified && confirmed && prompt.trim() !== ''
+  const realAllowed = headBudgetPassed && budgetSet && fixturePass?.backend === backend && verified && confirmed && prompt.trim() !== ''
   async function start(check: Check) {
     if (controller.current) return
     if (check === 'fixture') setFixturePass(undefined)
@@ -113,7 +114,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     try {
       let result: unknown
       const budget = budgetSet ? new MemoryBudget(budgetBytes, report, reserveBytes) : undefined
-      if (check === 'fixture') result = await runFixture(backend, abort.signal, report, undefined, budget)
+      if (check === 'fixture') result = await runFixture(backend, abort.signal, report, undefined, budget, setFixturePass)
       else if (check === 'verify') result = await verifyCachedGraphs(abort.signal, report)
       else if (check === 'head') {
         const diagnosis = await diagnoseOutputHead(abort.signal, report,
@@ -124,14 +125,13 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       }
       else {
         const generated = await generateDiagnostic(prompt, check === 'real-one' ? 1 : 2, backend, abort.signal, report, undefined, budget,
-          check === 'real-two' ? onePass?.ids : undefined)
+          check === 'real-two' ? onePass?.ids : undefined, undefined, fixturePass)
         if (check === 'real-two') checkTrialPrefix(generated.ids, onePass?.ids)
         else { setOnePass({ backend, prompt, ids: generated.ids }); setFirstTrial(true) }
         result = generated
       }
       value = { ...value, outcome: 'success', result, finished: Date.now() }
       save()
-      if (check === 'fixture') setFixturePass(backend)
       if (check === 'verify') setVerified(true)
     } catch (error) {
       value = { ...value, outcome: abort.signal.aborted ? 'cancelled' : 'failed', error: String(error), finished: Date.now() }
@@ -182,7 +182,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       <button disabled={blocked} onClick={() => void start('verify')}>5. 既存キャッシュ・3 グラフ検証</button>
       <button disabled={blocked} onClick={() => void start('head')}>Output Head 分離とメモリ予算を確認</button>
     </div>
-    <p>小型比較: {fixturePass === backend ? '合格' : '未確認'} · グラフ検証: {verified ? '合格' : '未確認'}</p>
+    <p>小型比較: {fixturePass?.backend === backend ? '合格' : '未確認'} · グラフ検証: {verified ? '合格' : '未確認'}</p>
     <details>
       <summary>5a. 現行分割の負荷見積もり</summary>
       <p>固定グラフの定義から、128 トークンの初回入力を想定した容量を計算します。</p>

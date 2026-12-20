@@ -1,3 +1,4 @@
+import { checkRuntimeDiagnostic, type RuntimeDiagnostic } from './runtimeDiagnostic'
 import type { TokenCount } from './protocol'
 import { bufferBytes, memoryBytes, MemoryBudget, modelBudgetBytes, modelReserveBytes, type WorkerBudget } from './memoryBudget'
 import { modelEstimates, modelSequence, preflightModel, stageMemory, tensorBytes } from './partitionLoad'
@@ -24,7 +25,7 @@ export async function withDiagnosticLock<T>(real: boolean, task: () => Promise<T
     : task())
 }
 
-export async function runFixture(backend: Backend, signal: AbortSignal, report: Reporter, runStage?: StageRun, budget?: MemoryBudget) {
+export async function runFixture(backend: Backend, signal: AbortSignal, report: Reporter, runStage?: StageRun, budget?: MemoryBudget, onDiagnostic?: (value: RuntimeDiagnostic) => void) {
   return withDiagnosticLock(false, async () => {
     const run = workerRunner(signal, report)
     const runSmall = (graph: string, inputs: Packets, transfer: ArrayBuffer[], retained: number, label: string) => {
@@ -44,7 +45,14 @@ export async function runFixture(backend: Backend, signal: AbortSignal, report: 
       const stage = fixture.stages.find(s => s.stage === step.stage)!
       return (await runSmall(stage.graph, feeds, transfer, retained + referenceBytes, '小型 Stage ' + step.stage)).packets!
     })
-    return compareFixture(reference, output, report)
+    const values = compareFixture(reference, output, report)
+    if (onDiagnostic) {
+      const { runtimeDiagnostic } = await run({ kind: 'runtime-probe', backend }, [], '小型ランタイム診断')
+      checkRuntimeDiagnostic(runtimeDiagnostic, backend, location.origin)
+      signal.throwIfAborted()
+      onDiagnostic(runtimeDiagnostic)
+    }
+    return values
   })
 }
 
@@ -136,7 +144,8 @@ export type ModelExecution = {
   preflight: (inputTokens: number, count: TokenCount, chunkSize?: PrefillSize, split?: SplitGraph[], embeddingLoad?: Result['embeddingLoad']) => void | Promise<void>
 }
 
-export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution, budget?: MemoryBudget, expectedPrefix?: readonly number[], chunkSize?: PrefillSize) {
+export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution, budget?: MemoryBudget, expectedPrefix?: readonly number[], chunkSize?: PrefillSize, runtimeDiagnostic?: RuntimeDiagnostic) {
+  if (!execution) checkRuntimeDiagnostic(runtimeDiagnostic, backend, location.origin)
   return withDiagnosticLock(true, async () => {
     const run = workerRunner(signal, report)
     const preparationStart = performance.now()
@@ -181,9 +190,9 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
       return budget.phase('Sequential セッション・GPU・推論', label, estimate.parts, () => {
         if (split && job.kind === 'decoder') {
           const graph = split.graph.slice(0)
-          return run({ ...job, split: { part: split.part, graph }, governor }, [...transfer, graph], label)
+          return run({ ...job, split: { part: split.part, graph }, governor, runtimeDiagnostic }, [...transfer, graph], label)
         }
-        return run({ ...job, governor }, transfer, label)
+        return run({ ...job, governor, runtimeDiagnostic }, transfer, label)
       })
 
     }
