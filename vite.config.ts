@@ -40,6 +40,23 @@ function transformersRuntime(): Plugin {
   }
 }
 
+function isolateStageWorkerEntry(): Plugin {
+  return {
+    name: 'axforge-isolate-stage-worker-entry',
+    generateBundle(_options, bundle) {
+      const entry = Object.values(bundle).find(chunk => chunk.type === 'chunk' && chunk.isEntry &&
+        chunk.facadeModuleId?.endsWith('/threeStage/stage.worker.ts'))
+      if (!entry) return
+      for (const chunk of Object.values(bundle)) {
+        if (chunk.type !== 'chunk') continue
+        if (chunk.imports.includes(entry.fileName) || chunk.dynamicImports.includes(entry.fileName)) {
+          this.error(`${chunk.fileName} imports the stage worker entry ${entry.fileName}`)
+        }
+      }
+    },
+  }
+}
+
 export default defineConfig({
   define: {
     'import.meta.env.VITE_BUILD_ID': JSON.stringify(build),
@@ -56,6 +73,6 @@ export default defineConfig({
       },
     },
   },
-  worker: { format: 'es', plugins: () => [transformersRuntime()] },
+  worker: { format: 'es', plugins: () => [transformersRuntime(), isolateStageWorkerEntry()] },
   plugins: [buildManifest(), transformersRuntime(), react(), tailwindcss()],
 })
