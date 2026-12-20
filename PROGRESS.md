@@ -1167,3 +1167,40 @@ python tools/three_stage/split_decoder.py decoder.onnx split-with-head --separat
 - 両子の配備完了後、親のビルドで公開子の ID／プロトコル、HTML・JS・WASM を照合。直前の親成果物（Run `50588244794`）が公開中の親と一致することを検査し、旧ハッシュ付きファイルを保持して親を更新した。 [親の配備と公開確認](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50619468272)
 - 公開スモーク `verify-trial`（Job `156193916416`）は合格。公開3サイトの同一ビルド ID／プロトコルと HTML・JS・WASM、iframe の順次接続、環境プローブ、小型の一体型・旧3分割・新4分割の JSPI／Asyncify 出力・状態、キャッシュ欠損時の Head 診断の失敗記録と取得なしの停止、A の予算超過拒否と小型完走、停止後の iframe 解放と試験用 OPFS ファイル保持を確認した。 [公開検査](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50619468272/job/156193916416)
 - ローカルの再実行では Worker、Sequential、iframe（同一サイトの別 origin／クロスサイト）、OPFS 復旧・復旧 UI、Node の分離・Prefill・予算・GPU の各試験の終了コードがすべて 0。Python 4件も合格。iPhone の既存キャッシュを使った正常系の Head 診断と実4Bの段階試験は未確認。
+
+## 推論基盤最適化 Phase 1-1/3
+
+修正前は Draft PR #13 の `d12d8acd6a8417fc7c5827ecfe01f56169f724c9`。作業ブランチは `feat/cross-site-iframe-inference`。実装は `d2eea33196772a6f1fee2ec2f13752357474149b`、Sequential の回帰テスト更新は `ba557e9a69c6938e732ab2d90712c06c4744af38`、iframe ログ保持の調整は `38032ea3d95de52e4f58367629676390666738f6`。
+
+### 実機報告と修正前後
+
+依頼に記載された iPhone の実機ログでは、実4Bの1トークン計算後、後続の Stage 3 で141 B の小型 ONNX セッションを作成する際に `RangeError: Out of memory` が発生した。元のログファイルは作業環境に見当たらなかった。修正前 HEAD で小型グラフの Base64 をデコードし、141 B を確認した。呼び出し順とサイズは実機報告の失敗工程と一致する。物理 RAM の残留、リーク、OOM の原因は未確認。
+
+| 対象 | 修正前 → 修正後 |
+| --- | --- |
+| 実4B A/B | iframe の `realStage` → `workerRunner` → `stage.worker` → `stageWorkerJob` → `initializeOrt`。JSPI は毎回141 B の小型モデルを実行・解放してから実モデルを作成 → ステージの環境診断で小型 ONNX と外部重みを確認し、親が接続中の全ステージで診断の識別情報を照合する。子と実行 Worker でも照合し、実行 Worker は固定の ORT モジュールを読み込み、最初の実モデルセッションで自身の WASM と WebGPU を初期化する。 |
+| 実4B C | 親の Sequential も同じ実行 Worker で JSPI の小型セッションを先行作成 → 手順4の分割前後の WebGPU 比較に独立した WASM 小型診断を加え、成功結果を画面内に保持する。実行直前に親と Worker で照合し、実モデルの初回セッションで自身の WASM を初期化する。 |
+| 診断結果の有効範囲 | Worker の成果物を照合、診断合格は主に選択中の設定で管理 → 成果物のビルド・通信プロトコル・固定モデルリビジョン・グラフ識別情報・経路に加え、ORT 版、選択バックエンド、実行 origin の一致を必須化。リロードや iframe 再接続後は再診断する。別 Worker の診断結果は互換性の確認に使用し、各実行 Worker の準備完了は自身のセッション生成で記録する。 |
+| Worker 内状態 | 初期化 Promise を保存 → 未初期化、構成中、構成済み、セッション作成中・準備完了、失敗、使用終了を区別。構成中の同一要求のみ Promise を共有し、異なる構成を拒否する。失敗を状態に保持し、同じ拒否済み Promise を再利用しない。失敗・停止・タイムアウトでは Runner が Worker を終了し、次の操作は新しい Worker で行う。 |
+| 計測 | ORT の共通セッション境界や Worker の終了要求を記録 → ORT モジュール読み込み、観測した WASM インスタンス化の試行と成功、小型ランタイム診断・比較用フィクスチャ・実モデルそれぞれのセッション生成、初期化時間、観測できる WASM 容量、失敗工程、起動元ごとのステージ Worker 生成・終了要求を個別に記録。WASM 容量は `WebAssembly.Memory` の観測値。iframe の詳細計測は Worker ごとの最新の累積値を保持し、経路や解放の履歴を残す。物理 RAM 回収は未確認。 |
+
+Qwen3.5 4B q4f16、固定リビジョン `bb072268d0912bdc5cf4f41c8c6f53a03fd68624`、既存 OPFS キャッシュと固定グラフ検証、Output Head 分離、1536 MiB と安全余裕256 MiBを維持した。既存の JSPI、Asyncify、小型 ONNX、外部重み、WebGPU の診断を維持した。対応範囲は Phase 1-1/3。
+
+実モデル実行 Worker あたりの小型セッションは JSPI が1回から0回、Asyncify は0回。実モデルセッションは両方とも1回作成する。Worker の終了後に次の Worker を起動する既存の順序を保つため、ORT モジュールの読み込みとローカル WASM 初期化は実行 Worker ごとに必要となる。
+
+### 検証記録
+
+| 検証 | 結果 |
+| --- | --- |
+| 型検査、親ビルド、可搬ステージビルド、成果物照合、`iframe-deployment.cjs` | 合格。親・子を実装コミットのビルド ID で照合。既存のチャンクサイズ警告あり。 |
+| Chromium 156 / SwiftShader `stage-worker.cjs`、`three-stage.cjs` | 合格。JSPI と Asyncify の明示診断と小型 WebGPU、旧三分割と Head 分離後の出力・状態一致を確認。小型モデルを使った実行用の初回セッションでは、小型プローブ0回、モデルセッション1回、観測 WASM 初期化1回。診断欠落とビルド・ORT 版・実行 origin・バックエンド不一致を拒否。同じ構成要求の共有、異なる構成の拒否、WASM 確保失敗を注入した Worker の再利用拒否、新規 Worker の再試行、停止時の排他解放を確認。Sequential の比較結果は `[8, 11, 14, 17]`。 |
+| Node `three-stage-core.cjs`、`iframe-memory.cjs`、`gpu-governor.cjs` | 合格。小型 WASM 分割・状態と FP16、模擬継続状態、予算・安全余裕、外部重み範囲・ACK、GPU 超過拒否と解放。 |
+| `cache-recovery.cjs`、`cache-recovery-ui.cjs` | 合格。Chromium の OPFS／Web Locks、模擬 HTTP、再開、固定キャッシュ保持、復旧 UI。 |
+| Python `unittest discover -s tools/three_stage -p 'test_*.py'` | ピン留め依存で4件合格。 |
+| 通常推論 `inference-initialization.cjs` | Chromium 156 と SwiftShader で合格。通常の初期化と小型診断セッションを確認。 |
+| 経路 A のクロスサイト iframe 小型検証 | Chromium がクロスサイトと判定した構成で合格。埋め込み OPFS が拒否された状態で File 供給、JSPI の各ステージの Blob 範囲要求と読込実績、出力・状態一致、異常要求拒否と停止後の解放、既存ファイル保持を確認。 |
+| 経路 B のローカル iframe 小型検証 | 同一サイト内の別 origin で Asyncify／JSPI とも合格。境界を分けた準備・実行、範囲と ACK、32 MiB の小型予算での出力一致、超過拒否、転送中断での一時 OPFS 削除と既存キャッシュ保持、切断後の再接続を確認。Chromium の真のクロスサイト構成では埋め込み OPFS が拒否され、B の開始を保留することを確認。 |
+
+### 未確認事項と再開位置
+
+iPhone Safari での A/B/C の実4B、端末固有の WASM 容量とピーク、物理 RAM 回収、Stage 3 の OOM 再発有無を未確認とする。公開配置での今回のスモークは未実施。実機で使った設定のビルド ID と ORT 版を確認し、既存 OPFS を保持して環境診断と小型比較を実施する。1536 MiB／256 MiB で実4Bの1トークン試験に進み、続く試験で Stage 3 の小型セッション数、実モデルセッション数、WASM 容量、失敗工程を比較する。結果は経路別に保存する。
