@@ -19,7 +19,7 @@ registerHooks({
   },
 })
 const fixture = require('../src/inference/threeStage/fixture.json')
-function run(graph, inputs, transfer = [], fetches) {
+function run(graph, inputs, transfer = [], fetches, weightData = fixture.weights) {
   // Worker is stopped after result, prior to the next stage.
   const worker = new Worker(`
     const {parentPort}=require('node:worker_threads');
@@ -42,8 +42,71 @@ function run(graph, inputs, transfer = [], fetches) {
     worker.once('error',reject)
     worker.once('message',resolve)
     worker.once('exit',code=>{if(code!==0)reject(new Error('Worker exited '+code))})
-    worker.postMessage({graph,weights:fixture.weights,inputs,fetches,resolveOrt:require.resolve('onnxruntime-web')},transfer)
+    worker.postMessage({graph,weights:weightData,inputs,fetches,resolveOrt:require.resolve('onnxruntime-web')},transfer)
   }).finally(()=>worker.terminate())
+}
+
+async function compareOutputHead() {
+  const sample = require('./head-fixture.json')
+  const { splitOutputHead } = await import('../src/inference/threeStage/outputHead.ts')
+  const { graphFields, graphIntegrity } = await import('../src/inference/threeStage/integrity.ts')
+  const { sequential } = await import('../src/inference/threeStage/sequential.ts')
+  const { float32 } = await import('../src/inference/threeStage/tensors.ts')
+  const bytes = value => Uint8Array.from(Buffer.from(value, 'base64'))
+  const full = bytes(sample.full)
+  const oldTail = bytes(sample.before[2].graph)
+  const split = await splitOutputHead(full, oldTail, sample.before[2], '/model/layers.31/')
+  const layouts = [sample.before, [...sample.before.slice(0, 2), ...split.map(({ part, graph }) =>
+    ({ ...part, graph: Buffer.from(graph).toString('base64') }))]]
+  const audit = graphIntegrity(full, layouts[1], sample.originalOutputs)
+  for (const [index, part] of layouts[1].entries()) {
+    const expected = sample.after[index]
+    for (const key of ['stage', 'node_start', 'node_count', 'inputs', 'outputs', 'external_reference_bytes',
+      'max_external_tensor_bytes', 'external_locations']) assert.deepEqual(part[key], expected[key], key)
+    const actualGraph = bytes(part.graph)
+    const expectedGraph = bytes(expected.graph)
+    for (const tag of [1, 5, 11, 12, 13]) assert.deepEqual(graphFields(actualGraph, tag), graphFields(expectedGraph, tag))
+    audit.part(actualGraph, part)
+  }
+  assert.deepEqual(audit.finish(), {nodes: 6, originalOutputs: 3})
+  const pack = values => float32(values, [1, 4])
+  const input = (state, token) => ({ x: pack([token, 2, 3, 4]),
+    kv: state?.present_kv ?? pack([0, 0, 0, 0]), linear: state?.present_linear ?? pack([1, 1, 1, 1]) })
+  const execute = (graph, feeds, transfer) => run(graph, feeds, transfer, undefined, sample.weights)
+  let states = []
+  for (let token = 1; token <= 2; token++) {
+    const reference = await execute(sample.full, input(states[0], token), [])
+    const results = [reference]
+    for (const [index, layout] of layouts.entries()) {
+      const order = []
+      const result = await sequential(layout, input(states[index + 1], token), async (step, feeds, transfer) => {
+        order.push(step.stage)
+        return execute(step.graph, feeds, transfer)
+      })
+      assert.deepEqual(order, index === 0 ? [1, 2, 3] : [1, 2, 3, 4])
+      for (const name of sample.originalOutputs) {
+        assert.equal(result[name].type, reference[name].type)
+        assert.deepEqual(result[name].dims, reference[name].dims)
+        const values = new Float32Array(result[name].buffer)
+        assert(values.every(Number.isFinite))
+        assert.deepEqual(values, new Float32Array(reference[name].buffer))
+      }
+      const argmax = packet => new Float32Array(packet.buffer).reduce((best, value, i, values) => value > values[best] ? i : best, 0)
+      assert.equal(argmax(result.logits), argmax(reference.logits))
+      results.push(result)
+    }
+    states = results
+  }
+  let committed
+  await assert.rejects(async () => {
+    committed = await sequential(layouts[1], input(undefined, 1), (step, feeds, transfer) => {
+      if (step.stage === 4) throw new DOMException('Head stopped', 'AbortError')
+      return execute(step.graph, feeds, transfer)
+    })
+  }, /Head stopped/)
+  assert.equal(committed, undefined)
+  await assert.rejects(splitOutputHead(full, oldTail, sample.before[2], '/absent/'), /分離境界/)
+  console.log('PASS: TypeScript/Python Head partition parity, two-step ORT logits/tokens/KV/Linear state, no commit on Head abort')
 }
 
 async function comparePrefill() {
@@ -84,6 +147,7 @@ async function comparePrefill() {
 }
 
 async function main() {
+  await compareOutputHead()
   await comparePrefill()
   const { sequential, halfToNumber } = await import('../src/inference/threeStage/sequential.ts')
   const { float32, transferList } = await import('../src/inference/threeStage/tensors.ts')

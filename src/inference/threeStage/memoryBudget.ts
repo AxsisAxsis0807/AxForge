@@ -1,5 +1,8 @@
 import type { Reporter } from './protocol'
 
+export const modelBudgetBytes = 1536 * 1024 * 1024
+export const modelReserveBytes = 256 * 1024 * 1024
+
 // Both pinned single-threaded ORT builds declare 256 initial 64 KiB WASM pages.
 export const initialWasmBytes = 256 * 65536
 export type MemoryParts = Record<string, number>

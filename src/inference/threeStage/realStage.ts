@@ -1,3 +1,4 @@
+import { splitPinnedHead, type SplitGraph } from './outputHead'
 import type { WorkerBudget } from './memoryBudget'
 import { checkBuildIdentity } from './buildIdentity'
 import { fixture } from './fixture'
@@ -16,12 +17,13 @@ export const embeddingWeightBytes = 367513600
 
 export const decodeBase64 = (value: string) => Uint8Array.from(atob(value), char => char.charCodeAt(0))
 
-export function graphSpec(target: number) {
+export function graphSpec(target: number, override?: SplitGraph['part']) {
   const small = fixture.stages.find(stage => stage.stage === -target)
   if (small) return { path: '', part: undefined, digest: '', names: ['weights.bin'],
     inputs: small.inputs, outputs: small.outputs, referenceBytes: atob(fixture.weights).length, small: small.graph }
 
-  const part = plan.stages.find(stage => stage.stage === target)
+  if (override && (target !== override.stage || (target !== 3 && target !== 4))) throw new Error('分離グラフのステージが不正です。')
+  const part = override ?? plan.stages.find(stage => stage.stage === target)
   if (part) return { path: plan.source_graph, part, digest: part.sha256, names: part.external_locations,
     inputs: part.inputs, outputs: part.outputs, referenceBytes: part.external_reference_bytes, small: undefined }
   if (target !== 0) throw new Error('グラフのステージ番号が不正です。')
@@ -29,11 +31,11 @@ export function graphSpec(target: number) {
     inputs: embeddingInputs, outputs: embeddingOutputs, referenceBytes: embeddingWeightBytes, small: undefined }
 }
 
-export async function checkedGraph(buffer: unknown, target: number) {
+export async function checkedGraph(buffer: unknown, target: number, override?: SplitGraph['part']) {
   if (!(buffer instanceof ArrayBuffer) || buffer.byteLength <= 0 || buffer.byteLength > maxGraphBytes) {
     throw new Error('グラフのサイズが不正です。')
   }
-  const spec = graphSpec(target)
+  const spec = graphSpec(target, override)
   const graph = new Uint8Array(buffer)
   if (await hash(graph) !== (spec.small ? await hash(decodeBase64(spec.small)) : spec.digest)) throw new Error('供給グラフの SHA-256 が一致しません。')
   return { graph, spec }
@@ -44,6 +46,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     id: number
     target: number
     graph: ArrayBuffer
+    override?: SplitGraph['part']
     weights: ReturnType<typeof weightPlan>
     offset: number
     index: number
@@ -55,6 +58,9 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
   } & ({ mode: 'direct'; files: File[] } |
     { mode: 'disk'; writer: Worker; unlock: () => void; lock: Promise<unknown> })
   let transaction: Transaction | undefined
+  let certifiedHead: StageCertification | undefined
+  let certifying = false
+  type StageCertification = Map<number, SplitGraph['part']>
 
   let cleanupInProgress: Promise<void> | undefined
   let epoch = 0
@@ -163,6 +169,23 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       return {}
     }
     const generation = epoch
+    if (request.action === 'certify-head') {
+      if (stage !== 3 || transaction || cleanupInProgress || certifying) throw new Error('Output Head の照合を開始できません。')
+      const { graph } = request
+      if (!(graph instanceof ArrayBuffer) || graph.byteLength <= 0 || graph.byteLength > maxGraphBytes) {
+        throw new Error('固定デコーダーグラフのサイズが不正です。')
+      }
+      certifying = true
+      try {
+        const { split } = await splitPinnedHead(new Uint8Array(graph))
+        signal.throwIfAborted()
+        if (generation !== epoch) throw new DOMException('Output Head の照合を中断しました。', 'AbortError')
+        certifiedHead = new Map(split.map(({ part }) => [part.stage, part]))
+        return { certified: true }
+      } finally {
+        certifying = false
+      }
+    }
     const target = request.target
     if (typeof target !== 'number') throw new Error('推論ステージが不正です。')
     if (request.action === 'prepare') {
@@ -178,17 +201,19 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       report('分割グラフ準備完了', { completed: true, milliseconds: performance.now() - started, bytes: graph.byteLength, target })
       return { graph: graph.buffer, bytes: weights.bytes }
     }
-    if ((Math.abs(target) || 1) !== stage) throw new Error('実行側 iframe のステージ不一致。')
+    if ((target === 4 ? 3 : Math.abs(target) || 1) !== stage) throw new Error('実行側 iframe のステージ不一致。')
     if (request.action === 'begin') {
       await cleanupInProgress
-      if (transaction || generation !== epoch) throw new Error('実行側 iframe は処理中です。')
-      const { graph, spec } = await checkedGraph(request.graph, target)
+      if (transaction || certifying || generation !== epoch) throw new Error('実行側 iframe は処理中です。')
+      const override = request.splitHead === true ? certifiedHead?.get(target) : undefined
+      if ((request.splitHead === true || target === 4) && !override) throw new Error('実行側で分離グラフを検証してください。')
+      const { graph, spec } = await checkedGraph(request.graph, target, override)
       const weights = weightPlan(graph, spec.names)
       signal.throwIfAborted()
       if (generation !== epoch) throw new DOMException('外部重み供給を停止しました。', 'AbortError')
       if (request.action === 'begin' && request.blobWeights !== undefined) {
         const files = checkBlobWeights(request.blobWeights, plan.revision, spec.names, weights.ranges, !!spec.small)
-        transaction = { mode: 'direct', target, id: request.runId, graph: graph.buffer, weights, files,
+        transaction = { mode: 'direct', target, id: request.runId, graph: graph.buffer, override, weights, files,
           offset: 0, index: 0, sealed: true, writeMilliseconds: 0, ioBusy: false, abort: new AbortController() }
         return { bytes: weights.bytes, route: 'A', revision: plan.revision, target }
       }
@@ -206,7 +231,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         if (!await Promise.race([ready, lock.then(() => false)])) throw new Error('一時重み領域は別の実行で使用中です。')
         signal.throwIfAborted()
         if (generation !== epoch) throw new DOMException('外部重み供給を停止しました。', 'AbortError')
-        const active = transaction = { mode: 'disk', target, id: request.runId, graph: graph.buffer, weights, writer, offset: 0, index: 0,
+        const active = transaction = { mode: 'disk', target, id: request.runId, graph: graph.buffer, override, weights, writer, offset: 0, index: 0,
           sealed: false, writeMilliseconds: 0, ioBusy: false, unlock, lock, abort: new AbortController() }
         await io(active, { kind: 'identity' })
         report('一時保存 Worker 成果物照合完了', { completed: true })
@@ -258,7 +283,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       if (request.backend !== 'Asyncify' && request.backend !== 'JSPI') throw new Error('WASM ランタイムが不正です。')
       const { backend } = request
       if (active.mode === 'direct' && backend !== 'JSPI') throw new Error('Blob 直接供給には JSPI が必要です。')
-      const spec = graphSpec(target)
+      const spec = graphSpec(target, active.override)
       const inputs = checkedPackets(request.packets, spec.inputs)
       report('ステージ状態受領・実行側', { completed: true,
         messageDeliveryMilliseconds: typeof request.sentAt === 'number'
@@ -273,7 +298,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         ? { kind: 'fixture', backend, inputs, graph: spec.small, weights: fixture.weights }
         : target === 0
         ? { kind: 'embedding', backend, inputs }
-        : { kind: 'decoder', stage: target, backend, inputs, contextTokens: contextTokens as number, discardFinalState: request.discardFinalState === true }
+        : { kind: 'decoder', stage: target, backend, inputs, split: active.override ? { part: active.override, graph: active.graph } : undefined, contextTokens: contextTokens as number, discardFinalState: request.discardFinalState === true }
       const governor = request.governor as WorkerBudget | undefined
       if (!governor || ![governor.limit, governor.reserve, governor.hostBytes].every(Number.isSafeInteger) ||
           governor.limit < 1 || governor.reserve < 0 || governor.hostBytes < 0 || governor.reserve + governor.hostBytes >= governor.limit) {
@@ -295,5 +320,5 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
     }
   }
 
-  return { execute, cleanup: cancel, active: () => !!transaction || !!cleanupInProgress }
+  return { execute, cleanup: cancel, active: () => !!transaction || !!cleanupInProgress || certifying }
 }

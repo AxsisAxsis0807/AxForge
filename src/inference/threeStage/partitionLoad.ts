@@ -4,6 +4,7 @@ import { initialWasmBytes, memoryBytes, type MemoryBudget } from './memoryBudget
 import type { Backend, TokenCount } from './protocol'
 import { plan, type TensorSpec } from './recipe'
 import { elementTypes } from './tensors'
+import type { SplitGraph } from './outputHead'
 import { chunkLimit } from './weightRanges'
 
 export function stageMemory(backend: Backend, size: {
@@ -46,28 +47,41 @@ export function modelSequence(target: number, inputs: import('./tensors').Packet
   throw new Error('推論入力の系列長を特定できません。')
 }
 
-export function preflightModel(budget: MemoryBudget, tokens: number, count: TokenCount, backend: Backend = 'Asyncify', chunkSize?: PrefillSize) {
+export function* modelEstimates(tokens: number, count: TokenCount, backend: Backend, chunkSize?: PrefillSize,
+  split?: SplitGraph[], embeddingLoad?: { logicalBytes: number; largestRead: number; graphBytes: number }) {
   checkDiagnosticContext(tokens, count)
-  const pastSpecs = plan.stages.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_')))
-  budget.check('初期推論状態の確保', tensorBytes(pastSpecs, 1, 1), '親ページ')
+  const parts = split ? [...plan.stages.slice(0, 2), ...split.map(value => value.part)] : plan.stages
+  const splitBytes = split?.reduce((size, value) => size + value.graph.byteLength, 0) ?? 0
+  const pastSpecs = parts.flatMap(stage => stage.inputs.filter(spec => spec.name.startsWith('past_')))
+  yield { phase: '初期推論状態の確保', target: undefined, sequence: 1, total: 1,
+    memory: { initialState: tensorBytes(pastSpecs, 1, 1), splitGraphs: splitBytes } }
   for (const { sequence, total } of inferenceWindows(tokens, count, chunkSize)) {
     // Previous state can coexist with the next state from already completed stages.
     const previousState = tensorBytes(pastSpecs, sequence, total)
-    const boundarySpecs = new Map(plan.stages.flatMap(stage => stage.inputs
+    const boundarySpecs = new Map(parts.flatMap(stage => stage.inputs
       .filter(input => !input.name.startsWith('past_')).map(input => [input.name, input] as const)))
     const boundaryBytes = tensorBytes([...boundarySpecs.values()], sequence, total)
     let completedState = 0
-    for (const target of [0, 1, 2, 3]) {
-      const spec = graphSpec(target)
+    for (const target of [0, ...parts.map(part => part.stage)]) {
+      const override = split?.find(value => value.part.stage === target)?.part
+      const spec = graphSpec(target, override)
       const feeds = tensorBytes(spec.inputs.filter(input => !input.name.startsWith('past_')), sequence, total)
       const outputs = tensorBytes(spec.outputs, sequence, total)
-      budget.check('推論工程の事前見積もり',
-        stageMemory(backend, { retained: previousState + completedState + boundaryBytes,
-          feeds, clones: feeds, outputs, graph: maxGraphBytes,
-          weights: spec.referenceBytes, largest: spec.part?.max_external_tensor_bytes ?? spec.referenceBytes }).parts,
-        '親ページ・実行側 Worker', target)
+      const embedding = target === 0 ? embeddingLoad : undefined
+      const memory = stageMemory(backend, { retained: previousState + completedState + boundaryBytes + splitBytes,
+        feeds, clones: feeds, outputs, graph: embedding?.graphBytes ?? override?.graph_bytes ?? maxGraphBytes,
+        weights: embedding?.logicalBytes ?? spec.referenceBytes,
+        largest: embedding?.largestRead ?? spec.part?.max_external_tensor_bytes ?? spec.referenceBytes }).parts
+      yield { phase: '推論工程の事前見積もり', target, sequence, total, memory }
       completedState += tensorBytes(spec.outputs.filter(output => output.name.startsWith('present')), sequence, total)
     }
+  }
+}
+
+export function preflightModel(budget: MemoryBudget, tokens: number, count: TokenCount, backend: Backend = 'Asyncify',
+  chunkSize?: PrefillSize, split?: SplitGraph[], embeddingLoad?: Parameters<typeof modelEstimates>[5]) {
+  for (const estimate of modelEstimates(tokens, count, backend, chunkSize, split, embeddingLoad)) {
+    budget.check(estimate.phase, estimate.memory, '親ページ・実行側 Worker', estimate.target)
   }
 }
 

@@ -25,8 +25,9 @@ export type WeightRoute = 'A' | 'B'
 // Lives inside one real inference trial under the existing model-cache lock.
 export type WeightReferences = { manifest?: Manifest; files: Map<string, File> }
 
-export type StageCommand = { action: 'prepare'; target: number; graph: ArrayBuffer } |
-  { action: 'begin'; target: number; graph: ArrayBuffer; blobWeights?: BlobWeights } |
+export type StageCommand = { action: 'certify-head'; graph: ArrayBuffer } |
+  { action: 'prepare'; target: number; graph: ArrayBuffer } |
+  { action: 'begin'; target: number; graph: ArrayBuffer; splitHead?: boolean; blobWeights?: BlobWeights } |
   { action: 'chunk'; target: number; name: string; offset: number; buffer: ArrayBuffer } |
   { action: 'seal'; target: number } |
   { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; governor: WorkerBudget; contextTokens?: number; discardFinalState?: boolean } |
@@ -38,11 +39,12 @@ export async function runStagedJob(
   budget: MemoryBudget, signal: AbortSignal, report: Reporter, route: WeightRoute = 'B', references?: WeightReferences, pipeline?: PipelineCache,
 ): Promise<Result> {
   const target = job.kind === 'embedding' ? 0 : job.kind === 'decoder' ? job.stage : -job.stage
-  const stage = Math.abs(target) || 1
+  const stage = target === 4 ? 3 : Math.abs(target) || 1
+  const split = job.kind === 'decoder' ? job.split : undefined
   const executionOrigin = origins[stage - 1]
   const preparation = (origins.findIndex(origin => compareSites(new URL(origin), new URL(executionOrigin)) === 'distinct') + 1) ||
     origins.findIndex(origin => origin !== executionOrigin) + 1
-  const spec = graphSpec(target)
+  const spec = graphSpec(target, split?.part)
   const feeds = bufferBytes(transferList(job.inputs))
   const clones = feeds - bufferBytes(transfer)
   const baseBytes = retained + feeds
@@ -59,8 +61,14 @@ export async function runStagedJob(
   if (route === 'A' && job.backend !== 'JSPI') throw new Error('経路 A には JSPI が必要です。')
   try {
     const key = pipeline && pipelineKey(plan.revision, spec.digest, job.backend, route, target)
-    const weights = await budget.phase('グラフ準備と転送', origins[preparation - 1], baseBytes + graphReserve, async () => {
+    const preparationOrigin = split ? '親ページ' : origins[preparation - 1]
+    const weights = await budget.phase('グラフ準備と転送', preparationOrigin, baseBytes + graphReserve, async () => {
       const started = performance.now()
+      if (split) {
+        const graph = (await checkedGraph(split.graph, target, split.part)).graph
+        prepared = graph.buffer.slice(0)
+        return weightPlan(graph, spec.names)
+      }
       const hit = key && pipeline?.read(key)
       if (hit) {
         report('Pipeline Cache ヒット', { stage, target, graphBytes: hit.graph.byteLength,
@@ -85,15 +93,17 @@ export async function runStagedJob(
       return result.weights
     }, stage)
     if (!prepared) throw new Error('準備済みグラフがありません。')
-    const sequence = job.kind === 'fixture' ? 1 : modelSequence(target, job.inputs)
+    const sequence = job.kind === 'fixture' ? 1 : (job.kind === 'decoder' ? job.sequenceTokens : undefined) ?? modelSequence(target, job.inputs)
     const total = job.kind === 'decoder' ? job.contextTokens ?? sequence : sequence
     const outputs = tensorBytes(spec.outputs, sequence, total)
+    const logicalWeightBytes = weights.initializerRanges.reduce((sum, range) => sum + range.length, 0)
+    const weightBytes = target === 0 ? logicalWeightBytes : Math.max(logicalWeightBytes, spec.referenceBytes)
     // The JSPI stream has an additional 1 MiB scratch in the pinned runtime.
     report('ステージ予算内訳', { context: origins[stage - 1], stage, graphBytes: prepared.byteLength,
       feedBytes: feeds, retainedBytes: retained, estimatedOutputBytes: outputs, maxTensorReadBytes: weights.largestRead,
-      route, stagedDiskBytes: route === 'B' ? weights.bytes : 0, estimatedWeightPayloadBytes: Math.max(weights.bytes, spec.referenceBytes) })
+      route, stagedDiskBytes: route === 'B' ? weights.bytes : 0, estimatedWeightPayloadBytes: weightBytes })
     const estimate = stageMemory(job.backend, { retained, feeds, clones, outputs, graph: prepared.byteLength,
-      weights: Math.max(weights.bytes, spec.referenceBytes), largest: Math.max(weights.largestRead, spec.part?.max_external_tensor_bytes ?? 0) })
+      weights: weightBytes, largest: Math.max(weights.largestRead, spec.part?.max_external_tensor_bytes ?? 0) })
     const governor = { hostBytes: estimate.hostBytes, limit: budget.limit, reserve: budget.reserve }
     budget.check('セッション・GPU・推論', estimate.parts, origins[stage - 1], stage)
     let sample: File | undefined
@@ -136,7 +146,7 @@ export async function runStagedJob(
         prepared = undefined
         begun = true
         const started = performance.now()
-        const ready = await command(stage, id, { action: 'begin', target, graph, blobWeights }, [graph])
+        const ready = await command(stage, id, { action: 'begin', target, graph, splitHead: !!split, blobWeights }, [graph])
         if (ready.bytes !== weights.bytes || ready.route !== 'A' || ready.target !== target || ready.revision !== plan.revision) throw new Error('Blob 供給の受信確認が不正です。')
         files.clear()
         report('親 OPFS File の構造化クローン受信確認', { route, stage, target, milliseconds: performance.now() - started,
@@ -151,7 +161,7 @@ export async function runStagedJob(
         const graph = prepared!
         prepared = undefined
         begun = true
-        const ready = await command(stage, id, { action: 'begin', target, graph }, [graph])
+        const ready = await command(stage, id, { action: 'begin', target, graph, splitHead: !!split }, [graph])
         if (ready.bytes !== weights.bytes) throw new Error('実行側の外部重み範囲が一致しません。')
         report('外部重み転送設定', { context: origins[stage - 1], stage, chunkSize, totalBytes: weights.bytes })
         let readBytes = 0

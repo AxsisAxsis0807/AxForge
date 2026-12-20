@@ -1,11 +1,12 @@
 import type { TokenCount } from './protocol'
-import { bufferBytes, type MemoryBudget, type WorkerBudget } from './memoryBudget'
-import { modelSequence, preflightModel, stageMemory, tensorBytes } from './partitionLoad'
+import { bufferBytes, memoryBytes, MemoryBudget, modelBudgetBytes, modelReserveBytes, type WorkerBudget } from './memoryBudget'
+import { modelEstimates, modelSequence, preflightModel, stageMemory, tensorBytes } from './partitionLoad'
 import { checkedModelTensors } from './integrity'
 import { graphSpec, maxGraphBytes } from './realStage'
 import { fixture, compareFixture, fixtureInputs } from './fixture'
 import { workerRunner } from './workerRunner'
 import { checkDiagnosticContext, inferenceWindows, type PrefillSize } from './prefill'
+import type { SplitGraph } from './outputHead'
 import { plan } from './recipe'
 import { sequential, halfToNumber, type StageRun } from './sequential'
 import { getPacket, type Backend, type Job, type Reporter, type Result } from './protocol'
@@ -55,14 +56,45 @@ export async function verifyCachedGraphs(signal: AbortSignal, report: Reporter) 
   })
 }
 
-export async function verifyIframeCache(signal: AbortSignal, report: Reporter) {
+export async function verifyIframeCache(signal: AbortSignal, report: Reporter, splitHead = false) {
   return withDiagnosticLock(true, async () => {
     const start = performance.now()
-    const result = await workerRunner(signal, report)({ kind: 'verify', exactRanges: true, strict: true }, [], '固定キャッシュ')
-    if (result.hashes?.length !== 3 || result.stageBytes?.length !== 4) throw new Error('固定キャッシュの範囲検証が未完了です。')
+    const result = await workerRunner(signal, report)({ kind: 'verify', exactRanges: true, strict: true, splitHead }, [], '固定キャッシュ')
+    if (result.hashes?.length !== 3 || result.stageBytes?.length !== (splitHead ? 5 : 4)) throw new Error('固定キャッシュの範囲検証が未完了です。')
     report('固定キャッシュ・外部重み範囲確認', { completed: true, milliseconds: performance.now() - start,
       revision: plan.revision, stageBytes: result.stageBytes })
+    if (splitHead && !result.split) throw new Error('Output Head の分離検証が未完了です。')
     return result.stageBytes
+  })
+}
+
+export async function diagnoseOutputHead(signal: AbortSignal, report: Reporter, budget: MemoryBudget) {
+  return withDiagnosticLock(true, async () => {
+    budget.check('Output Head グラフ解析', 8 * maxGraphBytes, '親 Worker')
+    const result = await workerRunner(signal, report)({ kind: 'verify', exactRanges: true, splitHead: true }, [], 'Output Head 診断')
+    if (!result.split || !result.embeddingLoad) throw new Error('Output Head の分離診断が未完了です。')
+    const comparison = []
+    for (const backend of ['Asyncify', 'JSPI'] as const) {
+      for (const [tokens, count, chunk] of [[128, 16, undefined], [128, 16, 64]] as const) {
+        for (const [layout, split] of [['分離前', undefined], ['分離後', result.split]] as const) {
+          const peak = new Map<number, { target: number; sequence: number; total: number; parts: Record<string, number>; managedBytes: number }>()
+          for (const estimate of modelEstimates(tokens, count, backend, chunk, split, result.embeddingLoad)) {
+            if (estimate.target === undefined) continue
+            const managedBytes = memoryBytes(estimate.memory)
+            if (managedBytes <= (peak.get(estimate.target)?.managedBytes ?? -1)) continue
+            peak.set(estimate.target, { target: estimate.target, sequence: estimate.sequence, total: estimate.total,
+              parts: estimate.memory, managedBytes })
+          }
+          for (const estimate of peak.values()) {
+            const remainingBytes = budget.available(estimate.managedBytes)
+            const row = { ...estimate, backend, layout, chunk, remainingBytes, withinBudget: remainingBytes >= 0 }
+            comparison.push(row)
+            report('Output Head メモリ診断', row)
+          }
+        }
+      }
+    }
+    return { comparison, withinBudget: comparison.filter(row => row.layout === '分離後').every(row => row.withinBudget) }
   })
 }
 
@@ -101,42 +133,57 @@ function nextState(outputs: Packets, total: number) {
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }>
 export type ModelExecution = {
   run: (job: ModelJob, transfer: ArrayBuffer[], retainedBytes: number) => Promise<Result>
-  preflight: (inputTokens: number, count: TokenCount, chunkSize?: PrefillSize) => void
+  preflight: (inputTokens: number, count: TokenCount, chunkSize?: PrefillSize, split?: SplitGraph[], embeddingLoad?: Result['embeddingLoad']) => void | Promise<void>
 }
 
 export async function generateDiagnostic(prompt: string, count: TokenCount, backend: Backend, signal: AbortSignal, report: Reporter, execution?: ModelExecution, budget?: MemoryBudget, expectedPrefix?: readonly number[], chunkSize?: PrefillSize) {
   return withDiagnosticLock(true, async () => {
     const run = workerRunner(signal, report)
     const preparationStart = performance.now()
-    budget?.check('固定キャッシュ検証', { graphAndDigestCopies: 4 * maxGraphBytes }, '親 Worker')
-    const checked = await run({ kind: 'verify', exactRanges: true, strict: true }, [], '固定キャッシュ')
-    if (checked.hashes?.length !== 3) throw new Error('分割グラフを検証できませんでした。')
+    budget = new MemoryBudget(Math.min(budget?.limit ?? modelBudgetBytes, modelBudgetBytes), report,
+      Math.max(budget?.reserve ?? modelReserveBytes, modelReserveBytes))
+    budget.check('固定キャッシュ検証', { graphAndDigestCopies: 8 * maxGraphBytes }, '親 Worker')
+    const checked = await run({ kind: 'verify', exactRanges: true, strict: true, splitHead: true }, [], '固定キャッシュ')
+    if (checked.hashes?.length !== 3 || checked.split?.length !== 2) throw new Error('分割グラフを検証できませんでした。')
     const governor: WorkerBudget | undefined = budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: 0 }
     const tokenized = await run({ kind: 'tokenize', prompt, governor }, [], 'トークナイザー')
     if (!tokenized.ids?.length) throw new Error('入力トークンを生成できませんでした。')
     checkDiagnosticContext(tokenized.ids.length, count)
     report('入力トークン計測', { inputTokens: tokenized.ids.length, requestedOutputTokens: count })
     report('モデル準備完了', { completed: true, milliseconds: performance.now() - preparationStart })
-    execution?.preflight(tokenized.ids.length, count, chunkSize)
-    if (budget && !execution) preflightModel(budget, tokenized.ids.length, count, backend, chunkSize)
+    await execution?.preflight(tokenized.ids.length, count, chunkSize, checked.split, checked.embeddingLoad)
+    if (budget && !execution) preflightModel(budget, tokenized.ids.length, count, backend, chunkSize, checked.split, checked.embeddingLoad)
+    const graphBytes = checked.split.reduce((sum, value) => sum + value.graph.byteLength, 0)
     const runModel = (job: ModelJob, transfer: ArrayBuffer[], label: string, retained: number) => {
+      retained += graphBytes
       if (execution) return execution.run(job, transfer, retained)
-      if (!budget) return run(job, transfer, label)
-      const spec = graphSpec(job.kind === 'embedding' ? 0 : job.stage)
-      const sequence = modelSequence(job.kind === 'embedding' ? 0 : job.stage, job.inputs)
+      const split = job.kind === 'decoder' ? job.split : undefined
+      if (!budget) throw new Error('モデルのメモリ予算がありません。')
+      const target = job.kind === 'embedding' ? 0 : job.stage
+      const spec = graphSpec(target, split?.part)
+      const sequence = (job.kind === 'decoder' ? job.sequenceTokens : undefined) ?? modelSequence(target, job.inputs)
       const feeds = bufferBytes(transferList(job.inputs))
+      const embedding = target === 0 ? checked.embeddingLoad : undefined
       const estimate = stageMemory(backend, { retained, feeds, clones: feeds - bufferBytes(transfer),
-        graph: maxGraphBytes, weights: spec.referenceBytes, largest: spec.part?.max_external_tensor_bytes ?? spec.referenceBytes,
+        graph: embedding?.graphBytes ?? split?.part.graph_bytes ?? maxGraphBytes, weights: embedding?.logicalBytes ?? spec.referenceBytes,
+        largest: embedding?.largestRead ?? spec.part?.max_external_tensor_bytes ?? spec.referenceBytes,
         outputs: tensorBytes(spec.outputs, sequence, job.kind === 'decoder' ? job.contextTokens ?? sequence : sequence) })
-      return budget.phase('Sequential セッション・GPU・推論', label, estimate.parts, () =>
-        run({ ...job, governor: { limit: budget.limit, reserve: budget.reserve, hostBytes: estimate.hostBytes } }, transfer, label))
+      const governor = { limit: budget.limit, reserve: budget.reserve, hostBytes: estimate.hostBytes }
+      return budget.phase('Sequential セッション・GPU・推論', label, estimate.parts, () => {
+        if (split && job.kind === 'decoder') {
+          const graph = split.graph.slice(0)
+          return run({ ...job, split: { part: split.part, graph }, governor }, [...transfer, graph], label)
+        }
+        return run({ ...job, governor }, transfer, label)
+      })
+
     }
     const { generated, started } = await generateTokens(tokenized.ids, count, backend, signal, (phase, values) => {
       if (phase === '実 4B トークン計算完了' && values?.token === 1) {
         report('初回トークン TTFT', { completed: true, milliseconds: performance.now() - preparationStart })
       }
       report(phase, values)
-    }, runModel, expectedPrefix, chunkSize)
+    }, runModel, expectedPrefix, chunkSize, checked.split)
     const decoded = await run({ kind: 'decode', ids: generated, governor }, [], 'デコード')
     return { ids: generated, text: decoded.text ?? '', milliseconds: performance.now() - started }
   })
@@ -145,8 +192,9 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
 type TokenStageRunner = (job: ModelJob, transfer: ArrayBuffer[], label: string, retainedBytes: number) => Promise<Result>
 
 export async function generateTokens(initialIds: number[], count: TokenCount, backend: Backend, signal: AbortSignal,
-  report: Reporter, runModel: TokenStageRunner, expectedPrefix?: readonly number[], chunkSize?: PrefillSize) {
-  const vocabSize = plan.stages.at(-1)!.outputs.find(spec => spec.name === 'logits')!.shape.at(-1)
+  report: Reporter, runModel: TokenStageRunner, expectedPrefix?: readonly number[], chunkSize?: PrefillSize, split?: SplitGraph[]) {
+  const parts = split ? [...plan.stages.slice(0, 2), ...split.map(value => value.part)] : plan.stages
+  const vocabSize = parts.at(-1)!.outputs.find(spec => spec.name === 'logits')!.shape.at(-1)
   if (typeof vocabSize !== 'number' || initialIds.some(id => !Number.isSafeInteger(id) || id < 0 || id >= vocabSize)) {
     throw new Error('入力トークン ID が固定モデルの語彙範囲外です。')
   }
@@ -175,11 +223,12 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     // sequential consumes the map and transfers each buffer after its last use.
     state = undefined
     const final = window.emitsToken && token === count
-    const output = await sequential(plan.stages, initial, async (part, inputs, transfer, retainedBytes) => {
+    const output = await sequential(parts, initial, async (part, inputs, transfer, retainedBytes) => {
       signal.throwIfAborted()
       checkedModelTensors(inputs, part.inputs, length, past + length)
       const result = await runModel({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: final,
-        contextTokens: past + length }, transfer, `${label} · Stage ${part.stage}`, retainedBytes)
+        contextTokens: past + length, sequenceTokens: length, split: split?.find(value => value.part.stage === part.stage) },
+        transfer, `${label} · ${part.stage === 4 ? 'Output Head' : 'Stage ' + part.stage}`, retainedBytes)
       const outputs = part.outputs.filter(spec => !final || !spec.name.startsWith('present'))
       checkedModelTensors(result.packets!, outputs, length, total, true)
       report('推論境界 Tensor 照合完了', { completed: true, token: step + 1, stage: part.stage,

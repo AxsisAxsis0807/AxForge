@@ -6,16 +6,29 @@ const names = new TextDecoder('utf-8', { fatal: true })
 const equalBytes = (left: Uint8Array, right: Uint8Array | undefined) =>
   left.byteLength === right?.byteLength && left.every((byte, index) => byte === right[index])
 
-function graphFields(model: Uint8Array, tag: number) {
+export function graphFields(model: Uint8Array, tag: number) {
   const graphs = [...fields(model)].filter(field => field.id === 7 && field.bytes)
   if (graphs.length !== 1) throw new Error('ONNX のグラフ構造が不正です。')
   return [...fields(graphs[0].bytes!)].flatMap(field => field.id === tag && field.bytes ? [field.bytes] : [])
 }
 
-function messageField(message: Uint8Array, tag: number) {
+export function messageField(message: Uint8Array, tag: number) {
   const field = [...fields(message)].find(field => field.id === tag)?.bytes
   if (!field) throw new Error('ONNX に必要な型または名前がありません。')
   return field
+}
+
+export function tensorDescriptor(value: Uint8Array): TensorSpec {
+  const name = names.decode(messageField(value, 1))
+  const type = messageField(messageField(value, 2), 1)
+  const elem_type = [...fields(type)].find(field => field.id === 1)?.number
+  if (!elem_type) throw new Error('ONNX dtype が不正です: ' + name)
+  const shape = [...fields(messageField(type, 2))].map(dimension => {
+    if (dimension.id !== 1 || !dimension.bytes) throw new Error('ONNX shape が不正です。')
+    const declared = [...fields(dimension.bytes)].find(field => field.id === 1 || field.id === 2)
+    return declared?.id === 2 ? names.decode(declared.bytes) : declared?.number ?? null
+  })
+  return { name, elem_type, shape }
 }
 
 function checkBoundary(model: Uint8Array, tag: number, specs: TensorSpec[]) {
@@ -23,14 +36,7 @@ function checkBoundary(model: Uint8Array, tag: number, specs: TensorSpec[]) {
   if (values.length !== specs.length) throw new Error('分割グラフの境界 Tensor 数が不一致です。')
   for (const [index, value] of values.entries()) {
     const spec = specs[index]
-    const name = names.decode(messageField(value, 1))
-    const type = messageField(messageField(value, 2), 1)
-    const elem = [...fields(type)].find(field => field.id === 1)?.number
-    const shape = [...fields(messageField(type, 2))].map(dimension => {
-      if (dimension.id !== 1 || !dimension.bytes) throw new Error('ONNX shape が不正です。')
-      const declared = [...fields(dimension.bytes)].find(field => field.id === 1 || field.id === 2)
-      return declared?.id === 2 ? names.decode(declared.bytes) : declared?.number ?? null
-    })
+    const { name, elem_type: elem, shape } = tensorDescriptor(value)
     if (name !== spec.name || elem !== spec.elem_type || shape.length !== spec.shape.length ||
         shape.some((axis, i) => axis !== spec.shape[i])) throw new Error('固定境界 Tensor が不一致です: ' + spec.name)
   }

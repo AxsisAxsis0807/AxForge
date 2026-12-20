@@ -3,6 +3,7 @@ import { diagnosticInputLimit } from './prefill'
 import type * as Ort from 'onnxruntime-web/webgpu'
 import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions, inventoryCacheFiles } from '../storage'
 import { openDirectWeights, openStagedWeights } from './stagedWeights'
+import { splitPinnedHead } from './outputHead'
 import { graphIntegrity } from './integrity'
 import { ResourceScope } from './resourceScope'
 import { initialWasmBytes, MemoryBudget } from './memoryBudget'
@@ -172,12 +173,13 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     report('固定キャッシュ検証開始')
     await verifyManifest(saved, (path, checked, total) => report('キャッシュ検査', { path, checked, total }))
     report('固定キャッシュ検証完了', { completed: true, milliseconds: performance.now() - verifyStarted,
-      files: Object.keys(saved.files).length, officialDigestsRequired: !!job.strict })
+      files: Object.keys(saved.files).length, officialDigestsRequired: !!job.strict,
+      filesWithoutOfficialDigest: Object.keys(saved.files).filter(path => !Object.hasOwn(saved.digests ?? {}, path)) })
     const source = await graphFile(plan.source_graph, 2 * 1024 * 1024)
     const hashes: string[] = []
     const stageBytes: number[] = []
     const decoderRanges: WeightRange[] = []
-    function checkRanges(graph: Uint8Array, names: string[]) {
+    function checkRanges(graph: Uint8Array, names: string[], stage: number) {
       const { ranges, bytes, initializerRanges, largestRead } = weightPlan(graph, names)
       for (const range of ranges) {
         const size = saved.files['onnx/' + range.name]
@@ -186,8 +188,8 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
       const logicalBytes = initializerRanges.reduce((sum, range) => sum + range.length, 0)
       report('固定グラフの重み範囲分析', { graphBytes: graph.byteLength, uniqueBytes: bytes, logicalBytes,
         duplicateBytesWithinGraph: logicalBytes - bytes, largestWeightReadBytes: largestRead,
-        stage: stageBytes.length === 3 ? 0 : stageBytes.length + 1, completed: true })
-      return { bytes, ranges }
+        stage, completed: true })
+      return { bytes, ranges, logicalBytes, largestRead, graphBytes: graph.byteLength }
     }
     const integrity = job.strict ? graphIntegrity(source, plan.stages, plan.original_outputs) : undefined
     for (const stage of plan.stages) {
@@ -195,7 +197,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
       integrity?.part(graph, stage)
       hashes.push(stage.sha256)
       if (job.exactRanges) {
-        const checked = checkRanges(graph, stage.external_locations)
+        const checked = checkRanges(graph, stage.external_locations, stage.stage)
         stageBytes.push(checked.bytes)
         decoderRanges.push(...checked.ranges)
       }
@@ -204,11 +206,14 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     if (integrity) report('固定グラフ構造照合完了', { ...integrity.finish(), completed: true })
     const embed = await graphFile(embedding.graph, 2 * 1024 * 1024)
     if (await hash(embed) !== embedding.hash) throw new Error('埋め込みグラフの SHA-256 が一致しません。')
+    let embeddingLoad: Result['embeddingLoad']
     if (job.exactRanges) {
       const uniqueDecoderBytes = uniqueWeightBytes(decoderRanges)
       report('分割間の重み範囲分析', { uniqueDecoderBytes,
         duplicateBytesAcrossStages: stageBytes.reduce((sum, bytes) => sum + bytes, 0) - uniqueDecoderBytes, completed: true })
-      stageBytes.unshift(checkRanges(embed, [embedding.weight.split('/').at(-1)!]).bytes)
+      const estimate = checkRanges(embed, [embedding.weight.split('/').at(-1)!], 0)
+      stageBytes.unshift(estimate.bytes)
+      embeddingLoad = { logicalBytes: estimate.logicalBytes, largestRead: estimate.largestRead, graphBytes: estimate.graphBytes }
     }
     // Max referenced offset + length, from the pinned source graphs.
     const required: Record<string, number> = {
@@ -224,12 +229,31 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     const missing = pinnedCacheFiles.filter(path => !Object.hasOwn(saved.files, path))
     if (missing.length) throw new Error('固定リビジョンのキャッシュが不完全です: ' + missing.join(', '))
     report('外部重み範囲検証完了', { revision: saved.revision, files: Object.keys(required).length })
-    return { hashes, stageBytes: job.exactRanges ? stageBytes : undefined }
+    let split: Result['split']
+    let splitStageBytes: number[] | undefined
+    if (job.splitHead) {
+      try {
+        const result = await splitPinnedHead(source)
+        split = result.split
+        splitStageBytes = [...stageBytes]
+        for (const { graph, part } of split) {
+          if (graph.byteLength > 2 * 1024 * 1024) throw new Error('分離グラフがサイズ上限を超えました。')
+          splitStageBytes[part.stage] = checkRanges(new Uint8Array(graph), part.external_locations, part.stage).bytes
+        }
+        report('Output Head 構造照合完了', { completed: true, ...result.checked, cut: split[1].part.node_start,
+          boundary: split[1].part.inputs, stage3Bytes: split[0].part.external_reference_bytes,
+          headBytes: split[1].part.external_reference_bytes, beforeStage3Bytes: plan.stages[2].external_reference_bytes })
+      } catch (error) {
+        report('Output Head 分離失敗', { error: String(error) })
+        throw error
+      }
+    }
+    return { hashes, split, embeddingLoad, stageBytes: job.exactRanges ? splitStageBytes ?? stageBytes : undefined }
   }
   const isFixture = job.kind === 'fixture'
   const prepared = job.prepared
-  const stage = job.kind === 'decoder' ? plan.stages.find(s => s.stage === job.stage) : undefined
-  if (job.kind === 'decoder' && !stage) throw new Error('分割番号が不正です。')
+  const stage = job.kind === 'decoder' ? job.split?.part ?? plan.stages.find(s => s.stage === job.stage) : undefined
+  if (job.kind === 'decoder' && stage?.stage !== job.stage) throw new Error('分割番号が不正です。')
   let graph: Uint8Array<ArrayBuffer>
   let paths: string[] = []
   report('Worker 起動確認', { completed: true })
@@ -242,6 +266,10 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     const expected = isFixture ? await hash(decode64(job.graph)) : stage?.sha256 ?? embedding.hash
     if (await hash(graph) !== expected) throw new Error('準備済みグラフの SHA-256 が一致しません。')
     paths = isFixture ? ['weights.bin'] : stage?.external_locations ?? [embedding.weight.split('/').at(-1)!]
+  } else if (job.kind === 'decoder' && job.split) {
+    graph = new Uint8Array(job.split.graph)
+    if (await hash(graph) !== stage!.sha256) throw new Error('分離グラフの SHA-256 が一致しません。')
+    paths = stage!.external_locations.map(path => 'onnx/' + path)
   } else if (job.kind === 'fixture') {
     graph = decode64(job.graph)
   } else if (job.kind === 'embedding') {
@@ -371,6 +399,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     if (weights) await resources.release(weights)
     weights = undefined
     if (prepared) prepared.graph = new ArrayBuffer(0)
+    if (job.kind === 'decoder' && job.split) job.split.graph = new ArrayBuffer(0)
     graph = new Uint8Array(0)
     report('Memory Sweeper · グラフ・外部重み読み込み参照を解放')
     if (session.inputNames.length !== Object.keys(job.inputs).length ||
@@ -380,6 +409,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
       const tensor = ortTensor(ort.Tensor, job.inputs[name])
       resources.own(tensor, '入力 Tensor', () => tensor.dispose())
       feeds[name] = tensor
+      delete job.inputs[name]
     }
     report('推論開始')
     const inferenceStarted = performance.now()
@@ -412,6 +442,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     } finally {
       try {
         const released = await resources.close()
+        for (const name of Object.keys(feeds)) delete feeds[name]
         const failures = released.filter(item => item.outcome === 'failed')
         report('Memory Sweeper · 解放処理結果', { completed: failures.length === 0, released, releasedCount: released.length - failures.length, failureCount: failures.length,
           physicalRelease: '未確認', milliseconds: performance.now() - releaseStarted })

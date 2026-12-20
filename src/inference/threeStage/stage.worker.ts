@@ -14,7 +14,7 @@ worker.onmessage = async ({ data }: MessageEvent<Request>) => {
   const report: Reporter = (phase, values) => worker.postMessage({ id, event: { phase, values, at: Date.now() } } satisfies WorkerMessage)
   try {
     const result = await run(job, report)
-    worker.postMessage({ id, result } satisfies WorkerMessage, result.packets ? transferList(result.packets) : [])
+    worker.postMessage({ id, result } satisfies WorkerMessage, [...(result.packets ? transferList(result.packets) : []), ...(result.split?.map(value => value.graph) ?? [])])
   } catch (error) {
     worker.postMessage({ id, error: String(error) } satisfies WorkerMessage)
   }

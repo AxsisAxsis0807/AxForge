@@ -1108,3 +1108,32 @@ iPhone Safari の修正効果、実4B出力、物理 RAM 削減、プロセス�
 ```sh
 python tools/three_stage/split_decoder.py decoder.onnx split-with-head --separate-output-head
 ```
+
+# AxForge 低メモリ推論最適化 第2回／全3回
+
+開始 `ce2bbe3705d8283368808afed889aa25fc0596f4`。Draft PR #13 の先頭を確認。第1回の Python 分離ツールと既存のキャッシュ、Worker、予算、状態転送の実装を照合した。
+
+## 実装と安全条件
+
+- 親ページの OPFS から固定 ONNX のグラフを読み、SHA-256 を既存レシピと照合する。Stage 3 の最終層直後の logits 専用区間を Output Head とし、元のノード列、境界の dtype・shape、初期化子のバイト列、全モデル出力、重み参照範囲を検査する。最大外部初期化子が Head に移ったことも確認する。境界の型情報が得られない場合や構造が異なる場合は理由を記録して中断する。元のキャッシュには書き込まない。外部重みの整合性確認では既存の公式ハッシュがあるファイルを読み取る。
+- 推論は Embedding → Stage 1 → Stage 2 → Stage 3 → Output Head。A/B は Stage 3 の既存 iframe を Head でも再利用する。実行側も元の固定グラフから分離結果を導き、照合したダイジェストのグラフだけを受理する。C は固定キャッシュを読み取り専用で使う。認証後の A/B は既存の File 参照または一時 OPFS の経路を使う。新規 iframe・サイトは不要。
+- 各工程の Worker はスコープ内で Tensor、外部重みハンドル、ORT セッション、GPUDevice を解放し、親は Worker 終了要求と、A/B では一時保存・参照の解放応答を待つ。使用済み入力の参照を解除し、後続工程が読む中間テンソルと KV／Linear State を保持する。Head の完了と出力の検証後に状態を確定する。中断・失敗では未確定状態を返さない。Chunked Prefill も各窓で同じ順序を使う。物理メモリの回収は未計測。
+- 実4B の予算には1536 MiBの上限と256 MiBの安全余裕を適用する。外部初期化子参照量と重複を除いた読取り範囲を分けて計算し、同時に存在する重み、最大初期化子の2倍のスクラッチ、WASM、CPU テンソル、グラフ、コピーを見積もる。従来の JSPI 用1 MiBと Asyncify の見積もりを維持。事前見積もりには親の連続状態と境界テンソルの保守的な保持量を含める。実行時は最後の使用箇所、移譲、受信クローンの別を扱い、工程ごとの Worker と転送スクラッチを全工程にわたって加算しない。
+- 固定 ORT Web のソースで `preferredOutputLocation`、`Tensor.fromGpuBuffer` と I/O Binding の呼び出しを確認。同一 Worker・同一 GPUDevice で GPU 入力や出力を使い続ける場合に候補となる。今回は各工程終了後にデバイスを破棄し、次工程は別 Worker で起動する。CPU バッファを移譲し、GPUBuffer の共有や複数セッションの同時保持は導入していない。 [ORT WebGPU I/O Binding](https://onnxruntime.ai/docs/tutorials/web/ep-webgpu.html#io-binding)
+
+## 比較と実機診断
+
+推論検証 → 三段階推論実験 → **Output Head 分離とメモリ予算を確認**。親ページのキャッシュ上で GPU セッションを開始せずに確認できる。コピー用診断にも境界、構造照合、分離前後の参照重み、重複除外後の容量、最大初期化子、JSPI／Asyncify・一括／64分割の工程別ピークと予算残量が残る。キャッシュの欠損時は失敗理由を保存する。
+
+| 対象 | 分離前 | 分離後 |
+| --- | --- | --- |
+| 固定モデル Stage 3 | 外部参照883,930,112 B、最大初期化子317,849,600 B。重み・スクラッチ・初期 WASM の小計は Asyncify 1465.23 MiB、JSPI 1466.23 MiB | 実モデルのキャッシュをこの環境で確認できないため未計測 |
+| Python／TypeScript 共通の小型モデル | Stage 3 の外部参照144 B、最大初期化子128 B | Stage 3 は16 B／最大16 B、Head は128 B／最大128 B |
+
+## 検証と残範囲
+
+- TypeScript と Python で生成した小型モデルの分割について、ノード、初期化子、入力・出力の Protobuf、境界メタデータ、外部参照長を照合した。固定版 ORT Web WASM の一体型・旧3分割・新4分割で、2ステップの logits、argmax、模擬 KV／Linear State の dtype・shape・値が同じ。NaN・Infinity を検査し、Head 中断時に結果が確定しないことを確認した。既存の一括／64／128／256 Prefill 比較、Python 4件、予算・GPU・状態継続の Node 回帰を実施した。
+- Chromium 156／SwiftShader の JSPI・Asyncify で、小型モデルの一体型・旧3分割・新4分割の結果が一致し、次の Worker 起動前に ORT セッションの解放と Worker 終了要求を確認した。キャッシュ欠損時はモデル取得・推論なしで失敗ログを保存し、iframe 実行側では未照合グラフと改変元グラフをセッション作成前に拒否した。
+- 既存 Chromium 回帰は A のクロスサイト File／JSPI、B の一時 OPFS／Asyncify・JSPI、C の Sequential、Worker 二重実行防止、iframe 通信、予算超過拒否、停止・解放、キャッシュ保持・範囲再開・復旧 UI に合格。実機固有の経路は未検証。
+- TypeScript、親子 Production Build、同一ビルド識別子と子の相対資産パス照合に合格。既存の Vite バンドルサイズ警告あり。
+- 再開は実機で診断操作を実行し、ログに分離境界と各工程の残り予算が揃うことを確認するところから。固定実4B ONNX の分離成立、実4B の1280 MiB以内、分離前後の実重み出力比較、iPhone Safari、物理 RAM、実4B の A/B/C での一連の実行は未確認。現時点は実モデルを合格扱いしない。

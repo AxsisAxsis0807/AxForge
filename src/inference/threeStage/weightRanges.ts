@@ -2,7 +2,7 @@ export type WeightRange = { name: string; offset: number; length: number; packed
 export const chunkLimit = 1024 * 1024
 export const scratchDirectory = 'axforge-iframe-stage-temporary-v1'
 
-type Field = { id: number; number?: number; bytes?: Uint8Array }
+type Field = { raw: Uint8Array; id: number; number?: number; bytes?: Uint8Array }
 export function* fields(bytes: Uint8Array): Generator<Field> {
   let cursor = 0
   function varint() {
@@ -15,12 +15,14 @@ export function* fields(bytes: Uint8Array): Generator<Field> {
     throw new Error('ONNX protobuf の整数が不正です。')
   }
   while (cursor < bytes.length) {
+    const start = cursor
     const tag = varint()
     const id = Math.floor(tag / 8)
     const wire = tag % 8
     if (!Number.isSafeInteger(tag) || id < 1) throw new Error('ONNX protobuf のタグが不正です。')
     if (wire === 0) {
-      yield { id, number: varint() }
+      const number = varint()
+      yield { id, number, raw: bytes.subarray(start, cursor) }
       continue
     }
     const length = wire === 2 ? varint() : wire === 1 ? 8 : wire === 5 ? 4 : -1
@@ -28,13 +30,13 @@ export function* fields(bytes: Uint8Array): Generator<Field> {
       throw new Error('ONNX protobuf の範囲が不正です。')
     }
     const end = cursor + length
-    yield { id, bytes: wire === 2 ? bytes.subarray(cursor, end) : undefined }
+    yield { id, bytes: wire === 2 ? bytes.subarray(cursor, end) : undefined, raw: bytes.subarray(start, end) }
     cursor = end
   }
 }
 
 // The pinned recipes have flat graphs. Reject unsupported external-weight containers.
-export function weightPlan(graph: Uint8Array, names: readonly string[]) {
+export function weightPlan(graph: Uint8Array, names: readonly string[], allowUnused = false) {
   const decoder = new TextDecoder('utf-8', { fatal: true })
   const ranges: WeightRange[] = []
   function tensor(bytes: Uint8Array) {
@@ -81,7 +83,7 @@ export function weightPlan(graph: Uint8Array, names: readonly string[]) {
       }
     }
   }
-  if (!found || !ranges.length || names.some(name => !ranges.some(range => range.name === name))) {
+  if (!found || (!allowUnused && (!ranges.length || names.some(name => !ranges.some(range => range.name === name))))) {
     throw new Error('ONNX 外部重みの参照が不足しています。')
   }
 
@@ -95,7 +97,7 @@ export function weightPlan(graph: Uint8Array, names: readonly string[]) {
       merged.push({ ...range, packedOffset: previous ? previous.packedOffset + previous.length : 0 })
     }
   }
-  return { ranges: merged, initializerRanges: ranges, bytes: merged.at(-1)!.packedOffset + merged.at(-1)!.length,
+  return { ranges: merged, initializerRanges: ranges, bytes: merged.length ? merged.at(-1)!.packedOffset + merged.at(-1)!.length : 0,
     largestRead }
 }
 

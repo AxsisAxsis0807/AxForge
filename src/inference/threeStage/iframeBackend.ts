@@ -1,3 +1,5 @@
+import { cachedFile } from '../storage'
+import { plan } from './recipe'
 import { PipelineCache } from './pipelineCache'
 import { maxGraphBytes } from './realStage'
 import { lifecyclePolicy, type LifecycleProfile } from './lifecycle'
@@ -7,9 +9,10 @@ import { checkTrialPrefix, checkTrialStart, deploymentSites } from './trial'
 import { preflightModel } from './partitionLoad'
 import type { TokenCount } from './protocol'
 import { generateDiagnostic, runFixture, verifyIframeCache, withDiagnosticLock } from './controller'
+import type { SplitGraph } from './outputHead'
+import { MemoryBudgetExceeded, MemoryBudget, modelBudgetBytes, modelReserveBytes } from './memoryBudget'
 import { checkedPackets, iframeVersion, isEnvelope, stageIds, stageUrl, type ReplyKind, type RequestKind, type StageId } from './iframeProtocol'
 import { runStagedJob, type StageCommand, type WeightReferences, type WeightRoute } from './stagedInference'
-import { MemoryBudgetExceeded, MemoryBudget } from './memoryBudget'
 import type { Backend, Reporter } from './protocol'
 import type { Step } from './sequential'
 import type { Packets } from './tensors'
@@ -198,7 +201,7 @@ class IframeStage {
   }
 
   async command(runId: number, fields: StageCommand, transfer: ArrayBuffer[], report: Reporter) {
-    const timed = fields.action === 'prepare' || fields.action === 'infer'
+    const timed = fields.action === 'prepare' || fields.action === 'infer' || fields.action === 'certify-head'
     const started = performance.now()
     if (timed || fields.action === 'begin') this.update({ state: '実行中' })
     try {
@@ -373,10 +376,10 @@ export class CrossSiteIframeBackend {
     const operation = this.operation = new AbortController()
     this.state = 'running'
     try {
-      const bytes = await verifyIframeCache(operation.signal, report)
+      const bytes = await verifyIframeCache(operation.signal, report, true)
       if (route === 'A') { this.cacheCheck = route; return }
       for (const [index, { quota, usage }] of environments.entries()) {
-        const required = index === 0 ? Math.max(bytes[0], bytes[1]) : bytes[index + 1]
+        const required = index === 0 ? Math.max(bytes[0], bytes[1]) : index === 2 ? Math.max(bytes[3], bytes[4]) : bytes[2]
         const available = typeof quota === 'number' && typeof usage === 'number' ? quota - usage : undefined
         report('一時 OPFS 容量見積もり', { completed: true, stage: index + 1, context: this.stages[index]?.origin,
           requiredBytes: required, availableBytes: available, estimated: true })
@@ -423,7 +426,8 @@ export class CrossSiteIframeBackend {
       // workerRunner reports this synchronously before creating the Worker.
       if (phase.endsWith('Worker 起動要求')) requireCheckpoint?.()
     }
-    const budget = new MemoryBudget(limit, reportBudget, reserve)
+    const budget = prompt === undefined ? new MemoryBudget(limit, reportBudget, reserve) :
+      new MemoryBudget(Math.min(limit, modelBudgetBytes), reportBudget, Math.max(reserve, modelReserveBytes))
     let executionBudget = budget
     let pipeline: PipelineCache | undefined
     const operation = this.operation = new AbortController()
@@ -444,6 +448,17 @@ export class CrossSiteIframeBackend {
       }
     }
     const references: WeightReferences | undefined = prompt !== undefined && policy.reuseWeightReferences ? { files: new Map() } : undefined
+    const certifyHead = async (split?: SplitGraph[]) => {
+      if (!split) throw new Error('Output Head の分離検証が未完了です。')
+      const retained = split.reduce((bytes, value) => bytes + value.graph.byteLength, 0)
+      await executionBudget.phase('実行側 Output Head 構造照合', clients[2].origin, retained + 8 * maxGraphBytes, async () => {
+        const file = await cachedFile(plan.revision, plan.source_graph)
+        if (!file || file.size <= 0 || file.size > maxGraphBytes) throw new Error('固定デコーダーグラフがありません。')
+        const source = await file.arrayBuffer()
+        const reply = await command(3, ++this.runId, { action: 'certify-head', graph: source }, [source])
+        if (reply.certified !== true) throw new Error('実行側の Output Head 構造照合を確認できません。')
+      }, 3)
+    }
     const dispatch = async (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) => {
       const retainGraph = job.kind === 'decoder' || (job.kind === 'embedding' && profile === 'Performance')
       try {
@@ -462,24 +477,25 @@ export class CrossSiteIframeBackend {
         return result
       }
       const result = await generateDiagnostic(prompt, count, runtime, operation.signal, reportGeneration, {
-        preflight: (inputTokens, requested, size) => {
+        preflight: (inputTokens, requested, size, split, embeddingLoad) => {
           if (size !== undefined && inputTokens <= size) throw new Error('分割比較にはチャンクサイズを超える入力トークンが必要です。')
           const capacity = profile === 'Performance' ? 4 * maxGraphBytes :
             profile === 'Balanced' ? 3 * maxGraphBytes : 0
           if (capacity && this.failedReuseSettings !== settings && budget.available(capacity) > 0) {
-            const candidate = new MemoryBudget(limit, reportBudget, reserve + capacity)
+            const candidate = new MemoryBudget(budget.limit, reportBudget, budget.reserve + capacity)
             try {
-              preflightModel(candidate, inputTokens, requested, runtime, size)
+              preflightModel(candidate, inputTokens, requested, runtime, size, split, embeddingLoad)
               executionBudget = candidate
               pipeline = new PipelineCache(capacity)
               report('Pipeline Cache 予算確保', { profile, capacity, physicalMemory: '未計測' })
-              return
+              return certifyHead(split)
             } catch (error) {
               if (!(error instanceof MemoryBudgetExceeded)) throw error
             }
           }
           if (capacity) report('Pipeline Cache 保留', { profile, reason: this.failedReuseSettings === settings ? '前回の実行失敗' : '予算不足' })
-          preflightModel(budget, inputTokens, requested, runtime, size)
+          preflightModel(budget, inputTokens, requested, runtime, size, split, embeddingLoad)
+          return certifyHead(split)
         },
         run: dispatch,
       }, budget, comparison, chunkSize)
