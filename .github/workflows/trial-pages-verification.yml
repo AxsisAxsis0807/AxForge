@@ -21,7 +21,7 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
-      - run: GITHUB_SHA=30da302d7b0b1e0b339464b1e82ba5587e924f8c npm run build -- --base=/AxForge/
+      - run: GITHUB_SHA=8ff076b1bcc020fde6e45d9dd02380c8e985b18a npm run build -- --base=/AxForge/
       - run: node tools/iframe/pages-targets.mjs --live
       - run: |
           npm install --no-save --package-lock=false playwright
