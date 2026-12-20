@@ -1030,3 +1030,48 @@ Actions の2つの URL 変数から3枠を事前入力し、未設定時は手�
 - 親は同じアプリ識別子で、ドラフト試験版の既存ワークフローから配備成功。親を更新する前に両子の公開 URL と識別子、HTML・JS・WASM を検査した。配備後の公開検証は GitHub Actions で、3サイトの識別子と HTML・JS・WASM MIME の一致を確認した。Cloud の直接確認はネットワークの CONNECT 403 のため Actions を使用。 [親の配備](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50486702202) · [公開検証](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50486806871)
 - 通常推論の初期化回帰も Chromium で合格。公開ビルドの iPhone 再試験、実4B、物理 RAM、プロセス分離は未計測。再開時は [公開親ページ](https://axsisaxsis0807.github.io/AxForge/) を iPhone 16e Safari の前面で再読込し、同じ A／JSPI、1536 MiB、安全余裕256 MiB、Ultra Low Memory で事前準備を実行する。停止した場合は、ステージ・最後の工程・経過時間・識別子を含む診断ログを保存する。事前準備が通過した場合に手順15の1トークンを実行する。
 - 公開 Chromium スモークは合格。公開親が両子を cross-site として読み込み、ready 受信後に次の iframe を作る順序を診断ログで確認した。小型の出力は `8, 11, 14, 17`。PR #13 はドラフト・未マージを維持し、この検証記録だけを公開ビルドの後続コミットに保存する。
+
+## PR #13 · Safari の Stage Worker 識別応答重複
+
+調査基点 `dd92a88e6a5bfe74d9d20afa936da734b68d4baf`。修正と回帰検査は `8ff076b1bcc020fde6e45d9dd02380c8e985b18a`。対象は生成物、Worker の起動・通信、小型モデルの経路と既存回帰、配備可否。iPhone 16e の報告では Stage 1〜3 が接続し、環境検査も完了した後、JSPI と Asyncify の検査が各ステージで識別応答重複により停止した。実4Bには未到達。 [Draft PR #13](https://github.com/AxsisAxsis0807/AxForge/pull/13)
+
+### 原因の確認範囲
+
+- 修正前の親 Production Build では `stage.worker-dsu-e30d.js` が `ortRuntime-CCiWkIBr.js` を動的 import し、後者が Worker の起動ファイルを静的 import した。トークナイザー側の `engine-Z4dWk_QZ.js` にも同じ逆参照があった。ソースでは共有モジュールを参照していたが、Rolldown が共有コードの一部を起動チャンクに配置したため、生成物で循環が成立した。JSPI と Asyncify は両方ともその `ortRuntime` を通る。通常の環境検査はそこを通らない。
+- WebKit の修正コミットによると、影響を受ける実装では起動時にソースを内部キーで登録する。その後、スクリプトURLを import すると同じレコードを取得できず、起動ファイルを再評価する。公式の最小再現は Worker と相互に import する補助モジュールを使い、評価回数とエクスポートの同一性を確認する。指定の Bugzilla、DEV の記事、Rolldown 参照ページは Cloud から HTTP CONNECT 403。WebKit 公式の修正と再現ソース、Rolldown の公式ソースと固定依存の型定義を確認した。 [WebKit 324459 の修正と再現](https://github.com/WebKit/WebKit/commit/47b1bf884eb5adb28e9f3316c4930f5367bac470) · [Rolldown 公式ソース](https://github.com/rolldown/rolldown/blob/main/packages/rolldown/src/options/output-options.ts)
+- 修正前の起動ファイルはトップレベルで `started = false`、`onmessage` 登録、`postMessage({ identity: buildIdentity })` を実行する。再評価なら同じ Worker 内で状態とハンドラーが再初期化され、識別応答が再送される。ジョブ結果と進捗は `{ id, result }`、`{ id, event }`、失敗は `{ id, error }` で送る。これらを `workerRunner.ts` が識別応答と誤認する経路は静的に確認できなかった。Chromium 156 の修正前ビルドで同じランタイム検査を実行すると識別応答は各1回。AxForge の生成物が WebKit の既知条件を満たしたことは確認済み。iPhone 上の実際の再評価と推論処理の二重実行は未観測。
+
+### 修正前後
+
+- `stage.worker.ts` の修正前は、`const result = await run(job, report)` が同じファイル内の推論処理を呼び出し、その中で `await import('../ortRuntime')` を実行していた。修正後は、最初に `const { buildIdentity, run, transferList } = await import('./stageWorkerJob')` で処理を読み込む。起動側で1回だけハンドラーを登録して識別応答を送り、最初のリクエストで `started` を立てる。出力の移譲とエラー応答も起動側で処理する。
+- `stageWorkerJob.ts` に推論と検査を移した。識別子の生成と Tensor の移譲リストは従来の共通関数を使う。静的な識別情報の import を起動側に残した試作では、共有の `identityData.json` が起動チャンクに残った。採用版は起動ファイルの実行時依存を単一の動的 import に限定した。親子それぞれで起動ファイルから到達可能な10ファイルの静的・動的 import と再エクスポートを検査し、起動元への逆参照がないことを確認した。ランタイムの分割設定や依存は変更していない。
+- `vite.config.ts` の Worker ビルドに、生成チャンクが起動ファイルを参照すると失敗する検査を追加した。`tests/stage-worker.cjs` は実 Worker にリクエストを2件送り、識別応答が1回で最初のリクエストだけが完了することを各ランタイムで確認する。別の試験 Worker から重複応答と異なるビルドIDを送信し、既存 `workerRunner` の拒否と、不一致時にジョブが送信されないことを確認する。
+
+### 検査結果
+
+| 対象 | 結果 |
+| --- | --- |
+| TypeScript、親子 Production Build、相対アセット、配備用識別情報 | 合格。既存のバンドルサイズ警告あり。 [修正コミットの成果物 Actions](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50587725618) |
+| `tests/stage-worker.cjs` | Chromium 156.0.8078.79。JSPI・Asyncify の小型 ONNX、識別応答の一意性、2件目の処理防止、重複応答の拒否、ビルド不一致時の送信拒否に合格。 |
+| `tests/iframe-inference.cjs` | Chromium／SwiftShader。同一サイトの別 origin とクロスサイトの両試験に合格。3ステージの順次接続、A の File／JSPI、B の一時 OPFS／Asyncify・JSPI、出力 `8, 11, 14, 17` と状態の一致、メタデータ拒否、予算超過停止、タイムアウト、中断時の解放、既存キャッシュ保持、チェックポイント復元を確認。 |
+| `tests/three-stage.cjs`、`tests/three-stage-core.cjs`、`tests/iframe-memory.cjs`、`tests/gpu-governor.cjs` | 合格。C の Sequential Worker、出力・状態、予算、解放、JSPI 障害後の独立 Asyncify Worker、経路切替と模擬 GPU 異常を確認。 |
+| `tests/cache-recovery.cjs`、`tests/cache-recovery-ui.cjs`、`tests/iframe-deployment.cjs`、Python の分割グラフ2件 | 合格。Chromium の実 OPFS／Web Locks と試験用データで復旧を検査。固定モデルは再ダウンロードせず、利用者の既存キャッシュは操作していない。 |
+| `tests/inference-initialization.cjs` 既定モード | 合格。Chromium で通常推論初期化と診断の既存回帰を確認。 |
+| デスクトップ WebKit | Playwright の配布先が HTTP 403。実行できなかった。 |
+| `tests/inference-initialization.cjs` SwiftShader 追加モード | 初回は ONNX の意図的な故障注入で `onnx-incompatible` が記録されず失敗。修正前ビルドの全体試験、該当ケースだけの修正前後比較、失敗時に診断内容を出力する修正後の全体再実行はいずれも合格。初回失敗の条件は未特定。製品コード・既存試験の変更による回避はしていない。 |
+
+動的 import だけの最小再現でも、Worker が依存モジュールを読み、その依存が起動ファイルを import する構成を Chromium で実行した。識別応答は1件、評価回数は1、エクスポートの同一性は `true`。
+
+### Pages 配備
+
+配備済みビルドIDは3サイトとも `8ff076b1bcc020fde6e45d9dd02380c8e985b18a`。子2サイトには同じ配備コミット `83f218942aa5d625da2890e037655c46d3cf1c30` を適用し、旧ハッシュ付き資産を保持した。子2件の Pages 配備成功後に親の既存試験用ワークフローを起動し、公開された両子の識別情報、HTML、JS、WASM 配信を照合してから親を更新した。 [子A](https://github.com/axforge-prep/axforge-stage/actions/runs/50588174406) · [子B](https://github.com/axforge-runtime/axforge-stage/actions/runs/50588174670) · [親](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50588244794)
+
+公開 Chromium スモークも合格。3サイトの識別情報と HTML／JS／WASM を公開 URL から照合し、クロスサイトの子2サイト、各 ready 後の次ステージ接続、小型出力 `8, 11, 14, 17` を確認した。Cloud からの直接 HTTP は403のため、公開検証は Actions 上で実施した。 [公開スモーク](https://github.com/AxsisAxsis0807/AxForge/actions/runs/50588332211)
+
+### iPhone 16e の再開位置
+
+1. Safari の通常タブを前面に置いて公開親ページを再読み込みする。既存サイトデータを保持する。推論検証 → 三段階推論実験 → Cross-Site Iframe Backend を開き、接続ログで3ステージと上記ビルドIDを照合する。 [公開親ページ](https://axsisaxsis0807.github.io/AxForge/)
+2. `9a. iframe 実行環境を確認` で各 Stage の JSPI、Asyncify と識別照合を記録する。失敗した場合は先に進まず `12. iframe 診断ログをコピー` を使用する。iOS／Safari の版、ステージ番号、最後に到達した工程、時刻、エラー全文を保存する。
+3. 環境検査を通過したら `10. iframe 小型三分割テスト`、続けて事前の設定と同じ A／JSPI、1536 MiB、安全余裕256 MiB、Ultra Low Memory で `14. 小型重み供給・分散初期化テスト` を実行する。既存キャッシュと全前提が確認できた場合に限り、手順15の固定短文・1トークンへ進む。キャッシュ不足で止まった場合は不足を記録する。
+
+iPhone Safari の修正効果、実4B出力、物理 RAM 削減、プロセス分離は引き続き未確認。PR #13 は Draft・未マージを維持する。
