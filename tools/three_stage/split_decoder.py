@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 import onnx
@@ -57,21 +58,22 @@ def external_range(tensor):
     return {"name": tensor.name, "location": name, "offset": offset, "length": length}
 
 
-def split_graph(original: ModelProto, cuts: tuple[int, int]):
-    """Partition a flat, topologically sorted ONNX graph into three exact node slices."""
+def split_graph(original: ModelProto, cuts: tuple[int, ...]):
+    """Partition a flat, topologically sorted ONNX graph into exact node slices."""
     graph = original.graph
     require(not graph.sparse_initializer and not graph.quantization_annotation
             and not original.training_info, "Unsupported graph annotations, sparse weights or training graph")
     require(not any(a.type in (AttributeProto.GRAPH, AttributeProto.GRAPHS)
                     for n in graph.node for a in n.attribute), "Nested graphs are not supported")
-    require(0 < cuts[0] < cuts[1] < len(graph.node), "Invalid cut positions")
+    bounds = (0, *cuts, len(graph.node))
+    require(all(start < end for start, end in zip(bounds, bounds[1:])), "Invalid cut positions")
     initializers = {t.name: t for t in graph.initializer}
     inputs = {i.name: i for i in graph.input}
     outputs = {o.name: o for o in graph.output}
     require(len(initializers) == len(graph.initializer) and len(inputs) == len(graph.input)
             and len(outputs) == len(graph.output), "Duplicate names")
     require(not (inputs.keys() & initializers.keys()), "Overridable initializers are not supported")
-    ranges = tuple(zip((0, *cuts), (*cuts, len(graph.node))))
+    ranges = tuple(zip(bounds, bounds[1:]))
     producer = {}
     consumers = {}
     for stage, (start, end) in enumerate(ranges, 1):
@@ -145,7 +147,91 @@ def split_graph(original: ModelProto, cuts: tuple[int, int]):
     return parts, manifests
 
 
-def build(source: Path, destination: Path):
+def output_head_cut(graph, last_layer_prefix, logits="logits"):
+    """Locate a logits-only suffix after the final transformer layer."""
+    layer_indices = [i for i, node in enumerate(graph.node) if node.name.startswith(last_layer_prefix)]
+    require(bool(layer_indices), "Final transformer layer not found")
+    cut = layer_indices[-1] + 1
+    head = graph.node[cut:]
+    require(bool(head), "Output Head is empty")
+    produced = {name for node in head for name in node.output if name}
+    require(({value.name for value in graph.output} & produced) == {logits},
+            "Output Head must produce logits and no state outputs")
+    needed = {logits}
+    for node in reversed(head):
+        require(bool(needed.intersection(node.output)), f"Non-logits node in Output Head: {node.name}")
+        needed.update(name for name in node.input if name)
+    return cut
+
+
+def unique_external_bytes(refs):
+    total = 0
+    ends = {}
+    for ref in sorted(refs, key=lambda ref: (ref["location"], ref["offset"])):
+        location, start = ref["location"], ref["offset"]
+        end = start + ref["length"]
+        previous_end = ends.get(location, 0)
+        total += max(0, end - max(start, previous_end))
+        ends[location] = max(previous_end, end)
+    return total
+
+
+def weight_summary(part, stage):
+    refs = [ref for tensor in part.graph.initializer if (ref := external_range(tensor))]
+    # Mirrors stageMemory's weight, initializer scratch, and provider scratch terms.
+    # Keep reference bytes in the estimate even when file ranges overlap.
+    subtotal = stage["external_reference_bytes"] + 2 * stage["max_external_tensor_bytes"]
+    return {
+        "unique_external_bytes": unique_external_bytes(refs),
+        "largest_external_tensors": sorted(refs, key=lambda ref: ref["length"], reverse=True)[:3],
+        "weight_and_scratch_bytes": {"Asyncify": subtotal, "JSPI": subtotal + 1024 * 1024},
+    }
+
+
+def decoder_preflight(stages, sequence, total):
+    """Decoder-only estimate using the conservative partitionLoad.ts terms."""
+    dimensions = {
+        "batch_size": 1, "sequence_length": sequence, "total_token_count": sequence,
+        "total_sequence_length": total, "past_sequence_length": total - sequence,
+        "num_logits_to_keep": 1,
+    }
+    widths = {1: 4, 6: 4, 7: 8, 9: 1, 10: 2}
+    def tensor_bytes(spec):
+        size = widths[spec["elem_type"]]
+        for axis in spec["shape"]:
+            dimension = axis if isinstance(axis, int) else dimensions.get(axis)
+            require(dimension is not None and dimension >= 0, f"Unknown budget dimension: {spec['name']}")
+            size *= dimension
+        return size
+
+    inputs = {spec["name"]: spec for stage in stages for spec in stage["inputs"]}
+    retained = sum(map(tensor_bytes, inputs.values()))
+    estimates = []
+    for stage in stages:
+        feeds = sum(tensor_bytes(spec) for spec in stage["inputs"] if not spec["name"].startswith("past_"))
+        outputs = sum(map(tensor_bytes, stage["outputs"]))
+        fixed = retained + 2 * feeds + 2 * outputs + 2 * (2 * 1024**2) + 16 * 1024**2
+        managed = {backend: fixed + size for backend, size in stage["weight_and_scratch_bytes"].items()}
+        estimates.append({"stage": stage["stage"], "managed_bytes": managed,
+                          "within_budget": {backend: size <= (1536 - 256) * 1024**2
+                                            for backend, size in managed.items()}})
+        retained += sum(tensor_bytes(spec) for spec in stage["outputs"] if spec["name"].startswith("present"))
+    return estimates
+
+
+def compare_structure(original, parts):
+    require([encoded(node) for p in parts for node in p.graph.node]
+            == [encoded(node) for node in original.graph.node], "Ordered node payloads changed")
+    original_outputs = {value.name: encoded(value) for value in original.graph.output}
+    outputs = {value.name: encoded(value) for p in parts for value in p.graph.output
+               if value.name in original_outputs}
+    require(outputs == original_outputs, "Original output descriptors changed")
+    require(all([encoded(opset) for opset in p.opset_import] ==
+                [encoded(opset) for opset in original.opset_import] for p in parts),
+            "Opset imports changed")
+
+
+def build(source: Path, destination: Path, *, separate_output_head=False):
     data = source.read_bytes()
     require(digest(data) == GRAPH_SHA256, "Source graph SHA-256 mismatch; refusing to split")
     require(not destination.exists(), "Output directory already exists; refusing to overwrite")
@@ -153,19 +239,50 @@ def build(source: Path, destination: Path):
     require(len(original.graph.node) == 2472, "Unexpected pinned graph node count")
     for cut, layer in zip(CUTS, (12, 24)):
         require(original.graph.node[cut].name.startswith(f"/model/layers.{layer}/"), "Unexpected layer boundary")
-    parts, stages = split_graph(original, CUTS)
+    cuts, layers = CUTS, LAYERS
+    if separate_output_head:
+        cut = output_head_cut(original.graph, "/model/layers.31/")
+        require(cut > CUTS[-1], "Output Head cut overlaps earlier stages")
+        cuts = (*CUTS, cut)
+        layers = (*LAYERS, ())
+    parts, stages = split_graph(original, cuts)
+    compare_structure(original, parts)
     manifest = {"schema": 1, "model": MODEL_ID, "revision": REVISION,
                 "source_graph": SOURCE_GRAPH, "source_sha256": GRAPH_SHA256,
                 "original_outputs": [o.name for o in original.graph.output], "stages": stages}
+    if separate_output_head:
+        previous, previous_stages = split_graph(original, CUTS)
+        for graphs, specs in ((previous, previous_stages), (parts, stages)):
+            for part, stage in zip(graphs, specs):
+                stage.update(weight_summary(part, stage))
+        largest = previous_stages[-1]["largest_external_tensors"][0]
+        require(any(ref == largest for tensor in parts[-1].graph.initializer
+                    if (ref := external_range(tensor)))
+                and all(tensor.name != largest["name"] for tensor in parts[-2].graph.initializer),
+                "Stage 3 still retains its largest external initializer or the head does not consume it")
+        manifest["output_head_analysis"] = {
+            "cut": cut,
+            "boundary": stages[-1]["inputs"],
+            "head_operators": dict(sorted(Counter(
+                f"{node.domain or 'ai.onnx'}::{node.op_type}" for node in parts[-1].graph.node
+            ).items())),
+            "before_stage_3": previous_stages[-1],
+            "decoder_preflight": [
+                {"sequence": sequence, "total": total,
+                 "before": decoder_preflight(previous_stages, sequence, total),
+                 "after": decoder_preflight(stages, sequence, total)}
+                for sequence, total in ((128, 128), (64, 128), (1, 143))
+            ],
+        }
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".split-", dir=destination.parent) as scratch:
         out = Path(scratch) / "graphs"
         out.mkdir()
-        for part, stage, layers in zip(parts, stages, LAYERS):
-            filename = f"decoder-stage-{stage['stage']}.onnx"
+        for part, stage, layer_range in zip(parts, stages, layers):
+            filename = (f"decoder-stage-{stage['stage']}.onnx" if layer_range else "output-head.onnx")
             blob = encoded(part)
             (out / filename).write_bytes(blob)
-            stage.update({"file": filename, "sha256": digest(blob), "graph_bytes": len(blob), "layers": list(layers)})
+            stage.update({"file": filename, "sha256": digest(blob), "graph_bytes": len(blob), "layers": list(layer_range)})
         (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         require(not destination.exists(), "Output directory appeared during build; refusing to overwrite")
         out.rename(destination)
@@ -176,7 +293,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("decoder", type=Path, help="Pinned .onnx graph only (no weight files needed)")
     parser.add_argument("output", type=Path, help="New output directory")
+    parser.add_argument("--separate-output-head", action="store_true", help="Also split the logits-only suffix")
     args = parser.parse_args()
-    result = build(args.decoder, args.output)
+    result = build(args.decoder, args.output, separate_output_head=args.separate_output_head)
     for stage in result["stages"]:
         print(f"Stage {stage['stage']}: {stage['node_count']} nodes, {stage['external_reference_bytes']} external reference bytes")
