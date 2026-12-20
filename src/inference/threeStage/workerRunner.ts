@@ -49,7 +49,7 @@ export function workerRunner(signal: AbortSignal, report: Reporter): Runner {
             if (!dispatched || data.id !== id) return
             if ('event' in data) {
               if (job.kind === 'verify' && data.event.phase === 'キャッシュ検査') armTimeout()
-              report(label + ' · ' + data.event.phase, data.event.values)
+              report(label + ' · ' + data.event.phase, { ...data.event.values, workerId: id })
             }
             else if ('error' in data) reject(new Error(data.error))
             else resolve(data.result)

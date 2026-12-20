@@ -110,7 +110,13 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       }
     }
     const entry = { at: Date.now(), phase, values }
-    setLog(current => [...current.slice(-299), entry])
+    setLog(current => {
+      // A trace snapshot already includes all observations made by that Worker.
+      const events = phase.endsWith(' · 詳細計測') && values?.workerId
+        ? current.filter(event => event.phase !== phase || event.values?.workerId !== values.workerId)
+        : current
+      return [...events.slice(-299), entry]
+    })
     const active = checkpoint.current
     if (active && (completed || phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.includes('エラー') || phase === '失敗' || phase.startsWith('メモリ予算') || phase.endsWith('解放処理結果') ||
         /(?:ORT 使用終了|ランタイム診断計測|Tokenizer ORT 構成計測|初期化失敗工程)$/.test(phase))) {
