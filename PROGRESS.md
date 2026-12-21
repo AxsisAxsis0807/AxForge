@@ -1204,3 +1204,35 @@ Qwen3.5 4B q4f16、固定リビジョン `bb072268d0912bdc5cf4f41c8c6f53a03fd686
 ### 未確認事項と再開位置
 
 iPhone Safari での A/B/C の実4B、端末固有の WASM 容量とピーク、物理 RAM 回収、Stage 3 の OOM 再発有無を未確認とする。公開配置での今回のスモークは未実施。実機で使った設定のビルド ID と ORT 版を確認し、既存 OPFS を保持して環境診断と小型比較を実施する。1536 MiB／256 MiB で実4Bの1トークン試験に進み、続く試験で Stage 3 の小型セッション数、実モデルセッション数、WASM 容量、失敗工程を比較する。結果は経路別に保存する。
+
+## 推論基盤最適化 Phase 1-2/3
+
+指定開始 `b8452b67e77d95e56fab232859055f3e9155f3a0` は Draft PR #13 の最新 HEAD と一致。ローカルの `d12d8ac` から fast-forward し、Phase 1-1 の ORT 診断と実セッションの分離を起点とした。
+
+### 処理と採用理由
+
+- 従来の Tokenizer／デコード Worker は `stageWorkerJob.ts` → `ortRuntime.initializeOrt(false)` → `engine.loadTokenizer` → Transformers.js の `AutoTokenizer` を実行する。Transformers.js のブラウザー成果物の `onnxruntime-web/webgpu` import は Vite が `ortRuntime.ts` に解決する。ORT の JS モジュールの読み込み・構成は発生するが、この経路では ONNX セッションを作らない。通常のモデル初期化や今回の実4B経路には従来の構成を使う。
+- 比較専用の独立 Worker は `@huggingface/tokenizers` 0.2.0（Apache-2.0）と `@huggingface/jinja` 0.5.10（MIT）を使用。固定 Transformers.js 4.3.2 のブラウザー成果物に組み込まれた両パッケージと同じ版を固定した。両パッケージはランタイム依存を追加せず、Vite の成果物検査が独立 Worker の静的・動的 import から Transformers.js・ORT・WASM へ到達する構成を拒否する。既存 Transformers.js の入口を流用するとモノリシックな SDK と ORT アダプターを引き込むため、専用経路では直接使用しない。
+- 固定リビジョンの OPFS マニフェストと元ファイルの容量・公式ダイジェストを照合する。比較側は設定と Tokenizer 本体を各1回 JSON として読み、設定に埋め込みテンプレートがなければ認証済みの `chat_template.jinja` を読む。ダイジェスト確認の走査は別に最大1 MiBずつ行う。ファイルの論理容量と文字列変換、ダイジェスト用スクラッチを既存 Governor で検査する。Worker は比較1回で終了し、ファイルの更新・削除やネットワーク取得を行わない。
+- 「Tokenizer の互換性を比較」で独立版と従来版を別 Worker で順に実行する。日本語、英語、混在言語、絵文字、改行・空白、特殊文字、コード、空入力、特殊トークン、上限付近を含む12ケースで、テンプレート文字列、Token ID列、入力長の可否、特殊トークンを省いたデコード結果を比較する。テンプレートでは `add_generation_prompt: true` と `enable_thinking: false`、エンコードでは `add_special_tokens: false` を使用する。独立版を実推論には接続していない。
+
+### 計測結果と検証
+
+Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全一致。115トークンが許可され、131・147トークンが拒否された。固定モデルと同一の精度や速度を示す計測ではない。
+
+| 計測 | 従来経路 | 独立比較 Worker |
+| --- | ---: | ---: |
+| ORT JS モジュール読み込み回数 | 1 | 0 |
+| ORT JS 読み込み時間 | 95.1 ms | 0 ms |
+| WASM インスタンス化の観測回数 | 0 | 0 |
+| WASM 容量 | 未観測 | WASM 非依存 |
+| Tokenizer 初期化（ライブラリ import 後） | 10.3 ms | 26.2 ms（ファイルダイジェスト照合込み） |
+| ケースごとのエンコード | 0〜1.5 ms | 0〜0.6 ms |
+| ケースごとのデコード | 0〜0.2 ms | 0〜0.2 ms |
+| Production Build の未圧縮 JS | Tokenizer を含む `engine` チャンク単体427,776 B、ORT JS 別 | 推移依存を含む3チャンク99,894 B |
+
+合成キャッシュは657 B。これと1 MiBのダイジェスト用予約は論理量で、JS ヒープ確保量や物理 RAM は未計測。両比較 Worker の WASM 取得は0件。新 Worker に GPUDevice 作成経路はない。配布全体には従来用の ORT と WASM が残る。
+
+固定配布元の `tokenizer.json`、`tokenizer_config.json`、`chat_template.jinja` の取得はすべて HTTP 403。固定モデルでの完全互換性、iPhone の実測時間・RAM・OOM は未確認。実機または固定キャッシュを保持するブラウザーで比較ログを取得し、固定モデルで一致を確認するまでは本番で独立版を有効にしない。固定モデル・リビジョン・Output Head・1536 MiB／256 MiB は維持。
+
+実装コミット `c95cff72d16d8f84a7f69ed78806b5a004d8418d`。TypeScript、親子 Production Build、同一ビルド識別子、ライブラリ版の重複排除、JSPI／Asyncify の Phase 1-1 初期化分離、経路 A のクロスサイト File 供給、経路 B の一時 OPFS、経路 C の Sequential、小型分割推論と Prefill、予算と GPU Governor、Worker 停止・再実行、OPFS 範囲再開・原本保持・復旧 UI の回帰を確認。合成 Tokenizer の初回試験ではフィクスチャに `decoder: null` 等の必須フィールドがなく失敗し、フィクスチャ修正後に独立・従来の両経路と12ケースが合格した。
