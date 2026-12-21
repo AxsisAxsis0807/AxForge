@@ -106,6 +106,25 @@ export async function diagnoseOutputHead(signal: AbortSignal, report: Reporter, 
   })
 }
 
+export async function diagnoseTokenizer(signal: AbortSignal, report: Reporter) {
+  return withDiagnosticLock(true, async () => {
+    const run = workerRunner(signal, report)
+    const governor = { limit: modelBudgetBytes, reserve: modelReserveBytes, hostBytes: 0 }
+    const candidate = (await run({ kind: 'tokenizer-candidate', governor }, [], '独立 Tokenizer')).tokenizerCases
+    const reference = (await run({ kind: 'tokenizer-reference', governor }, [], '従来 Tokenizer')).tokenizerCases
+    if (!candidate?.length || candidate.length !== reference?.length) throw new Error('Tokenizer 比較結果が不足しています。')
+    return candidate.map((entry, index) => {
+      const old = reference[index]
+      const equal = entry.formatted === old.formatted && entry.decoded === old.decoded && entry.accepted === old.accepted &&
+        entry.ids.length === old.ids.length && entry.ids.every((id, i) => id === old.ids[i])
+      if (!equal) throw new Error(`Tokenizer 互換性不一致: ケース ${index + 1}`)
+      return { case: index + 1, tokens: entry.ids.length, accepted: entry.accepted,
+        referenceEncodeMs: old.encodeMs, referenceDecodeMs: old.decodeMs,
+        candidateEncodeMs: entry.encodeMs, candidateDecodeMs: entry.decodeMs }
+    })
+  })
+}
+
 function startState() {
   const state: Packets = {}
   for (const stage of plan.stages) for (const spec of stage.inputs) {

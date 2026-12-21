@@ -1,3 +1,4 @@
+import { compareCases } from './tokenizerComparison'
 import { checkRuntimeDiagnostic, runtimeDiagnostic } from './runtimeDiagnostic'
 /// <reference types="@webgpu/types" />
 import { diagnosticInputLimit } from './prefill'
@@ -58,7 +59,7 @@ async function graphFile(path: string, max: number) {
   }
   return new Uint8Array(await file.arrayBuffer())
 }
-async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' }>, report: Reporter) {
+async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' | 'tokenizer-reference' }>, report: Reporter) {
   // Tokenizer worker is separate from GPU sessions and only uses existing cache.
   const saved = await manifest()
   if (job.governor) {
@@ -82,22 +83,34 @@ async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' }>, repo
     report('Tokenizer ORT 構成計測', { ...trace.ortMeasurements(), physicalRelease: '未確認' })
   }
   const { loadTokenizer } = await import('../engine')
+  const started = performance.now()
   const tokenizer = await loadTokenizer(saved.revision, Object.hasOwn(saved.digests ?? {}, 'chat_template.jinja'))
-  if (job.kind === 'decode') return { text: tokenizer.decode(job.ids, { skip_special_tokens: true }) }
+  const decode = (ids: number[]) => tokenizer.decode(ids, { skip_special_tokens: true })
+  if (job.kind === 'decode') return { text: decode(job.ids) }
   const options = { tokenize: false, add_generation_prompt: true, enable_thinking: false } as const
-  const formatted = tokenizer.apply_chat_template([{ role: 'user', content: job.prompt }], options)
-  const input = tokenizer(formatted, { add_special_tokens: false })
-  try {
-    const length = input.input_ids.dims.at(-1) ?? 0
-    if (length < 1 || length > diagnosticInputLimit || input.input_ids.dims[0] !== 1) throw new Error(`入力はチャット形式で 1〜${diagnosticInputLimit} トークンにしてください。`)
-    const ids = Array.from(input.input_ids.data, Number)
-    if (ids.some(id => !Number.isSafeInteger(id) || id < 0)) throw new Error('トークン ID が不正です。')
-    return { ids }
-  } finally {
-    input.input_ids.dispose()
-    input.attention_mask?.dispose()
-    input.token_type_ids?.dispose()
+  const format = (prompt: string) => tokenizer.apply_chat_template([{ role: 'user', content: prompt }], options)
+  const encode = (formatted: string) => {
+    const input = tokenizer(formatted, { add_special_tokens: false })
+    try {
+      const ids = Array.from(input.input_ids.data, Number)
+      if (input.input_ids.dims[0] !== 1 || input.input_ids.dims.at(-1) !== ids.length) throw new Error('入力 Tensor の形状が不正です。')
+      return ids
+    } finally {
+      input.input_ids.dispose()
+      input.attention_mask?.dispose()
+      input.token_type_ids?.dispose()
+    }
   }
+  if (job.kind === 'tokenizer-reference') {
+    report('Tokenizer 従来経路計測', { initializationMs: performance.now() - started, physicalMemory: '未計測' })
+    return { tokenizerCases: compareCases({ format, encode, decode }) }
+  }
+  if (job.kind !== 'tokenize') throw new Error('Tokenizer 要求が不正です。')
+  const ids = encode(format(job.prompt))
+  if (ids.length < 1 || ids.length > diagnosticInputLimit) throw new Error(`入力はチャット形式で 1〜${diagnosticInputLimit} トークンにしてください。`)
+  if (ids.some(id => !Number.isSafeInteger(id) || id < 0)) throw new Error('トークン ID が不正です。')
+  return { ids }
+
 }
 
 function ortTensor(Tensor: typeof Ort.Tensor, packet: Packet): Ort.Tensor {
@@ -181,7 +194,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
       report('ランタイム診断計測', { ...trace.ortMeasurements(), physicalRelease: '未確認' })
     }
   }
-  if (job.kind === 'tokenize' || job.kind === 'decode') return tokenize(job, report)
+  if (job.kind === 'tokenize' || job.kind === 'decode' || job.kind === 'tokenizer-reference') return tokenize(job, report)
   if (job.kind === 'verify') {
     const saved = await manifest(report)
     if (job.strict) {
@@ -272,6 +285,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     }
     return { hashes, split, embeddingLoad, stageBytes: job.exactRanges ? splitStageBytes ?? stageBytes : undefined }
   }
+  if (job.kind === 'tokenizer-candidate') throw new Error('Tokenizer 専用 Worker が必要です。')
   const isFixture = job.kind === 'fixture'
   if (!isFixture) {
     checkRuntimeDiagnostic(job.runtimeDiagnostic, job.backend, self.location.origin)

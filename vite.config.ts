@@ -57,6 +57,35 @@ function isolateStageWorkerEntry(): Plugin {
   }
 }
 
+function checkTokenizerWorker(): Plugin {
+  return {
+    name: 'axforge-tokenizer-worker-isolation',
+    generateBundle(_options, bundle) {
+      const entry = Object.values(bundle).find(chunk => chunk.type === 'chunk' &&
+        chunk.facadeModuleId?.endsWith('/tokenizerCandidate.worker.ts'))
+      if (!entry) return
+      const seen = new Set<string>()
+      let bytes = 0
+      const visit = (name: string) => {
+        if (seen.has(name)) return
+        seen.add(name)
+        const chunk = bundle[name]
+        if (chunk?.type !== 'chunk') this.error('Unexpected tokenizer worker import: ' + name)
+        if (Object.keys(chunk.modules).some(id => /onnxruntime|ortRuntime|transformers[\/]|inference[\/]engine\.ts|\.wasm(?:\?|$)/i.test(id))) {
+          this.error('Tokenizer worker contains an inference runtime dependency: ' + name)
+        }
+        bytes += Buffer.byteLength(chunk.code)
+        for (const dependency of [...chunk.imports, ...chunk.dynamicImports]) {
+          if (dependency === entry.fileName) this.error('Tokenizer worker bootstrap is imported by ' + name)
+          visit(dependency)
+        }
+      }
+      visit(entry.fileName)
+      this.info(`Tokenizer worker dependency closure: ${seen.size} JS chunks, ${bytes} bytes`)
+    },
+  }
+}
+
 export default defineConfig({
   define: {
     'import.meta.env.VITE_BUILD_ID': JSON.stringify(build),
@@ -73,6 +102,6 @@ export default defineConfig({
       },
     },
   },
-  worker: { format: 'es', plugins: () => [transformersRuntime(), isolateStageWorkerEntry()] },
+  worker: { format: 'es', plugins: () => [transformersRuntime(), isolateStageWorkerEntry(), checkTokenizerWorker()] },
   plugins: [buildManifest(), transformersRuntime(), react(), tailwindcss()],
 })

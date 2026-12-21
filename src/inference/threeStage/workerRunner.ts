@@ -11,7 +11,9 @@ export function workerRunner(signal: AbortSignal, report: Reporter): Runner {
     signal.throwIfAborted()
     const id = crypto.randomUUID()
     report(label + ' · Worker 起動要求', { id })
-    const worker = new Worker(new URL('./stage.worker.ts', import.meta.url), { type: 'module' })
+    const worker = job.kind === 'tokenizer-candidate'
+      ? new Worker(new URL('./tokenizerCandidate.worker.ts', import.meta.url), { type: 'module' })
+      : new Worker(new URL('./stage.worker.ts', import.meta.url), { type: 'module' })
     workersCreated++
     let timeout: number | undefined
     let onAbort: (() => void) | undefined

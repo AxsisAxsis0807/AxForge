@@ -7,19 +7,19 @@ import IframeDiagnostics from './IframeDiagnostics'
 import CacheRecoveryPanel from '../CacheRecoveryPanel'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
-import { diagnoseOutputHead, generateDiagnostic, runFixture, verifyCachedGraphs } from './controller'
+import { diagnoseTokenizer, diagnoseOutputHead, generateDiagnostic, runFixture, verifyCachedGraphs } from './controller'
 import { plan } from './recipe'
 import type { Backend, JournalEvent } from './protocol'
 
 const journalKey = 'axforge-three-stage-v1'
 type Outcome = 'running' | 'success' | 'failed' | 'cancelled'
-type Check = 'fixture' | 'verify' | 'head' | 'real-one' | 'real-two'
+type Check = 'fixture' | 'verify' | 'tokenizer' | 'head' | 'real-one' | 'real-two'
 type Journal = {
   id: string; build: string; revision: string; check: Check; backend: Backend; started: number;
   events: JournalEvent[]; outcome: Outcome; finished?: number; error?: string; result?: unknown
 }
 const names: Record<Check, string> = {
-  fixture: '小型モデルの比較', verify: '既存キャッシュの検証', head: 'Output Head 分離診断', 'real-one': '実 4B 1 トークン', 'real-two': '実 4B 2 トークン',
+  fixture: '小型モデルの比較', verify: '既存キャッシュの検証', head: 'Output Head 分離診断', tokenizer: 'Tokenizer 互換性比較', 'real-one': '実 4B 1 トークン', 'real-two': '実 4B 2 トークン',
 }
 function load(): Journal | undefined {
   try {
@@ -62,7 +62,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     onRunning(value)
   }
   useEffect(() => () => controller.current?.abort(), [])
-  const totalSteps = journal ? ({ fixture: 5, verify: 1, head: 1, 'real-one': 8, 'real-two': 13 } as const)[journal.check] : 0
+  const totalSteps = journal ? ({ fixture: 5, verify: 1, head: 1, tokenizer: 2, 'real-one': 8, 'real-two': 13 } as const)[journal.check] : 0
   const finishedSteps = journal?.events.filter(e => e.phase.endsWith(' · 検査完了')).length ?? 0
   const budgetBytes = Math.floor(Number(budgetMiB) * 1048576)
   const reserveBytes = Math.floor(Number(reserveMiB) * 1048576)
@@ -116,6 +116,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       const budget = budgetSet ? new MemoryBudget(budgetBytes, report, reserveBytes) : undefined
       if (check === 'fixture') result = await runFixture(backend, abort.signal, report, undefined, budget, setFixturePass)
       else if (check === 'verify') result = await verifyCachedGraphs(abort.signal, report)
+      else if (check === 'tokenizer') result = await diagnoseTokenizer(abort.signal, report)
       else if (check === 'head') {
         const diagnosis = await diagnoseOutputHead(abort.signal, report,
           new MemoryBudget(modelBudgetBytes, report, modelReserveBytes))
@@ -181,6 +182,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       <button disabled={blocked || iframeSelected || (!!budgetMiB && !budgetSet)} onClick={() => void start('fixture')}>4. 小型三分割テスト</button>
       <button disabled={blocked} onClick={() => void start('verify')}>5. 既存キャッシュ・3 グラフ検証</button>
       <button disabled={blocked} onClick={() => void start('head')}>Output Head 分離とメモリ予算を確認</button>
+      <button disabled={blocked} onClick={() => void start('tokenizer')}>Tokenizer の互換性を比較</button>
     </div>
     <p>小型比較: {fixturePass?.backend === backend ? '合格' : '未確認'} · グラフ検証: {verified ? '合格' : '未確認'}</p>
     <details>

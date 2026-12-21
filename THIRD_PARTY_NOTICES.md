@@ -87,3 +87,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
+
+Tokenizer 比較 Worker の依存
+
+- Hugging Face Tokenizers.js 0.2.0（Apache-2.0）。[ソースとライセンス](https://github.com/huggingface/tokenizers.js)
+- Hugging Face Jinja 0.5.10（MIT）。[ソースとライセンス](https://github.com/huggingface/huggingface.js/tree/main/packages/jinja)
