@@ -249,8 +249,11 @@ async function compareBrowserHead(page) {
       const run = workerRunner(new AbortController().signal, phase => events.push(phase))
       const execute = async (graph, inputs, transfer, label) => {
         const result = await run({ kind: 'fixture', graph, weights: sample.weights, inputs, backend }, transfer, label)
-        if (!events.includes(label + ' · セッション解放完了') || !events.includes(label + ' · Worker 終了要求完了')) {
-          throw new Error('解放未確認: ' + label)
+        const phases = ['セッション解放完了', 'GPU Queue Drain 開始', 'GPU Queue Drain 完了',
+          'GPU デバイス破棄要求完了', 'Worker 終了要求完了']
+        const actual = events.filter(phase => phases.some(name => phase === label + ' · ' + name))
+        if (JSON.stringify(actual) !== JSON.stringify(phases.map(name => label + ' · ' + name))) {
+          throw new Error('解放順序の不一致: ' + label + ' ' + actual.join(', '))
         }
         return result.packets
       }

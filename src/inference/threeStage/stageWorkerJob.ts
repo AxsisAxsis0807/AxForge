@@ -1,3 +1,4 @@
+import { drainAndDestroyGpu } from './gpuQueueDrain'
 import { compareCases } from './tokenizerComparison'
 import { checkRuntimeDiagnostic, runtimeDiagnostic } from './runtimeDiagnostic'
 /// <reference types="@webgpu/types" />
@@ -343,6 +344,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
   const feeds: Record<string, Ort.Tensor> = {}
   const interval = setInterval(() => { trace.observeMemory(); trace.flush(); tracker?.flush() }, 1000)
   let initializationPhase: string | undefined = 'ORT module configuration'
+  let jobFailed = false
   try {
     const wasmStarted = performance.now()
     report('ORT 構成開始', { requested: job.backend })
@@ -368,29 +370,9 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     let stopGpu: (() => void) | undefined
     resources.own(device, 'GPUDevice', async () => {
       try {
-        const drainStarted = performance.now()
-        let timer: ReturnType<typeof setTimeout> | undefined
-        report('GPU Queue Drain 開始', { observedGPUBytes: trace.currentGpuBytes(),
-          observedWasmBytes: trace.currentWasmBytes() })
-        try {
-          await Promise.race([
-            device.queue.onSubmittedWorkDone(),
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new Error('GPU Queue Drain timeout')), 10000)
-            }),
-          ])
-          report('GPU Queue Drain 完了', { completed: true, milliseconds: performance.now() - drainStarted,
-            physicalRelease: '未確認' })
-        } catch (error) {
-          report('GPU Queue Drain 失敗', { completed: false, error: String(error),
-            milliseconds: performance.now() - drainStarted })
-          throw error
-        } finally {
-          if (timer !== undefined) clearTimeout(timer)
-          device.destroy()
-        }
-        report('GPU デバイス破棄要求完了', { completed: true, physicalRelease: '未確認',
-          observedGPUBytesAtDestroy: trace.currentGpuBytes(), observedWasmBytesAtDestroy: trace.currentWasmBytes() })
+        await drainAndDestroyGpu(device, trace, report, () => {
+          if (gpuFailure) throw gpuFailure
+        })
       } finally { stopGpu?.() }
     })
     ort.env.webgpu.device = device
@@ -505,6 +487,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     report('CPU 出力回収完了', { count: Object.keys(packets).length, bytes: Object.values(packets).reduce((n, p) => n + p.buffer.byteLength, 0) })
     return { packets }
   } catch (error) {
+    jobFailed = true
     if (initializationPhase) report('初期化失敗工程', { failedPhase: initializationPhase, error: String(error) })
     throw error
   } finally {
@@ -519,7 +502,9 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
         const failures = released.filter(item => item.outcome === 'failed')
         report('Memory Sweeper · 解放処理結果', { completed: failures.length === 0, released, releasedCount: released.length - failures.length, failureCount: failures.length,
           physicalRelease: '未確認', milliseconds: performance.now() - releaseStarted })
-        if (failures.length) throw new AggregateError(failures.map(item => item.error), 'リソース解放に失敗しました。')
+        if (failures.length && !jobFailed) throw new Error(
+          'リソース解放に失敗しました。 ' + failures.map(item => item.error).join(', '),
+        )
       } finally {
         const status = ort.finishStageOrt()
         report('ORT 使用終了', { status, ...trace.ortMeasurements(), physicalRelease: '未確認' })
