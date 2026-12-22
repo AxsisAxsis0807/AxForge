@@ -119,6 +119,7 @@ export function createInitializationTrace(report: (snapshot: InitializationSnaps
 
   return {
     start, mark, measure, observeMemory, noteUnavailable, flush,
+    currentWasmBuffer: () => memory?.buffer,
     currentWasmBytes() {
       observeMemory()
       return state.memory?.currentBytes

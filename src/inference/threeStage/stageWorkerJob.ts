@@ -7,6 +7,7 @@ import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventory
 import { openDirectWeights, openStagedWeights } from './stagedWeights'
 import { splitPinnedHead } from './outputHead'
 import { graphIntegrity } from './integrity'
+import { collectOutputPackets } from './outputPackets'
 import { ResourceScope } from './resourceScope'
 import { initialWasmBytes, MemoryBudget } from './memoryBudget'
 import { uniqueWeightBytes, weightPlan, type WeightRange } from './weightRanges'
@@ -16,7 +17,7 @@ import { observeGpu } from '../gpuTrace'
 import { observeBlobReads, trackWeights } from '../weightProgress'
 import { embedding, hash, pinnedCacheFiles, plan, reconstruct } from './recipe'
 import { type Job, type Reporter, type Result } from './protocol'
-import { validatePacket, view, type Packet, type Packets, type PacketType } from './tensors'
+import { validatePacket, view, type Packet } from './tensors'
 
 export { buildIdentity } from './buildIdentity'
 export { transferList } from './tensors'
@@ -123,15 +124,6 @@ function ortTensor(Tensor: typeof Ort.Tensor, packet: Packet): Ort.Tensor {
     case 'bool': return new Tensor('bool', data as Uint8Array, packet.dims)
   }
 }
-async function packetFrom(tensor: Ort.Tensor): Promise<Packet> {
-  const data = await tensor.getData()
-  if (!ArrayBuffer.isView(data)) throw new Error('数値テンソル以外の出力は未対応です。')
-  // Own exactly one transferable CPU buffer, independent of ORT/WASM/GPU memory.
-  const copy = new Uint8Array(data.byteLength)
-  copy.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
-  return validatePacket({ type: tensor.type as PacketType, dims: [...tensor.dims], buffer: copy.buffer })
-}
-
 async function probe(report: Reporter): Promise<Result> {
   async function check<T>(name: string, run: () => T | Promise<T>) {
     try { return await run() }
@@ -470,7 +462,6 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     for (const tensor of Object.values(outputs)) resources.own(tensor, '出力 Tensor', () => tensor.dispose())
     checkCapacity(0, trace.currentGpuBytes())
     report('推論完了・CPU 出力回収', { completed: true, milliseconds: performance.now() - inferenceStarted, target: job.kind })
-    const packets: Packets = {}
     for (const name of outputNames) {
       const tensor = outputs[name]
       if (job.kind === 'decoder' && name.startsWith('present')) {
@@ -480,9 +471,11 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
         }
 
       }
-      packets[name] = validatePacket(await packetFrom(tensor), stage?.outputs.find(s => s.name === name))
     }
-    report('CPU 出力回収完了', { count: Object.keys(packets).length, bytes: Object.values(packets).reduce((n, p) => n + p.buffer.byteLength, 0) })
+    const { packets, diagnostics } = await collectOutputPackets(outputs, outputNames, feeds, trace.currentWasmBuffer())
+    for (const name of outputNames) validatePacket(packets[name], stage?.outputs.find(s => s.name === name))
+    // run() finishes the ResourceScope before stage.worker posts any packets.
+    report('CPU 出力回収完了', { completed: true, ...diagnostics })
     return { packets }
   } catch (error) {
     if (initializationPhase) report('初期化失敗工程', { failedPhase: initializationPhase, error: String(error) })
