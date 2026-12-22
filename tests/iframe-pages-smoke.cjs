@@ -97,6 +97,10 @@ async function main() {
     const panel = page.getByRole('region', { name: '別サイト iframe 診断' })
     await panel.getByRole('button', { name: /^9\./ }).click()
     await panel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
+    for (const stage of [1, 2, 3]) {
+      const status = panel.getByText(new RegExp('^Stage ' + stage + ' · .*プロトコル '))
+      assert((await status.textContent()).includes('プロトコル ' + identity.protocol + ' · ' + identity.build))
+    }
     await panel.getByRole('button', { name: /^10\./ }).click()
     await panel.getByText('小型比較合格 · 出力 8, 11, 14, 17', { exact: true }).waitFor({ timeout: 45000 })
     await panel.getByRole('button', { name: /^12\./ }).click()
@@ -111,6 +115,7 @@ async function main() {
     console.log('PASS: published parent, Stage 1–3 and runtime Workers use build', identity.build, 'protocol', identity.protocol)
     await panel.getByRole('combobox', { name: /外部重みの供給経路/ }).selectOption('A')
     const budget = panel.getByRole('spinbutton', { name: /メモリ予算/ })
+    await panel.getByRole('spinbutton', { name: /安全余裕/ }).fill('0')
     await budget.fill('0.001')
     await panel.getByRole('button', { name: /^14\./ }).click()
     await panel.getByRole('alert').filter({ hasText: '管理対象メモリが予算を超えます' }).waitFor()
