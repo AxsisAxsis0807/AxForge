@@ -313,6 +313,7 @@ async function main() {
     // Keep the default 256 MiB reserve in the small-budget scenarios.
     const setAvailableBudget = availableMiB => budget.fill(String(256 + availableMiB))
     const route = iframePanel.getByRole('combobox', { name: /外部重みの供給経路/ })
+    await route.selectOption('B')
     const supply = iframePanel.getByRole('button', { name: /^14\./ })
     const ranStaged = () => iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ }).waitFor({ timeout: 45_000 })
     if (crossSite) {
@@ -422,6 +423,7 @@ async function main() {
     assert.equal(await iframePanel.getByRole('button', { name: /^15\./ }).isDisabled(), true)
     assert.equal(await iframePanel.getByRole('button', { name: /^16\./ }).isDisabled(), true)
     assert.equal(await iframePanel.getByRole('button', { name: /^19\./ }).isDisabled(), true)
+    await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('Asyncify')
     await setAvailableBudget(0.001)
     await supply.click()
     await iframePanel.getByRole('alert').filter({ hasText: '管理対象メモリが予算を超えます' }).waitFor()
