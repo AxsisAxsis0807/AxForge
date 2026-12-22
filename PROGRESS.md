@@ -1251,3 +1251,11 @@ Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全�
 - 公開URLのマニフェスト、HTML・JS・WASM を照合し、Chromium で親・Stage 1〜3・実行 Worker が上記 ID とプロトコルで稼働することを確認した。JSPI／Asyncify の小型分割比較、予算超過時の拒否、停止・解放、テスト用 OPFS ファイルの保持も合格した。 [親](https://axsisaxsis0807.github.io/AxForge/) · [Stage 1・3](https://axforge-prep.github.io/axforge-stage/iframe-stage.html) · [Stage 2](https://axforge-runtime.github.io/axforge-stage/iframe-stage.html) · [公開検証ログ](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013777238/job/157497079254)
 - 公開先のオリジンを維持し、OPFS の削除や移行は実行していない。プリセット、安全条件、実行コードは配備対象コミットのまま使用した。利用者端末にある実4Bキャッシュの再読込は未検証。
 - 再発防止として親単独の push 時自動配備を廃止した。`main` の手動配備で候補 Actions 実行を指定し、同一実行の親子成果物、公開中の子2サイト、直前の親成果物を照合してから親を公開する。配備後の公開スモークも同じ実行で行う。 [公開手順](docs/iphone-iframe-trial.md#既存3サイトの更新順序)
+
+
+## GPU Queue Drain 検証候補 (2026-12-22)
+
+- 修正前 blob: `ad9f45b36e8e79fdea63aab55d3577e4e9a54c07` (`stageWorkerJob.ts`)。
+- 修正コミット: `88f16fce31ea636a31c92c62933880723493f771`。GPUDevice finalizer で投入済み queue work の完了を最大10秒待機し、失敗時も destroy を実行する。失敗は ResourceScope に伝播する。
+- 物理 RAM 回収は未確認。モデル、精度、OPFS、予算、JSPI policy は変更なし。
+- CI・iPhone 実機・回帰監査は未実施。次工程は同一条件での1-token比較と解放ログ確認。マージ保留。
