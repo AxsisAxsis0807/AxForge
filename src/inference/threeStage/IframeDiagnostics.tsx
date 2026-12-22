@@ -26,10 +26,10 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const [preparationStarted, setPreparationStarted] = useState<number>()
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [output, setOutput] = useState<number[] | { ids: number[]; text: string }>()
-  const [budgetMiB, setBudgetMiB] = useState('')
-  const [reserveMiB, setReserveMiB] = useState('0')
-  const [route, setRoute] = useState<WeightRoute>('B')
-  const [runtime, setRuntime] = useState<Backend>('Asyncify')
+  const [budgetMiB, setBudgetMiB] = useState('1536')
+  const [reserveMiB, setReserveMiB] = useState('256')
+  const [route, setRoute] = useState<WeightRoute>('A')
+  const [runtime, setRuntime] = useState<Backend>('JSPI')
   const [profile, setProfile] = useState<LifecycleProfile>('Ultra Low Memory')
   const [chunkedPrefill, setChunkedPrefill] = useState(false)
   const [prompt, setPrompt] = useState(fixedTrialPrompt)
@@ -319,6 +319,12 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       </div>
     })}
     <div className="diagnostic-actions">
+      <button disabled={disabled || busy || live} onClick={() => {
+        setUrls(["https://axforge-prep.github.io/axforge-stage/iframe-stage.html", "https://axforge-runtime.github.io/axforge-stage/iframe-stage.html", "https://axforge-prep.github.io/axforge-stage/iframe-stage.html"])
+        setBudgetMiB("1536"); setReserveMiB("256"); setRoute("A"); setRuntime("JSPI")
+        setProfile("Ultra Low Memory"); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
+        setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
+      }}>iPhone 16e 安定動作優先プリセットを適用</button>
       <button disabled={disabled || busy || live || !budgetSet || urls.some(url => !url.trim())}
         onClick={() => void start('prepare-device')}>実機検証の事前準備をまとめて実行</button>
       <button disabled={disabled || busy || live || urls.some(url => !url.trim())} onClick={() => void start('connect')}>9. 3 ステージ接続・再接続</button>
