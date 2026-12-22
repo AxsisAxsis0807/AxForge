@@ -1,0 +1,86 @@
+// Compare the production Worker with the same fixture on the main baseline.
+const assert = require('node:assert/strict')
+const { readdirSync } = require('node:fs')
+const { chromium } = require('playwright')
+const sample = require('./head-fixture.json')
+
+async function collect(browser, url, dist, expectedMode) {
+  const workers = readdirSync(dist + '/assets').filter(name => /^stage\.worker-.*\.js$/.test(name))
+  assert.equal(workers.length, 1)
+  const page = await browser.newPage()
+  try {
+    await page.goto(url)
+    const values = await page.evaluate(async ({ fixture, entry }) => {
+      const results = []
+      for (const backend of ['Asyncify', 'JSPI']) {
+        const worker = new Worker(new URL('./assets/' + entry, location.href), { type: 'module' })
+        const packet = values => ({ type: 'float32', dims: [1, 4], buffer: Float32Array.from(values).buffer })
+        const inputs = { x: packet([1, 2, 3, 4]), kv: packet([0, 0, 0, 0]), linear: packet([1, 1, 1, 1]) }
+        let timer
+        try {
+          const result = await new Promise((resolve, reject) => {
+            const events = []
+            timer = setTimeout(() => reject(new Error('fixture timeout: ' + backend)), 60_000)
+            worker.onerror = event => reject(new Error(event.message))
+            worker.onmessageerror = () => reject(new Error('Worker response could not be cloned'))
+            worker.onmessage = ({ data }) => {
+              if (data.identity) {
+                worker.postMessage({ id: 'test', job: {
+                  kind: 'fixture', backend, graph: fixture.full, weights: fixture.weights, inputs,
+                } }, Object.values(inputs).map(input => input.buffer))
+              } else if (data.error) {
+                reject(new Error(data.error))
+              } else if (data.event) {
+                events.push(data.event)
+              } else {
+                const packets = Object.fromEntries(Object.entries(data.result.packets).map(([name, value]) =>
+                  [name, { type: value.type, dims: value.dims, bytes: Array.from(new Uint8Array(value.buffer)) }]))
+                resolve({ packets, events })
+              }
+            }
+          })
+          results.push({ backend, ...result })
+        } finally {
+          clearTimeout(timer)
+          worker.terminate()
+        }
+      }
+      return results
+    }, { fixture: sample, entry: workers[0] })
+
+    for (const { backend, packets, events } of values) {
+      const report = events.find(event => event.phase === 'CPU 出力回収完了')
+      const bytes = Object.values(packets).reduce((sum, packet) => sum + packet.bytes.length, 0)
+      assert(bytes > 0)
+      assert.equal(report.values.bytes, bytes)
+      const cleanup = events.findIndex(event => event.phase === 'Memory Sweeper · 解放処理結果' && event.values.completed)
+      assert(cleanup > events.indexOf(report), backend + ' must clean up before returning transferred packets')
+      if (expectedMode === 'direct') {
+        assert.equal(report.values.transferMode, 'direct')
+        assert.equal(report.values.copiedBytes, 0)
+        assert.equal(report.values.avoidedCopyBytes, bytes)
+        assert.equal(report.values.directOutputs, Object.keys(packets).length)
+      }
+      console.log(backend, expectedMode, bytes + ' bytes', report.values)
+    }
+    return values.map(({ backend, packets }) => ({ backend, packets }))
+  } finally {
+    await page.close()
+  }
+}
+
+async function main() {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium',
+    args: ['--no-sandbox', '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface'],
+  })
+  try {
+    const after = await collect(browser, process.env.TEST_URL, process.env.TEST_STAGE_DIST, 'direct')
+    const before = await collect(browser, process.env.TEST_BASELINE_URL, process.env.TEST_BASELINE_STAGE_DIST, 'baseline')
+    assert.deepEqual(after, before)
+    console.log('PASS: old and new Worker output bytes match exactly on JSPI and Asyncify')
+  } finally {
+    await browser.close()
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1 })
