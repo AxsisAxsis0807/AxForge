@@ -366,9 +366,29 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
       },
     })
     let stopGpu: (() => void) | undefined
-    resources.own(device, 'GPUDevice', () => {
+    resources.own(device, 'GPUDevice', async () => {
       try {
-        device.destroy()
+        const drainStarted = performance.now()
+        let timer: ReturnType<typeof setTimeout> | undefined
+        report('GPU Queue Drain 開始', { observedGPUBytes: trace.currentGpuBytes(),
+          observedWasmBytes: trace.currentWasmBytes() })
+        try {
+          await Promise.race([
+            device.queue.onSubmittedWorkDone(),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error('GPU Queue Drain timeout')), 10000)
+            }),
+          ])
+          report('GPU Queue Drain 完了', { completed: true, milliseconds: performance.now() - drainStarted,
+            physicalRelease: '未確認' })
+        } catch (error) {
+          report('GPU Queue Drain 失敗', { completed: false, error: String(error),
+            milliseconds: performance.now() - drainStarted })
+          throw error
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+          device.destroy()
+        }
         report('GPU デバイス破棄要求完了', { completed: true, physicalRelease: '未確認',
           observedGPUBytesAtDestroy: trace.currentGpuBytes(), observedWasmBytesAtDestroy: trace.currentWasmBytes() })
       } finally { stopGpu?.() }
