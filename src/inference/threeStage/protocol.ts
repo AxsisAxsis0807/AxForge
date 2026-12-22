@@ -1,15 +1,26 @@
+import type { TokenizerCases } from './tokenizerComparison'
+import type { RuntimeDiagnostic } from './runtimeDiagnostic'
+import type { SplitGraph } from './outputHead'
+import type { WorkerBudget } from './memoryBudget'
 import type { Packet, Packets } from './tensors'
+export const diagnosticTokenCounts = [1, 2, 4, 8, 16] as const
+export type TokenCount = typeof diagnosticTokenCounts[number]
 export type Backend = 'Asyncify' | 'JSPI'
+type Prepared = { graph: ArrayBuffer; maxRead: number; files?: File[] }
 export type Job =
-  | { kind: 'tokenize'; prompt: string }
-  | { kind: 'decode'; ids: number[] }
-  | { kind: 'embedding'; inputs: Packets; backend: Backend }
-  | { kind: 'decoder'; stage: number; inputs: Packets; backend: Backend; discardFinalState?: boolean; contextTokens?: number }
-  | { kind: 'fixture'; graph: string; weights: string; inputs: Packets; backend: Backend }
-  | { kind: 'verify' }
-export type Result = { packets?: Packets; ids?: number[]; text?: string; hashes?: string[] }
+  | { kind: 'tokenizer-reference'; governor: WorkerBudget }
+  | { kind: 'tokenizer-candidate'; governor: WorkerBudget }
+  | { kind: 'tokenize'; prompt: string; governor?: WorkerBudget }
+  | { kind: 'decode'; ids: number[]; governor?: WorkerBudget }
+  | { kind: 'embedding'; inputs: Packets; backend: Backend; runtimeDiagnostic?: RuntimeDiagnostic; prepared?: Prepared; governor?: WorkerBudget }
+  | { kind: 'decoder'; stage: number; inputs: Packets; backend: Backend; runtimeDiagnostic?: RuntimeDiagnostic; split?: SplitGraph; sequenceTokens?: number; discardFinalState?: boolean; contextTokens?: number; prepared?: Prepared; governor?: WorkerBudget }
+  | { kind: 'fixture'; graph: string; weights: string; inputs: Packets; backend: Backend; prepared?: Prepared; governor?: WorkerBudget }
+  | { kind: 'probe' }
+  | { kind: 'runtime-probe'; backend: Backend }
+  | { kind: 'verify'; exactRanges?: boolean; strict?: boolean; splitHead?: boolean }
+export type Result = { tokenizerCases?: TokenizerCases; packets?: Packets; runtimeDiagnostic?: RuntimeDiagnostic; split?: SplitGraph[]; embeddingLoad?: { logicalBytes: number; largestRead: number; graphBytes: number }; ids?: number[]; text?: string; hashes?: string[]; stageBytes?: number[]; environment?: Record<string, unknown> }
 export type JournalEvent = { phase: string; at: number; values?: Record<string, unknown> }
-export type WorkerMessage = { id: string; event: JournalEvent } | { id: string; result: Result } | { id: string; error: string }
+export type WorkerMessage = { identity: unknown } | { id: string; event: JournalEvent } | { id: string; result: Result } | { id: string; error: string }
 export type Request = { id: string; job: Job }
 export type Reporter = (phase: string, values?: Record<string, unknown>) => void
 export function getPacket(result: Result, name: string): Packet {
