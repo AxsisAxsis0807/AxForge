@@ -50,6 +50,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   const [iframeSelected, setIframeSelected] = useState(false)
   const [headBudgetPassed, setHeadBudgetPassed] = useState(false)
   const [iframeRunning, setIframeRunning] = useState(false)
+  const [presetRequest, setPresetRequest] = useState(0)
   const blocked = running || repairing || iframeRunning
   function recoveryRunning(value: boolean) {
     setRepairing(value)
@@ -69,7 +70,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
   const budgetSet = Number.isSafeInteger(budgetBytes) && Number.isSafeInteger(reserveBytes) &&
     reserveBytes >= 0 && budgetBytes > reserveBytes
   const realAllowed = headBudgetPassed && budgetSet && fixturePass?.backend === backend && verified && confirmed && prompt.trim() !== ''
-  async function start(check: Check) {
+  async function start(check: Check, preparePreset = false) {
     if (controller.current) return
     if (check === 'fixture') setFixturePass(undefined)
     if (check === 'verify') setVerified(false)
@@ -134,6 +135,10 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
       value = { ...value, outcome: 'success', result, finished: Date.now() }
       save()
       if (check === 'verify') setVerified(true)
+      if (preparePreset && check === 'head' && result && typeof result === 'object' && 'withinBudget' in result && result.withinBudget) {
+        setIframeSelected(true)
+        setPresetRequest(value => value + 1)
+      }
     } catch (error) {
       value = { ...value, outcome: abort.signal.aborted ? 'cancelled' : 'failed', error: String(error), finished: Date.now() }
       if (persisted) save()
@@ -270,10 +275,11 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     </details>}
     {copyStatus && <p role="status">{copyStatus}</p>}
     {copyText && <textarea aria-label="三段階診断コピー用" rows={6} readOnly value={copyText} />}
+    <button disabled={blocked || iframeSelected} onClick={() => void start('head', true)}>iPhone 16e プリセット適用・事前検査開始</button>
     <button disabled={blocked} onClick={() => setIframeSelected(value => !value)}>
       {iframeSelected ? '8. Sequential Worker Backend に戻す' : '8. Cross-Site Iframe Backend を選択'}
     </button>
-    {iframeSelected && <IframeDiagnostics disabled={running || repairing} headBudgetPassed={headBudgetPassed} onRunning={value => {
+    {iframeSelected && <IframeDiagnostics presetRequest={presetRequest} disabled={running || repairing} headBudgetPassed={headBudgetPassed} onRunning={value => {
       setIframeRunning(value)
       onRunning(value)
     }} />}
