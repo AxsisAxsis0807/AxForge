@@ -1,44 +1,35 @@
 name: Deploy AxForge to GitHub Pages
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
-      deploy_trial:
-        description: Deploy the draft trial after both child Pages pass checks
-        type: boolean
-        default: false
+      candidate_run:
+        description: Successful main run of iframe-artifacts.yml used to deploy both children
+        type: string
+        required: true
       previous_pages_run:
         description: Workflow run of the currently published parent Pages artifact
         type: string
-        required: false
+        required: true
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: axforge-pages
   cancel-in-progress: false
 
+env:
+  VITE_IFRAME_STAGE_A_URL: ${{ vars.AXFORGE_IFRAME_STAGE_A_URL }}
+  VITE_IFRAME_STAGE_B_URL: ${{ vars.AXFORGE_IFRAME_STAGE_B_URL }}
+  AXFORGE_STAGE_DIST: dist-stage
+
 jobs:
   build:
-    if: >-
-      github.ref == 'refs/heads/main' ||
-      (github.event_name == 'workflow_dispatch' && inputs.deploy_trial &&
-       github.ref == 'refs/heads/feat/cross-site-iframe-inference')
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
     timeout-minutes: 15
-    env:
-      ONNXRUNTIME_NODE_INSTALL: skip
-      VITE_IFRAME_STAGE_A_URL: ${{ vars.AXFORGE_IFRAME_STAGE_A_URL }}
-      VITE_IFRAME_STAGE_B_URL: ${{ vars.AXFORGE_IFRAME_STAGE_B_URL }}
-      VITE_IFRAME_STAGE_1_URL: ${{ vars.AXFORGE_IFRAME_STAGE_1_URL }}
-      VITE_IFRAME_STAGE_2_URL: ${{ vars.AXFORGE_IFRAME_STAGE_2_URL }}
-      VITE_IFRAME_STAGE_3_URL: ${{ vars.AXFORGE_IFRAME_STAGE_3_URL }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -46,30 +37,49 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
-      - run: npm ci
-      - run: node tools/iframe/pages-targets.mjs
-      - run: npm run build -- --base=/AxForge/
-      - if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
+      - name: Check release source
+        id: source
         env:
-          AXFORGE_STAGE_DIST: dist
-        run: node tools/iframe/pages-targets.mjs --children
-      - if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
-        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
           PREVIOUS_PAGES_RUN: ${{ inputs.previous_pages_run }}
-        run: '[[ "$PREVIOUS_PAGES_RUN" =~ ^[0-9]+$ ]]'
-      - if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
-        uses: actions/download-artifact@v4
+        run: |
+          [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$PREVIOUS_PAGES_RUN" =~ ^[0-9]+$ ]]
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN" --jq '
+            select(.conclusion == "success" and .head_branch == "main" and
+              .head_repository.full_name == .repository.full_name and
+              .path == ".github/workflows/iframe-artifacts.yml") | .head_sha')"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: axforge-parent-pages
+          path: dist
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: axforge-iframe-stage
+          path: dist-stage
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+      - name: Check artifact identity and both public children
+        env:
+          RELEASE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          GITHUB_SHA="$RELEASE_SHA" node tools/iframe/check-artifacts.mjs dist dist-stage
+          node tools/iframe/pages-targets.mjs --children
+      - uses: actions/download-artifact@v4
         with:
           name: github-pages
           path: previous-pages
           run-id: ${{ inputs.previous_pages_run }}
           github-token: ${{ github.token }}
-      - if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
-        run: python3 tools/iframe/retain-pages-assets.py previous-pages/artifact.tar dist
+      - run: python3 tools/iframe/retain-pages-assets.py previous-pages/artifact.tar dist
       - uses: actions/upload-pages-artifact@v4
         with:
           path: dist
+
   deploy:
     needs: build
     runs-on: ubuntu-latest
@@ -84,16 +94,13 @@ jobs:
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
-  verify-trial:
+
+  verify:
     needs: deploy
-    if: github.ref == 'refs/heads/feat/cross-site-iframe-inference'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       ONNXRUNTIME_NODE_INSTALL: skip
-      VITE_IFRAME_STAGE_A_URL: ${{ vars.AXFORGE_IFRAME_STAGE_A_URL }}
-      VITE_IFRAME_STAGE_B_URL: ${{ vars.AXFORGE_IFRAME_STAGE_B_URL }}
-      AXFORGE_STAGE_DIST: dist
     steps:
       - uses: actions/checkout@v6
         with:
@@ -101,9 +108,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
-      - run: npm ci
-      - run: npm run build -- --base=/AxForge/
+      - uses: actions/download-artifact@v4
+        with:
+          name: axforge-parent-pages
+          path: dist
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: axforge-iframe-stage
+          path: dist-stage
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
       - run: node tools/iframe/pages-targets.mjs --live
       - run: |
           npm install --no-save --package-lock=false playwright

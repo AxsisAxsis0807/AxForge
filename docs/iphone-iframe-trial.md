@@ -10,10 +10,10 @@
 
 ## 既存3サイトの更新順序
 
-1. Draft PR #13 の候補 SHA で親子の成果物を生成し、ビルド ID と通信プロトコルを照合する。
-2. 子2サイトは `axforge-iframe-stage` の同じ内容を追加する。HTML・識別子を更新し、同梱の `.nojekyll`・相対パスと、既存のハッシュ付きファイルを保持する。両子の Pages 配備完了を確認する。
-3. 親の **Deploy AxForge to GitHub Pages** を Draft のブランチで起動する。入力 `deploy_trial=true` と `previous_pages_run` に公開中の親を配備した Actions 実行 ID を指定する。ワークフローは先に公開子の識別子・HTML・JS・WASM を照合する。現在の公開親と一致する直前の成果物から旧ハッシュ付きファイルを引き継いでから、親を更新する。
-4. 同じ Actions 実行の `verify-trial` では公開3サイトの配信情報と Chromium の公開スモークを確認する。公開ブラウザーの小型試験と、固定4Bの状態を保持する端末上の検証は記録を分ける。
+1. `main` で **Build Cross-Site Iframe trial artifacts** を手動実行する。親と子の成果物を同じソースコミットから生成し、ビルド ID と通信プロトコルを照合する。
+2. 子2サイトは同じ実行の `axforge-iframe-stage` を追加する。HTML・識別子を更新し、同梱の `.nojekyll`・相対パスと既存のハッシュ付きファイルを保持する。両子の Pages 配備完了を確認する。
+3. `main` で **Deploy AxForge to GitHub Pages** を手動実行する。`candidate_run` に手順1の実行 ID、`previous_pages_run` に現在の親の配備実行 ID を指定する。ワークフローは候補成果物と公開中の子2サイトを照合し、現在の公開親に対応する成果物から旧ハッシュ付きファイルを引き継いでから、同じ候補の親成果物を公開する。
+4. 同じ Actions 実行の `verify` で公開3サイトの配信情報と Chromium の公開スモークを確認する。公開ブラウザーの小型試験と、固定4Bの状態を保持する端末上の検証は記録を分ける。
 
 GitHub Pages では生成した `_headers` がレスポンスに反映される前提を置かない。CSP ヘッダーを設定できる配信先では同梱の `frame-ancestors` を適用する。Pages ではアプリが親の正確な origin、親 Window、専用 MessageChannel、ビルド識別子を検査する。公開確認で CSP・Permissions-Policy の応答を記録し、Safari 側では secure context と iframe 内 Worker の WebGPU／shader-f16、JSPI、Asyncify を実際にプローブする。A は親の File 参照を受け取るため、子の埋め込み OPFS が使えない場合も選べる。B は子側 OPFS と Web Locks を必要とする。C は親側の Sequential。
 

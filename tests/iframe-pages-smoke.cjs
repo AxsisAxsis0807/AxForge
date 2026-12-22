@@ -3,12 +3,13 @@ const assert = require('node:assert/strict')
 const { readdirSync } = require('node:fs')
 const { chromium } = require('playwright')
 const fixture = require('./head-fixture.json')
+const identity = require('../dist/axforge-build.json')
 const base = 'https://axsisaxsis0807.github.io/AxForge/'
 const entry = readdirSync('dist/assets').find(name => /^stage\.worker-.*\.js$/.test(name))
 assert(entry)
 
 async function compareHead(page) {
-  const outcomes = await page.evaluate(async ({ entry, fixture }) => {
+  const outcomes = await page.evaluate(async ({ entry, fixture, identity }) => {
     const input = values => ({ type: 'float32', dims: [1, 4], buffer: Float32Array.from(values).buffer })
     const inputs = () => ({ x: input([1, 2, 3, 4]), kv: input([0, 0, 0, 0]), linear: input([1, 1, 1, 1]) })
     const run = (graph, feeds, backend) => new Promise((resolve, reject) => {
@@ -23,7 +24,14 @@ async function compareHead(page) {
       const id = crypto.randomUUID()
       worker.onerror = event => finish(new Error(event.message))
       worker.onmessage = ({ data }) => {
-        if (data.identity) worker.postMessage({ id, job: { kind: 'fixture', graph, weights: fixture.weights, inputs: feeds, backend } })
+        if (data.identity) {
+          const { build, protocol } = data.identity
+          if (build !== identity.build || protocol !== identity.protocol) {
+            finish(new Error('Published Worker build/protocol mismatch: ' + JSON.stringify({ build, protocol })))
+            return
+          }
+          worker.postMessage({ id, job: { kind: 'fixture', graph, weights: fixture.weights, inputs: feeds, backend } })
+        }
         if (data.id !== id) return
         if (data.error) finish(new Error(data.error))
         if (data.result) finish(undefined, data.result.packets)
@@ -48,7 +56,7 @@ async function compareHead(page) {
       results.push({ reference, layouts })
     }
     return results
-  }, { entry, fixture })
+  }, { entry, fixture, identity })
   for (const { reference, layouts } of outcomes) {
     assert(reference.every(tensor => tensor.values.every(Number.isFinite)))
     for (const layout of layouts) assert.deepEqual(layout, reference)
@@ -100,6 +108,7 @@ async function main() {
     ]))
     await panel.getByRole('button', { name: /^9a\./ }).click()
     await panel.getByText(/JSPI 利用可能.*Asyncify 利用可能/).first().waitFor({ timeout: 90000 })
+    console.log('PASS: published parent, Stage 1–3 and runtime Workers use build', identity.build, 'protocol', identity.protocol)
     await panel.getByRole('combobox', { name: /外部重みの供給経路/ }).selectOption('A')
     const budget = panel.getByRole('spinbutton', { name: /メモリ予算/ })
     await budget.fill('0.001')
