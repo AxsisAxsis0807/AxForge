@@ -1236,3 +1236,10 @@ Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全�
 固定配布元の `tokenizer.json`、`tokenizer_config.json`、`chat_template.jinja` の取得はすべて HTTP 403。固定モデルでの完全互換性、iPhone の実測時間・RAM・OOM は未確認。実機または固定キャッシュを保持するブラウザーで比較ログを取得し、固定モデルで一致を確認するまでは本番で独立版を有効にしない。固定モデル・リビジョン・Output Head・1536 MiB／256 MiB は維持。
 
 実装コミット `c95cff72d16d8f84a7f69ed78806b5a004d8418d`。TypeScript、親子 Production Build、同一ビルド識別子、ライブラリ版の重複排除、JSPI／Asyncify の Phase 1-1 初期化分離、経路 A のクロスサイト File 供給、経路 B の一時 OPFS、経路 C の Sequential、小型分割推論と Prefill、予算と GPU Governor、Worker 停止・再実行、OPFS 範囲再開・原本保持・復旧 UI の回帰を確認。合成 Tokenizer の初回試験ではフィクスチャに `decoder: null` 等の必須フィールドがなく失敗し、フィクスチャ修正後に独立・従来の両経路と12ケースが合格した。
+
+
+## iPhone 16e preset (2026-12-22)
+- Preset settings, budget/runtime persistence, mandatory Output Head check and automatic device preparation implemented; real 4B consent remains manual.
+- Clear preset request on backend switch (dc1fb3f) to prevent unintended replay on remount.
+- Prior CI at 6322ba6 succeeded (51011146438). Final revision CI and iPhone real-device validation pending.
+- Deferred under 80% policy: persistence of custom URLs and lifecycle profile, minor UI improvements. No model or precision change.
