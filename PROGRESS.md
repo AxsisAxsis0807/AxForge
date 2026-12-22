@@ -1243,3 +1243,11 @@ Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全�
 - Clear preset request on backend switch (dc1fb3f) to prevent unintended replay on remount.
 - Prior CI at 6322ba6 succeeded (51011146438). Final revision CI and iPhone real-device validation pending.
 - Deferred under 80% policy: persistence of custom URLs and lifecycle profile, minor UI improvements. No model or precision change.
+
+## 2026-12-22 · PR #13 マージ後の公開復旧
+
+- 対象ソースと公開ビルド ID はともに `38869ca6d01bd7068466541b626e227ad037cf57`。通信プロトコルは `3`。マージ時の親配備は成功していたが、子との照合と公開スモークが試験ブランチに限定され、`main` ではスキップされていた。復旧前の子2リポジトリの配備コミット `62c991e573215207d5188a54ad39b078b8793a57` のマニフェストは別ビルド `bb5a26b703d9b0be01ca896fd3f97383ea6e2c5a` を示していた。 [マージ時の Actions](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51011947352)
+- 同じ Actions 実行から親用・子用の成果物を取得し、識別情報が一致することを確認した。子2サイトには同一コミット `0f92bc7ced88b087f592d532a55a425cb1202abe` で配備し、既存ハッシュ付き資産を保持した。親は直前に公開された成果物を照合し、ハッシュ付き資産48パスを引き継いで再公開した。 [成果物生成](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013077989) · [Stage 1・3 配備](https://github.com/axforge-prep/axforge-stage/actions/runs/51013538185) · [Stage 2 配備](https://github.com/axforge-runtime/axforge-stage/actions/runs/51013540218) · [親の配備](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013777238)
+- 公開URLのマニフェスト、HTML・JS・WASM を照合し、Chromium で親・Stage 1〜3・実行 Worker が上記 ID とプロトコルで稼働することを確認した。JSPI／Asyncify の小型分割比較、予算超過時の拒否、停止・解放、テスト用 OPFS ファイルの保持も合格した。 [親](https://axsisaxsis0807.github.io/AxForge/) · [Stage 1・3](https://axforge-prep.github.io/axforge-stage/iframe-stage.html) · [Stage 2](https://axforge-runtime.github.io/axforge-stage/iframe-stage.html) · [公開検証ログ](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013777238/job/157497079254)
+- 公開先のオリジンを維持し、OPFS の削除や移行は実行していない。プリセット、安全条件、実行コードは配備対象コミットのまま使用した。利用者端末にある実4Bキャッシュの再読込は未検証。
+- 再発防止として親単独の push 時自動配備を廃止した。`main` の手動配備で候補 Actions 実行を指定し、同一実行の親子成果物、公開中の子2サイト、直前の親成果物を照合してから親を公開する。配備後の公開スモークも同じ実行で行う。 [公開手順](docs/iphone-iframe-trial.md#既存3サイトの更新順序)
