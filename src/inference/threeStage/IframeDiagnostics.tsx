@@ -16,7 +16,8 @@ function savedSettings(): Record<string, unknown> {
 function savedNumber(key: string, fallback: string): string {
   const value = savedSettings()[key]; return typeof value === 'string' && value.trim() && Number.isFinite(Number(value)) && Number(value) >= 0 ? value : fallback
 }
-export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunning }: {
+export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunning, presetRequest = 0 }: {
+  presetRequest?: number
   disabled: boolean
   headBudgetPassed: boolean
   onRunning: (value: boolean) => void
@@ -98,6 +99,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   useEffect(() => {
     try { localStorage.setItem(settingsKey, JSON.stringify({ budgetMiB, reserveMiB, route, runtime })) } catch { /* Storage unavailable; manual settings remain usable. */ }
   }, [budgetMiB, reserveMiB, route, runtime])
+  const handledPreset = useRef(0)
+  const [pendingPreset, setPendingPreset] = useState(false)
   const connected = stages.length === 3 && stages.every(stage => stage.state === '待機中')
   const live = stages.some(stage => !stage.state.endsWith('解放済み'))
 
@@ -303,6 +306,20 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
     }
   }
 
+  useEffect(() => {
+    if (!presetRequest || handledPreset.current === presetRequest || disabled || busy || live || !headBudgetPassed) return
+    handledPreset.current = presetRequest
+    setUrls(['https://axforge-prep.github.io/axforge-stage/iframe-stage.html', 'https://axforge-runtime.github.io/axforge-stage/iframe-stage.html', 'https://axforge-prep.github.io/axforge-stage/iframe-stage.html'])
+    setBudgetMiB('1536'); setReserveMiB('256'); setRoute('A'); setRuntime('JSPI')
+    setProfile('Ultra Low Memory'); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
+    setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
+    setPendingPreset(true)
+  }, [presetRequest, disabled, busy, live, headBudgetPassed])
+  useEffect(() => {
+    if (!pendingPreset || disabled || busy || live || !headBudgetPassed || operation.current) return
+    setPendingPreset(false)
+    void start('prepare-device')
+  }, [pendingPreset, disabled, busy, live, headBudgetPassed, budgetMiB, reserveMiB, route, runtime, urls])
   const routeA = routeSupported(environments, 'A')
   const routeB = routeSupported(environments, 'B')
   const routeReady = route === 'A' ? routeA : routeB
