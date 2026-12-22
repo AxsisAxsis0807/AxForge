@@ -137,7 +137,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'failedPhase', 'parentVisibility', 'childVisibility', 'childMilliseconds', 'frameWidth', 'frameHeight', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error', 'status', 'physicalRelease', 'observedWasmBytes',
         'moduleLoads', 'wasmInstantiationAttemptsObserved', 'wasmInstancesObserved', 'smallProbeSessionCreates',
         'fixtureSessionCreates', 'modelSessionCreates', 'moduleLoadMilliseconds', 'wasmInstantiationMillisecondsObserved',
-        'workersCreated', 'workersTerminated']
+        'workersCreated', 'workersTerminated', 'count', 'bytes', 'copiedBytes', 'avoidedCopyBytes', 'directOutputs', 'transferMode']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
