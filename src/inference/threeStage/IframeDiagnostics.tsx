@@ -137,11 +137,11 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'failedPhase', 'parentVisibility', 'childVisibility', 'childMilliseconds', 'frameWidth', 'frameHeight', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error', 'status', 'physicalRelease', 'observedWasmBytes',
         'moduleLoads', 'wasmInstantiationAttemptsObserved', 'wasmInstancesObserved', 'smallProbeSessionCreates',
         'fixtureSessionCreates', 'modelSessionCreates', 'moduleLoadMilliseconds', 'wasmInstantiationMillisecondsObserved',
-        'workersCreated', 'workersTerminated']
+        'workersCreated', 'workersTerminated', 'token', 'contextTokens', 'stateBytes', 'stateTensors', 'logitsBytes', 'workerId', 'target']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
-      if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算')) flush()
+      if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算') || phase === '実 4B トークン計算完了') flush()
       else if (saveTimer.current === undefined) saveTimer.current = window.setTimeout(flush, 1000)
     }
   }
