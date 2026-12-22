@@ -9,6 +9,13 @@ import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } fro
 import type { WeightRoute } from './stagedInference'
 import type { Backend, JournalEvent, TokenCount } from './protocol'
 
+const settingsKey = 'axforge-iframe-settings-v1'
+function savedSettings(): Record<string, unknown> {
+  try { const value = JSON.parse(localStorage.getItem(settingsKey) ?? '{}'); return value && typeof value === 'object' ? value : {} } catch { return {} }
+}
+function savedNumber(key: string, fallback: string): string {
+  const value = savedSettings()[key]; return typeof value === 'string' && value.trim() && Number.isFinite(Number(value)) && Number(value) >= 0 ? value : fallback
+}
 export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunning }: {
   disabled: boolean
   headBudgetPassed: boolean
@@ -26,10 +33,10 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const [preparationStarted, setPreparationStarted] = useState<number>()
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [output, setOutput] = useState<number[] | { ids: number[]; text: string }>()
-  const [budgetMiB, setBudgetMiB] = useState('1536')
-  const [reserveMiB, setReserveMiB] = useState('256')
-  const [route, setRoute] = useState<WeightRoute>('A')
-  const [runtime, setRuntime] = useState<Backend>('JSPI')
+  const [budgetMiB, setBudgetMiB] = useState(() => savedNumber('budgetMiB', '1536'))
+  const [reserveMiB, setReserveMiB] = useState(() => savedNumber('reserveMiB', '256'))
+  const [route, setRoute] = useState<WeightRoute>(() => savedSettings().route === 'B' ? 'B' : 'A')
+  const [runtime, setRuntime] = useState<Backend>(() => savedSettings().runtime === 'Asyncify' ? 'Asyncify' : 'JSPI')
   const [profile, setProfile] = useState<LifecycleProfile>('Ultra Low Memory')
   const [chunkedPrefill, setChunkedPrefill] = useState(false)
   const [prompt, setPrompt] = useState(fixedTrialPrompt)
@@ -88,6 +95,9 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
     }, 250)
     return () => window.clearInterval(timer)
   }, [preparationStarted])
+  useEffect(() => {
+    try { localStorage.setItem(settingsKey, JSON.stringify({ budgetMiB, reserveMiB, route, runtime })) } catch { /* Storage unavailable; manual settings remain usable. */ }
+  }, [budgetMiB, reserveMiB, route, runtime])
   const connected = stages.length === 3 && stages.every(stage => stage.state === '待機中')
   const live = stages.some(stage => !stage.state.endsWith('解放済み'))
 
