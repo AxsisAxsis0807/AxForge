@@ -1259,3 +1259,18 @@ Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全�
 - 修正コミット: `88f16fce31ea636a31c92c62933880723493f771`。GPUDevice finalizer で投入済み queue work の完了を最大10秒待機し、失敗時も destroy を実行する。失敗は ResourceScope に伝播する。
 - 物理 RAM 回収は未確認。モデル、精度、OPFS、予算、JSPI policy は変更なし。
 - CI・iPhone 実機・回帰監査は未実施。次工程は同一条件での1-token比較と解放ログ確認。マージ保留。
+
+## 第1工程 · GPU Queue Drain 監査 (2026-12-22)
+
+- 監査開始点は `fix/gpu-queue-drain` の `c969bac9f27427bfbb0365bef85c5d30407bcc7a`。既存 Drain は `88f16fce31ea636a31c92c62933880723493f771`、今回の実装とテストは `84db3ccaa1b20b80af0fcc2b120a3d987dfad403`。第1工程の差分を `main` 宛てのドラフトに集約した。 [PR #15](https://github.com/AxsisAxsis0807/AxForge/pull/15)
+- キュー完了と GPU デバイス喪失を並行監視し、同時に通知された喪失や、観測済み GPU 障害も Drain 失敗として扱う。タイムアウトは10秒。Drain の成功・失敗にかかわらずデバイス破棄を要求し、結果を別イベントに記録する。推論や初期化がすでに失敗している場合は元のエラーを返し、解放エラーの詳細は Memory Sweeper の診断に残す。推論成功後の解放失敗は Worker の失敗として返す。
+- 固定 Qwen3.5 4B q4f16 のリビジョン・精度設定、OPFS のパス・読み取り方式・キャッシュ回復処理、1536 MiB の予算・256 MiB の安全余裕をコード差分で照合した。iPhone のメモリ予算は実測待ち。
+- Node.js 24.22.3 で Drain の模擬テスト7件、GPU Governor、three-stage-core、iframe-memory、iframe-deployment が合格。TypeScript と親子の Production Build は成功。同一ビルド ID と親オリジンを CI 設定に合わせて指定した再実行で親子成果物の照合も合格。
+- Chromium 156 / SwiftShader では JSPI・Asyncify の小型分割 ONNX の出力が未分割グラフと一致。セッション解放、Drain 開始・完了、デバイス破棄要求、Worker 終了要求の順序を各実行で照合した。成果物の識別と不一致の拒否、初期化失敗後の別 Worker での再試行、Head の事前検査も合格。
+- Deep Research の原文は対象ブランチと接続済み Drive の AxForge 検索から確認できなかった。上記の判断はブランチ内の検証候補記録、実装差分、実行したテストに基づく。iPhone での固定モデル1トークン比較、実機 GPU・物理 RAM の回収と予算内動作、利用者の既存実4B OPFS キャッシュの再利用は未確認。Drain 完了とデバイス破棄要求は物理解放の確認に含めない。
+- 強制停止・ページ離脱時は既存どおり親が Worker を終了するため Drain 完了を保証しない。通常解放とは別の停止経路であり、80%方針により停止プロトコルの変更と軽微な性能調整は延期する。実機では同一設定・既存 OPFS キャッシュで修正前後の1トークン出力と解放ログを比較し、物理メモリを計測する。
+- 既存の `three-stage.cjs`、`inference-initialization.cjs`、`cache-recovery.cjs`、`cache-recovery-ui.cjs` と合成 Tokenizer 比較12ケースが Chromium で合格。OPFS の範囲再開、キャンセル時の既存ファイル保持、復旧 UI を合成データで検証した。
+- iframe 回帰テストの旧設定では、小型テストの総予算を既定の安全余裕より小さくしていたため実行ボタンが無効になった。テスト入力を「256 MiB＋従来の使用可能量」に変更した。実装側の予算設定は同一。テスト修正コミット `8770f6c5cf6f3f89273a646a68e390b671164ad9`。
+- 未修正のテスト入力による開始ボタンの無効化は、監査開始点 `c969bac9f27427bfbb0365bef85c5d30407bcc7a` でも再現した。既定経路 A／JSPI とテストの前提 B／Asyncify の差も確認し、テストが経路とランタイムを明示するようにした。テスト修正コミット `2d937189efe802826da12955dfa48d36a04fc4ad`。
+- 修正後の `iframe-inference.cjs` は同一サイト・別サイトの両モードで終了コード0。同一サイトで B／Asyncify・JSPI の出力一致、予算拒否、一時 OPFS の片付け、転送中断、既存ファイル保持、接続タイムアウト後の再実行を確認。別サイトで埋め込み OPFS 拒否下の A／JSPI File 供給、出力・状態一致、不正メタデータの拒否、既存ファイル保持を確認。いずれも Chromium／SwiftShader と小型合成データによる結果。
+- 検証は Cloud のローカル実行。GitHub Actions の実行結果と iPhone 実機結果は未確認のため、PR はドラフト。
