@@ -276,7 +276,7 @@ export default function ThreeStageDiagnostics({ onRunning }: { onRunning: (value
     {copyStatus && <p role="status">{copyStatus}</p>}
     {copyText && <textarea aria-label="三段階診断コピー用" rows={6} readOnly value={copyText} />}
     <button disabled={blocked || iframeSelected} onClick={() => void start('head', true)}>iPhone 16e プリセット適用・事前検査開始</button>
-    <button disabled={blocked} onClick={() => setIframeSelected(value => !value)}>
+    <button disabled={blocked} onClick={() => { setPresetRequest(0); setIframeSelected(value => !value) }}>
       {iframeSelected ? '8. Sequential Worker Backend に戻す' : '8. Cross-Site Iframe Backend を選択'}
     </button>
     {iframeSelected && <IframeDiagnostics presetRequest={presetRequest} disabled={running || repairing} headBudgetPassed={headBudgetPassed} onRunning={value => {
