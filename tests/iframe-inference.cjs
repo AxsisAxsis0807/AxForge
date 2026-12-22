@@ -310,12 +310,14 @@ async function main() {
     }
     await ready.waitFor({ timeout: 45_000 })
     const budget = iframePanel.getByRole('spinbutton', { name: /メモリ予算/ })
+    // Keep the default 256 MiB reserve in the small-budget scenarios.
+    const setAvailableBudget = availableMiB => budget.fill(String(256 + availableMiB))
     const route = iframePanel.getByRole('combobox', { name: /外部重みの供給経路/ })
     const supply = iframePanel.getByRole('button', { name: /^14\./ })
     const ranStaged = () => iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ }).waitFor({ timeout: 45_000 })
     if (crossSite) {
       await iframePanel.getByText(/Worker 利用可能.*OPFS 利用不可/).first().waitFor()
-      await budget.fill('32')
+      await setAvailableBudget(32)
       assert.equal(await supply.isDisabled(), true)
       await route.selectOption('A')
       const fixture = await page.evaluate(async () => {
@@ -420,10 +422,10 @@ async function main() {
     assert.equal(await iframePanel.getByRole('button', { name: /^15\./ }).isDisabled(), true)
     assert.equal(await iframePanel.getByRole('button', { name: /^16\./ }).isDisabled(), true)
     assert.equal(await iframePanel.getByRole('button', { name: /^19\./ }).isDisabled(), true)
-    await budget.fill('0.001')
+    await setAvailableBudget(0.001)
     await supply.click()
     await iframePanel.getByRole('alert').filter({ hasText: '管理対象メモリが予算を超えます' }).waitFor()
-    await budget.fill('32')
+    await setAvailableBudget(32)
     await supply.click()
     await ranStaged()
     await iframePanel.getByRole('button', { name: /^12\./ }).click()
@@ -466,14 +468,14 @@ async function main() {
     }
     console.log('PASS: staged Asyncify exact outputs, phase serialization, budget refusal, bounded chunks and temporary OPFS cleanup')
     if (await page.evaluate(() => typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function')) {
-      await budget.fill('32')
+      await setAvailableBudget(32)
       await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('JSPI')
       await supply.click()
       await ranStaged()
       console.log('PASS: staged JSPI virtual Blob range reads and exact outputs')
     }
     await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('Asyncify')
-    await budget.fill('32')
+    await setAvailableBudget(32)
     const stageOne = () => page.frames().find(frame => frame.url().startsWith(stages[0].origin + stagePath))
     const retainedFile = 'retained-fixture'
     await stageOne().evaluate(async name => {
