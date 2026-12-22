@@ -1314,3 +1314,14 @@ Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全�
 ### iPhone 16e Safari の未検証項目
 
 PR #15 と今回の候補を同じ端末・同じ設定で比較する。既存 OPFS を保持し、A／JSPI・Ultra Low Memory・1536 MiB／256 MiB を選択する。親子のビルド ID を確認し、Output Head と環境／小型モデル／キャッシュを事前検査してから、同じ固定入力で実4Bの1トークンを試す。前後の生成 ID、処理開始と待機監視のログ、処理期限超過、WebGPU Device Lost、Tensor／ORT の解放結果、Drain と GPUDevice 破棄要求、Worker 終了、一時 OPFS の片付けと固定キャッシュの再利用を保存する。転送中と推論中の停止、再接続後の再実行も行う。可能なら端末側のピークメモリを併記し、論理上の解放とは別に扱う。固定実4Bの連続推論と通常チャットは未検証。 [実機操作手順](docs/iphone-iframe-trial.md#iphone-16e-safari-の実機操作)
+
+## 第2工程 · CPU 出力の二重コピー削減
+- 起点は `main` の `1baf0a69ba28f337a8aff289ec1be6e3ee463654`。実装・テストコミットは `71700f6e02a487abdd7f8f1867ddf305499eed9a`。PR #15 のコミットを含まない独立したドラフト。 [PR #16](https://github.com/AxsisAxsis0807/AxForge/pull/16)
+- 修正前は `getData()` で得たビューを AxForge の新規 `Uint8Array` に全量コピーし、そのバッファを転送した。固定 ORT Web `1.31.0-dev.20260914-8d85527a0`（パッケージ内のソースコミット `8d85527a010e294a26b274749f74294b2a32cec5`）では、`preferredOutputLocation: 'cpu'` かつ事前割り当てなしの数値出力で、各出力に新しい TypedArray を確保し、`HEAPU8.subarray` からその配列へコピーする。CPU の Tensor はその配列を参照し、ネイティブ Tensor は ORT の run 内で解放される。 [WASM の出力生成](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/wasm-core-impl.ts#L1041) · [Tensor への変換](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/session-handler-inference.ts#L32)
+- CPU／CPU-pinned の `getData(true)` は既存ビューを返す。GPU 等ではダウンロードを待ち、該当する場合にデバイス側の disposer を呼ぶ。CPU の `dispose()` は JS 側の参照を外す。新経路は確認済み CPU 出力にだけ `getData(true)` を使い、現行 WASM ヒープ、入力と全出力のバッファ同一性、ビュー範囲、共有・可変長を検査する。条件に合う固定長の全域 ArrayBuffer を Packet に渡し、Tensor・セッション・デバイスの解放処理後に既存の transfer list で転送する。 [getData と dispose](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/common/lib/tensor-impl.ts#L489)
+- ヒープ未観測、非 CPU 出力、入力／出力の別名参照、部分ビュー、共有、可変長、空ビューはビュー範囲をコピーする。非 CPU 経路のダウンロードと解放順は従来どおり。回収ログに出力数、総バイト数、コピー量、削減量、直接転送数、方式（`direct`、`copy`、`mixed`）を記録する。削減量は AxForge 側の追加コピーの計数。
+- Node.js 24.22.3 の新規テスト4件と既存 GPU Governor、three-stage-core、iframe-memory、iframe-deployment が合格。WASM ヒープ、入出力の別名参照、部分ビュー、SharedArrayBuffer、可変長、空ビュー、デタッチ済みデータ、読出失敗を含む。TypeScript、本番親子ビルド、成果物識別の照合も合格。
+- Chromium 156／SwiftShader で修正前と修正後の本番 Worker を比較。JSPI、Asyncify ともに小型 ONNX グラフの3出力（64 B）が型・形状・全バイトで一致。各実行で3出力を直接転送し、追加コピーは64 Bから0 B。ResourceScope の解放成功後に結果を受信した。
+- コード差分で Qwen3.5 4B q4f16、精度設定、既存 OPFS の扱い、1536 MiB の予算と256 MiBの安全余裕を照合。iPhone 実機での固定4B出力、実4Bキャッシュ再利用、ピーク RAM・実時間・予算内動作は未確認。実機では同じ OPFS キャッシュと入力でベースラインと比較する。80%方針により、所有権を証明できない出力の最適化は延期した。
+- バイト比較は `tests/cpu-output-transfer-browser.cjs`。修正後と `main` 起点を同じベースパスで別々にビルドし、`TEST_URL`／`TEST_STAGE_DIST` と `TEST_BASELINE_URL`／`TEST_BASELINE_STAGE_DIST` で各プレビュー URL と成果物ディレクトリを指定して実行した。
+- 既存 Chromium 回帰 `stage-worker.cjs`、`three-stage.cjs`、`cache-recovery.cjs` が合格。別サイト iframe の回帰も、第1工程側で予算と経路を明示したテストスクリプトを外部から使い、このブランチの本番成果物で合格。別サイトでの JSPI File 供給、出力・状態一致、一時リソースの解放、合成 OPFS ファイルの保持を確認した。第1工程側のテスト修正はこのブランチに含めていない。
