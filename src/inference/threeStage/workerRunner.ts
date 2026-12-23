@@ -115,7 +115,9 @@ export function retainedWorker(signal: AbortSignal, report: Reporter, label: str
         return
       }
       if (!ready) return
-      if ('error' in data && (!pending || data.id === pending.id)) throw new Error(data.error)
+      // A retained Worker exits on any job failure, including device loss while idle.
+      // Its terminal error can arrive while the parent is sending the next request.
+      if ('error' in data) throw new Error(data.error)
       if (!pending || data.id !== pending.id) return
       if ('event' in data) {
         report(label + ' · ' + data.event.phase, { ...data.event.values, workerId })

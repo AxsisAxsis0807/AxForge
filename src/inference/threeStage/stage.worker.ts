@@ -25,7 +25,10 @@ worker.onmessage = async ({ data }: MessageEvent<Request | RetainedRequest>) => 
         while (value.retained) {
           failed.signal.throwIfAborted()
           const next = await new Promise<RetainedRequest['next']>((resolve, reject) => {
-            const abort = () => reject(failed.signal.reason)
+            const abort = () => {
+              worker.onmessage = null
+              reject(failed.signal.reason)
+            }
             failed.signal.addEventListener('abort', abort, { once: true })
             worker.onmessage = ({ data }: MessageEvent<Request | RetainedRequest>) => {
               if (!('next' in data) || usedIds.has(data.id)) return
