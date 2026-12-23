@@ -11,7 +11,7 @@ import { graphIntegrity } from './integrity'
 import { collectOutputPackets } from './outputPackets'
 import { checkStorageBufferCacheMode } from './storageCache'
 import { ResourceScope } from './resourceScope'
-import { initialWasmBytes, MemoryBudget } from './memoryBudget'
+import { initialWasmBytes, MemoryBudget, type WorkerBudget } from './memoryBudget'
 import { uniqueWeightBytes, weightPlan, type WeightRange } from './weightRanges'
 import { openExternalWeights } from '../externalWeights'
 import { createInitializationTrace } from '../initializationTrace'
@@ -19,7 +19,7 @@ import { observeGpu } from '../gpuTrace'
 import { observeBlobReads, trackWeights } from '../weightProgress'
 import { embedding, hash, pinnedCacheFiles, plan, reconstruct } from './recipe'
 import { type Job, type Reporter, type Result } from './protocol'
-import { validatePacket, view, type Packet } from './tensors'
+import { validatePacket, view, type Packet, type Packets } from './tensors'
 
 export { buildIdentity } from './buildIdentity'
 export { transferList } from './tensors'
@@ -170,7 +170,14 @@ async function probe(report: Reporter): Promise<Result> {
   return { environment }
 }
 
-export async function run(job: Job, report: Reporter): Promise<Result> {
+export type RetainedInput = { inputs: Packets; governor: WorkerBudget }
+export type RetainedStage = {
+  budget: number
+  failed: AbortController
+  hold: (result: Result, step: (input: RetainedInput) => Promise<Result>) => Promise<Result>
+}
+
+export async function run(job: Job, report: Reporter, retention?: RetainedStage): Promise<Result> {
   if (job.kind === 'probe') return probe(report)
   if (job.kind === 'runtime-probe') {
     const trace = createInitializationTrace(snapshot => report('詳細計測', { trace: snapshot }))
@@ -281,6 +288,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
   }
   if (job.kind === 'tokenizer-candidate') throw new Error('Tokenizer 専用 Worker が必要です。')
   const isFixture = job.kind === 'fixture'
+  if (retention && !isFixture && job.kind !== 'embedding') throw new Error('このステージは常駐できません。')
   if (!isFixture) {
     checkRuntimeDiagnostic(job.runtimeDiagnostic, job.backend, self.location.origin)
     report('ORT 診断成果物照合完了', { completed: true, ...job.runtimeDiagnostic })
@@ -291,7 +299,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
   let graph: Uint8Array<ArrayBuffer>
   let paths: string[] = []
   report('Worker 起動確認', { completed: true })
-  const governor = job.governor
+  let governor = job.governor
   const guard = governor && new MemoryBudget(governor.limit, report, governor.reserve)
   if (governor) guard?.check('WASM 初期容量', { estimatedHost: governor.hostBytes, wasmInitialCapacity: initialWasmBytes }, '実行 Worker')
   report('グラフ準備')
@@ -338,7 +346,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
   const interval = setInterval(() => { trace.observeMemory(); trace.flush(); tracker?.flush() }, 1000)
   let initializationPhase: string | undefined = 'ORT module configuration'
   let jobFailed = false
-  const result: Result = {}
+  let result: Result = {}
   let sessionsCreated = 0
   let sessionsReleased = 0
   let observedBytesAfterRun: number | undefined
@@ -384,7 +392,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
           throw error
         }
       },
-      onFailure(error) { gpuFailure ??= error },
+      onFailure(error) { gpuFailure ??= error; retention?.failed.abort(gpuFailure) },
     })
     if (isFixture) {
       // The tiny ONNX may be placed on CPU by ORT. Exercise the diagnostic
@@ -460,46 +468,79 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     if (job.kind === 'decoder' && job.split) job.split.graph = new ArrayBuffer(0)
     graph = new Uint8Array(0)
     report('Memory Sweeper · グラフ・外部重み読み込み参照を解放')
-    if (session.inputNames.length !== Object.keys(job.inputs).length ||
-        session.inputNames.some(name => !Object.hasOwn(job.inputs, name))) throw new Error('セッション入力の名前が一致しません。')
-    for (const name of session.inputNames) {
-      validatePacket(job.inputs[name], stage?.inputs.find(s => s.name === name))
-      const tensor = ortTensor(ort.Tensor, job.inputs[name])
-      resources.own(tensor, '入力 Tensor', () => tensor.dispose())
-      feeds[name] = tensor
-      delete job.inputs[name]
-    }
-    report('推論開始')
-    const inferenceStarted = performance.now()
-    const discardFinalState = job.kind === 'decoder' && job.discardFinalState
-    // Select only outputs with consumers. ORT can omit collecting state into CPU outputs.
-    const outputNames = discardFinalState ? session.outputNames.filter(name => !name.startsWith('present')) : session.outputNames
-    const outputs = discardFinalState ? await session.run(feeds, outputNames) : await session.run(feeds)
-    inferenceMilliseconds = performance.now() - inferenceStarted
-    observedBytesAfterRun = trace.currentGpuBytes()
-    for (const tensor of Object.values(outputs)) resources.own(tensor, '出力 Tensor', () => tensor.dispose())
-    checkCapacity(0, trace.currentGpuBytes())
-    report('推論完了・CPU 出力回収', { completed: true, milliseconds: inferenceMilliseconds, target: job.kind })
-    for (const name of outputNames) {
-      const tensor = outputs[name]
-      if (job.kind === 'decoder' && name.startsWith('present')) {
-        const spec = stage!.outputs.find(s => s.name === name)
-        if (!spec || tensor.dims[0] !== 1 || (spec.shape.includes('total_sequence_length') && job.contextTokens !== undefined && tensor.dims[spec.shape.indexOf('total_sequence_length')] !== job.contextTokens)) {
-          throw new Error('継続状態の形状不一致: ' + name)
-        }
+    externalData = []
+    if (prepared) prepared.files = undefined
+    async function infer(inputs: Packets): Promise<Result> {
+      checkCapacity(0, trace.currentGpuBytes())
+      if (session.inputNames.length !== Object.keys(inputs).length ||
+          session.inputNames.some(name => !Object.hasOwn(inputs, name))) throw new Error('セッション入力の名前が一致しません。')
+      for (const name of session.inputNames) {
+        validatePacket(inputs[name], stage?.inputs.find(s => s.name === name))
+        const tensor = ortTensor(ort.Tensor, inputs[name])
+        resources.own(tensor, '入力 Tensor', () => tensor.dispose())
+        feeds[name] = tensor
+        delete inputs[name]
+      }
+      report('推論開始')
+      const inferenceStarted = performance.now()
+      const discardFinalState = job.kind === 'decoder' && job.discardFinalState
+      // Select only outputs with consumers. ORT can omit collecting state into CPU outputs.
+      const outputNames = discardFinalState ? session.outputNames.filter(name => !name.startsWith('present')) : session.outputNames
+      const outputs = discardFinalState ? await session.run(feeds, outputNames) : await session.run(feeds)
+      inferenceMilliseconds = performance.now() - inferenceStarted
+      observedBytesAfterRun = trace.currentGpuBytes()
+      for (const tensor of Object.values(outputs)) resources.own(tensor, '出力 Tensor', () => tensor.dispose())
+      checkCapacity(0, trace.currentGpuBytes())
+      report('推論完了・CPU 出力回収', { completed: true, milliseconds: inferenceMilliseconds, target: job.kind })
+      for (const name of outputNames) {
+        const tensor = outputs[name]
+        if (job.kind === 'decoder' && name.startsWith('present')) {
+          const spec = stage!.outputs.find(s => s.name === name)
+          if (!spec || tensor.dims[0] !== 1 || (spec.shape.includes('total_sequence_length') && job.contextTokens !== undefined && tensor.dims[spec.shape.indexOf('total_sequence_length')] !== job.contextTokens)) {
+            throw new Error('継続状態の形状不一致: ' + name)
+          }
 
+        }
+      }
+      const { packets, diagnostics } = await collectOutputPackets(outputs, outputNames, feeds, trace.currentWasmBuffer())
+      for (const name of outputNames) validatePacket(packets[name], stage?.outputs.find(s => s.name === name))
+      report('CPU 出力回収完了', { completed: true, ...diagnostics })
+      // Keep feeds and all returned tensors alive until packet ownership and aliases have been checked.
+      const tensors = new Set([...Object.values(outputs), ...Object.values(feeds)])
+      for (const tensor of tensors) await resources.release(tensor)
+      for (const name of Object.keys(feeds)) delete feeds[name]
+      observedBytesBeforeSessionRelease = trace.currentGpuBytes()
+      report('推論 Tensor 解放完了', { completed: true, count: tensors.size })
+      return { packets }
+    }
+    result = await infer(job.inputs)
+    if (retention) {
+      let prior: NonNullable<Result['gpuCounts']> | undefined
+      const resident = (value: Result) => {
+        const wasmBytes = trace.currentWasmBytes()
+        const gpu = trace.gpuMeasurements()
+        const gpuBytes = gpu?.bytesWithoutObservedDestroy
+        const residentBytes = wasmBytes === undefined || gpuBytes === undefined ? undefined : wasmBytes + gpuBytes
+        value.retained = residentBytes !== undefined && residentBytes <= retention.budget
+        report('常駐ステージ計測', { completed: true, residentBytes, wasmBytes, gpuBytes, retainedCpuTensorBytes: 0,
+          retained: value.retained, reservedBytes: retention.budget, physicalRelease: '未確認' })
+        if (gpu) {
+          const counts = { bindGroupsCreated: gpu.bindGroupsCreated, commandEncodersCreated: gpu.commandEncodersCreated,
+            commandBuffersFinished: gpu.commandBuffersFinished, queueSubmissions: gpu.queueSubmissions,
+            bufferBytesCreated: gpu.bufferBytesCreated, bufferBytesDestroyed: gpu.bufferBytesDestroyed, sessionsCreated, sessionsReleased }
+          value.gpuCounts = { ...counts }
+          if (prior) for (const key of Object.keys(counts) as (keyof typeof counts)[]) value.gpuCounts[key] -= prior[key]
+          prior = counts
+        }
+        return value
+      }
+      if (resident(result).retained) {
+        result = await retention.hold(result, async next => {
+          governor = next.governor
+          return resident(await infer(next.inputs))
+        })
       }
     }
-    const { packets, diagnostics } = await collectOutputPackets(outputs, outputNames, feeds, trace.currentWasmBuffer())
-    for (const name of outputNames) validatePacket(packets[name], stage?.outputs.find(s => s.name === name))
-    report('CPU 出力回収完了', { completed: true, ...diagnostics })
-    // Keep feeds and all returned tensors alive until packet ownership and aliases have been checked.
-    const tensors = new Set([...Object.values(outputs), ...Object.values(feeds)])
-    for (const tensor of tensors) await resources.release(tensor)
-    for (const name of Object.keys(feeds)) delete feeds[name]
-    observedBytesBeforeSessionRelease = trace.currentGpuBytes()
-    report('推論 Tensor 解放完了', { completed: true, count: tensors.size })
-    result.packets = packets
     return result
   } catch (error) {
     jobFailed = true
@@ -518,7 +559,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
         const gpu = trace.gpuMeasurements()
         if (gpu) {
           const { bindGroupsCreated, commandEncodersCreated, commandBuffersFinished, queueSubmissions, bufferBytesCreated, bufferBytesDestroyed } = gpu
-          result.gpuCounts = { bindGroupsCreated, commandEncodersCreated, commandBuffersFinished, queueSubmissions,
+          result.gpuCounts ??= { bindGroupsCreated, commandEncodersCreated, commandBuffersFinished, queueSubmissions,
             bufferBytesCreated, bufferBytesDestroyed, sessionsCreated, sessionsReleased }
           report('WebGPU ステージ計測', { ...gpu, sessionsCreated, sessionsReleased, inferenceMilliseconds,
             observedBytesAfterRun, observedBytesBeforeSessionRelease, completed: !jobFailed && failures.length === 0,

@@ -41,6 +41,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const [route, setRoute] = useState<WeightRoute>(() => savedSettings().route === 'B' ? 'B' : 'A')
   const [runtime, setRuntime] = useState<Backend>(() => savedSettings().runtime === 'Asyncify' ? 'Asyncify' : 'JSPI')
   const [profile, setProfile] = useState<LifecycleProfile>('Ultra Low Memory')
+  const [fixtureSteps, setFixtureSteps] = useState<1 | 2>(1)
   const [storageBufferCacheMode, setStorageBufferCacheMode] = useState<StorageBufferCacheMode>()
   const [chunkedPrefill, setChunkedPrefill] = useState(false)
   const [prompt, setPrompt] = useState(fixedTrialPrompt)
@@ -238,7 +239,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
           requireCheckpoint()
           const usedRuntime = route === 'A' ? 'JSPI' : runtime
           const result = await backend.runStaged(report, budgetBytes, usedRuntime, undefined, 1, route, reserveBytes,
-            false, undefined, 'Ultra Low Memory', undefined, storageBufferCacheMode)
+            false, undefined, 'Ultra Low Memory', undefined, storageBufferCacheMode, fixtureSteps)
           if (stopping.current) throw new Error('実機準備を停止しました。')
           setOutput(result)
           setSmallPass(true)
@@ -263,7 +264,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       } else {
         const result = await backend.runStaged(report, budgetBytes, route === 'A' ? 'JSPI' : runtime,
           kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined, profile,
-          typeof kind === 'number' ? requireCheckpoint : undefined, storageBufferCacheMode)
+          typeof kind === 'number' ? requireCheckpoint : undefined, storageBufferCacheMode, fixtureSteps)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
         else { setPassed(kind); setFirstTrial(true) }
@@ -326,7 +327,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
     handledPreset.current = presetRequest
     setUrls(['https://axforge-prep.github.io/axforge-stage/iframe-stage.html', 'https://axforge-runtime.github.io/axforge-stage/iframe-stage.html', ''])
     setBudgetMiB('1536'); setReserveMiB('256'); setRoute('A'); setRuntime('JSPI')
-    setProfile('Ultra Low Memory'); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
+    setProfile('Ultra Low Memory'); setFixtureSteps(1); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
     setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
     setPendingPreset(true)
   }, [presetRequest, disabled, busy, live, headBudgetPassed])
@@ -367,7 +368,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       <button disabled={disabled || busy || live} onClick={() => {
         setUrls(["https://axforge-prep.github.io/axforge-stage/iframe-stage.html", "https://axforge-runtime.github.io/axforge-stage/iframe-stage.html", ""])
         setBudgetMiB("1536"); setReserveMiB("256"); setRoute("A"); setRuntime("JSPI")
-        setProfile("Ultra Low Memory"); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
+        setProfile("Ultra Low Memory"); setFixtureSteps(1); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
         setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
       }}>iPhone 16e 安定動作優先プリセットを適用</button>
       <button disabled={disabled || busy || live || !budgetSet || missingStageUrl}
@@ -416,10 +417,20 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         onChange={event => { setChunkedPrefill(event.target.checked); setPassed(0) }} /> 実験用の64トークン分割 prefill
     </label>
     <label>実験用のリソース再利用
-      <select value={profile} disabled={busy || disabled || !firstTrial} onChange={event => {
-        setProfile(event.target.value as LifecycleProfile); setPassed(0)
+      <select value={profile} disabled={busy || disabled} onChange={event => {
+        const next = event.target.value as LifecycleProfile
+        if (next === 'Retained Stages' || profile === 'Retained Stages') {
+          setSmallPass(false); setCachePass(false); setConfirmed(false)
+        }
+        if (next === 'Retained Stages') setFixtureSteps(2)
+        setProfile(next); setPassed(0)
       }}>
-        {lifecycleProfiles.map(value => <option key={value}>{value}</option>)}
+        {lifecycleProfiles.map(value => <option key={value} disabled={!firstTrial && (value === 'Balanced' || value === 'Performance')}>{value}</option>)}
+      </select>
+    </label>
+    <label>小型試験のステップ数
+      <select value={fixtureSteps} disabled={busy || disabled} onChange={event => setFixtureSteps(event.target.value === '2' ? 2 : 1)}>
+        <option value="1">1</option><option value="2">2</option>
       </select>
     </label>
     <label>実4B の入力

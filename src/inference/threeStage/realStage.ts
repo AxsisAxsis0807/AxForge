@@ -10,7 +10,7 @@ import { chunkLimit, scratchDirectory, weightPlan } from './weightRanges'
 import { transferList, type Packets } from './tensors'
 import type { Job, Reporter, Result } from './protocol'
 import { checkBlobWeights } from './stagedWeights'
-import { workerRunner } from './workerRunner'
+import { retainedWorker, workerRunner } from './workerRunner'
 
 export const embeddingInputs: TensorSpec[] = [{ name: 'input_ids', elem_type: 7, shape: [1, 'sequence_length'] }]
 const embeddingOutputs: TensorSpec[] = [plan.stages[0].inputs.find(spec => spec.name === embedding.output)!]
@@ -60,6 +60,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
   } & ({ mode: 'direct'; files: File[] } |
     { mode: 'disk'; writer: Worker; unlock: () => void; lock: Promise<unknown> })
   let transaction: Transaction | undefined
+  let resident: { target: number; worker: ReturnType<typeof retainedWorker> } | undefined
   const diagnostics = new Map<'JSPI' | 'Asyncify', RuntimeDiagnostic>()
   let certifiedHead: StageCertification | undefined
   let certifying = false
@@ -68,9 +69,15 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
   let cleanupInProgress: Promise<void> | undefined
   let epoch = 0
   let writerRequest = 0
-  const cancel = () => {
+  async function dropResident(cancel = false) {
+    const previous = resident
+    resident = undefined
+    await previous?.worker.close(cancel)
+  }
+  const cancel = async () => {
     epoch++
-    return cleanup()
+    const results = await Promise.allSettled([dropResident(true), cleanup()])
+    for (const result of results) if (result.status === 'rejected') throw result.reason
   }
 
   function cleanup() {
@@ -175,6 +182,10 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       await cancel()
       return {}
     }
+    if (request.action === 'release-retained') {
+      await dropResident()
+      return {}
+    }
     const generation = epoch
     if (request.action === 'certify-head') {
       if (stage !== 3 || transaction || cleanupInProgress || certifying) throw new Error('Output Head の照合を開始できません。')
@@ -209,6 +220,30 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       return { graph: graph.buffer, bytes: weights.bytes }
     }
     if ((target === 4 ? 3 : Math.abs(target) || 1) !== stage) throw new Error('実行側 iframe のステージ不一致。')
+    const governor = request.governor as WorkerBudget | undefined
+    function checkGovernor(value: WorkerBudget | undefined): asserts value is WorkerBudget {
+      if (!value || ![value.limit, value.reserve, value.hostBytes].every(Number.isSafeInteger) ||
+          value.limit < 1 || value.reserve < 0 || value.hostBytes < 0 || value.reserve + value.hostBytes >= value.limit) {
+        throw new Error('実行側メモリ予算の形式が不正です。')
+      }
+    }
+    if (request.action === 'resume') {
+      if (!resident || resident.target !== target || transaction || cleanupInProgress) throw new Error('常駐セッションがありません。')
+      checkGovernor(governor)
+      const current = resident
+      const spec = graphSpec(target)
+      const inputs = checkedPackets(request.packets, spec.inputs)
+      try {
+        const result = await current.worker.run({ inputs, governor }, transferList(inputs))
+        if (!result.retained && resident === current) resident = undefined
+        return { packets: checkedPackets(result.packets, spec.outputs), retained: result.retained, gpuCounts: result.gpuCounts }
+      } catch (error) {
+        if (resident === current) {
+          await dropResident(true).catch(cleanupError => report('常駐解放失敗', { error: String(cleanupError) }))
+        }
+        throw error
+      }
+    }
     if (request.action === 'begin') {
       await cleanupInProgress
       if (transaction || certifying || generation !== epoch) throw new Error('実行側 iframe は処理中です。')
@@ -316,19 +351,28 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         : target === 0
         ? { kind: 'embedding', backend, inputs, runtimeDiagnostic }
         : { kind: 'decoder', stage: target, backend, inputs, runtimeDiagnostic, split: active.override ? { part: active.override, graph: active.graph } : undefined, contextTokens: contextTokens as number, discardFinalState: request.discardFinalState === true }
-      const governor = request.governor as WorkerBudget | undefined
-      if (!governor || ![governor.limit, governor.reserve, governor.hostBytes].every(Number.isSafeInteger) ||
-          governor.limit < 1 || governor.reserve < 0 || governor.hostBytes < 0 || governor.reserve + governor.hostBytes >= governor.limit) {
-        throw new Error('実行側メモリ予算の形式が不正です。')
-      }
+      checkGovernor(governor)
       const graph = active.graph
-      active.running = workerRunner(active.abort.signal, report)(
-        { ...job, governor, storageBufferCacheMode, prepared: { graph, maxRead: active.weights.largestRead, files: active.mode === 'direct' ? active.files : undefined } }, [graph, ...transferList(inputs)], 'iframe Stage ' + stage)
+      const workerJob = { ...job, governor, storageBufferCacheMode,
+        prepared: { graph, maxRead: active.weights.largestRead, files: active.mode === 'direct' ? active.files : undefined } }
+      const transfers = [graph, ...transferList(inputs)]
+      const label = 'iframe Stage ' + stage
+      const retainBytes = request.retainBytes
+      if (retainBytes !== undefined) {
+        if (resident || (target !== 0 && target !== -1) || typeof retainBytes !== 'number' || !Number.isSafeInteger(retainBytes) ||
+            retainBytes <= 0 || retainBytes >= governor.limit - governor.reserve) throw new Error('常駐ステージ予算が不正です。')
+        const worker = retainedWorker(signal, report, label)
+        resident = { target, worker }
+        active.running = worker.start(workerJob, retainBytes, transfers)
+      } else {
+        active.running = workerRunner(active.abort.signal, report)(workerJob, transfers, label)
+      }
       const result = await active.running
+      if (retainBytes !== undefined && !result.retained) resident = undefined
       const packets: Packets = checkedPackets(result.packets, spec.outputs.filter(output =>
         !('discardFinalState' in job && job.discardFinalState && output.name.startsWith('present'))))
       await cleanup()
-      return { packets, gpuCounts: result.gpuCounts }
+      return { packets, retained: result.retained, gpuCounts: result.gpuCounts }
     } catch (error) {
       try {
         if (transaction === active) await cleanup()
@@ -336,6 +380,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       } catch (cleanupError) {
         report('ステージ解放失敗', { completed: false, error: String(cleanupError) })
       }
+      if (request.retainBytes !== undefined) await dropResident(true).catch(cleanupError => report('常駐解放失敗', { error: String(cleanupError) }))
       throw error
     } finally {
       active.ioBusy = false

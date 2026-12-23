@@ -9,7 +9,7 @@ export function fixtureInputs() {
   return { x: float32([0, 1, 2, 3], [4]), state: float32([1, 1, 1, 1], [4]) }
 }
 
-export function compareFixture(reference: Packets, output: Packets, report: Reporter) {
+export function compareFixture(reference: Packets, output: Packets, report: Reporter, initial = true) {
   for (const name of ['y', 's1']) {
     const a = new Uint8Array(reference[name].buffer)
     const b = new Uint8Array(output[name].buffer)
@@ -18,7 +18,7 @@ export function compareFixture(reference: Packets, output: Packets, report: Repo
     }
   }
   const values = [...new Float32Array(output.y.buffer)]
-  if (values.join(',') !== '8,11,14,17') throw new Error('小型の期待値と一致しません。')
+  if (initial && values.join(',') !== '8,11,14,17') throw new Error('小型の期待値と一致しません。')
   report('小型比較合格', { output: values, state: [...new Float32Array(output.s1.buffer)] })
   return values
 }
