@@ -56,6 +56,7 @@ export async function runStagedJob(
   let prepared: ArrayBuffer | undefined
   let begun = false
   let completed = false
+  let failed = false
   let removeSample: (() => Promise<void>) | undefined
   const files = new Map<string, File>()
   if (route === 'A' && job.backend !== 'JSPI') throw new Error('経路 A には JSPI が必要です。')
@@ -200,16 +201,29 @@ export async function runStagedJob(
       transferBytes: repliesBytes(reply.packets) })
     return { packets: checkedPackets(reply.packets, spec.outputs.filter(output =>
       !(job.kind === 'decoder' && job.discardFinalState && output.name.startsWith('present')))) }
+  } catch (error) {
+    failed = true
+    throw error
   } finally {
     prepared = undefined
     files.clear()
+    const settleCleanup = async (phase: string, work: () => Promise<void>) => {
+      try {
+        await work()
+      } catch (error) {
+        report(phase, { context: executionOrigin, stage, route, completed: false, error: String(error) })
+        if (!failed) throw error
+      }
+    }
     try {
       if (begun && !completed) {
-        await command(stage, id, { action: 'cancel' })
-        report('ステージ解放要求の応答確認', { context: origins[stage - 1], stage, route, completed: true })
+        await settleCleanup('ステージ解放要求失敗', async () => {
+          await command(stage, id, { action: 'cancel' })
+          report('ステージ解放要求の応答確認', { context: executionOrigin, stage, route, completed: true })
+        })
       }
     } finally {
-      await removeSample?.()
+      if (removeSample) await settleCleanup('小型試験用 OPFS の解放失敗', removeSample)
     }
   }
 }

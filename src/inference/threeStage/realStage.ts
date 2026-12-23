@@ -97,7 +97,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         }
       }
     } finally {
-      active.writer.terminate()
+      if (!active.sealed) active.writer.terminate()
     }
     try {
       const root = await navigator.storage.getDirectory()
@@ -233,11 +233,12 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         acquired(!!lock)
         if (lock) await hold
       })
+      let active: Extract<Transaction, { mode: 'disk' }> | undefined
       try {
         if (!await Promise.race([ready, lock.then(() => false)])) throw new Error('一時重み領域は別の実行で使用中です。')
         signal.throwIfAborted()
         if (generation !== epoch) throw new DOMException('外部重み供給を停止しました。', 'AbortError')
-        const active = transaction = { mode: 'disk', target, id: request.runId, graph: graph.buffer, override, weights, writer, offset: 0, index: 0,
+        active = transaction = { mode: 'disk', target, id: request.runId, graph: graph.buffer, override, weights, writer, offset: 0, index: 0,
           sealed: false, writeMilliseconds: 0, ioBusy: false, unlock, lock, abort: new AbortController() }
         await io(active, { kind: 'identity' })
         report('一時保存 Worker 成果物照合完了', { completed: true })
@@ -249,8 +250,13 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         active.abort.signal.throwIfAborted()
         return { bytes: weights.bytes }
       } catch (error) {
-        if (transaction?.mode === 'disk' && transaction.writer === writer) await cleanup()
-        else { writer.terminate(); unlock(); await lock }
+        try {
+          if (!active) { writer.terminate(); unlock(); await lock }
+          else if (transaction === active) await cleanup()
+          else await cleanupInProgress
+        } catch (cleanupError) {
+          report('一時重みの解放失敗', { completed: false, error: String(cleanupError) })
+        }
         throw error
       }
     }
@@ -280,6 +286,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
         if (active.mode !== 'disk' || active.sealed || active.index !== active.weights.ranges.length) throw new Error('外部重みが未完了です。')
         const started = performance.now()
         await io(active, { kind: 'seal' })
+        active.abort.signal.throwIfAborted()
         report('一時 OPFS 書き込み完了', { completed: true, milliseconds: active.writeMilliseconds + performance.now() - started, bytes: active.weights.bytes })
         active.writer.terminate()
         active.sealed = true
@@ -321,7 +328,12 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       await cleanup()
       return { packets }
     } catch (error) {
-      await cleanup()
+      try {
+        if (transaction === active) await cleanup()
+        else await cleanupInProgress
+      } catch (cleanupError) {
+        report('ステージ解放失敗', { completed: false, error: String(cleanupError) })
+      }
       throw error
     } finally {
       active.ioBusy = false
