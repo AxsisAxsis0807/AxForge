@@ -5,7 +5,7 @@ import { buildId } from '../protocol'
 import { CrossSiteIframeBackend, type StageStatus } from './iframeBackend'
 import { deploymentSites, fixedTrialPrompt } from './trial'
 import { stageIds } from './iframeProtocol'
-import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
+import { readIframeCheckpoint, readInterruptedIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
 import type { WeightRoute } from './stagedInference'
 import type { Backend, JournalEvent, TokenCount } from './protocol'
 
@@ -137,11 +137,11 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'failedPhase', 'parentVisibility', 'childVisibility', 'childMilliseconds', 'frameWidth', 'frameHeight', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error', 'status', 'physicalRelease', 'observedWasmBytes',
         'moduleLoads', 'wasmInstantiationAttemptsObserved', 'wasmInstancesObserved', 'smallProbeSessionCreates',
         'fixtureSessionCreates', 'modelSessionCreates', 'moduleLoadMilliseconds', 'wasmInstantiationMillisecondsObserved',
-        'workersCreated', 'workersTerminated']
+        'workersCreated', 'workersTerminated', 'token', 'contextTokens', 'stateBytes', 'stateTensors', 'logitsBytes', 'workerId', 'target']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
-      if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算')) flush()
+      if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算') || phase === '実 4B トークン計算完了') flush()
       else if (saveTimer.current === undefined) saveTimer.current = window.setTimeout(flush, 1000)
     }
   }
@@ -296,7 +296,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   }
 
   async function copy() {
-    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, reserveBytes, timings: timings.current, ram: '未計測', processIsolation: '未確認', lastCompleted, log }, null, 2)
+    const text = JSON.stringify({ build: buildId, checkpoint: checkpoint.current ?? readIframeCheckpoint(), interrupted: readInterruptedIframeCheckpoint(), previous, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, reserveBytes, timings: timings.current, ram: '未計測', processIsolation: '未確認', lastCompleted, log }, null, 2)
     try {
       await navigator.clipboard.writeText(text)
       setCopyStatus('iframe 診断ログをコピーしました。')
@@ -358,7 +358,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       <button disabled={disabled || busy || !connected} onClick={() => void start('environment')}>9a. iframe 実行環境を確認</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('run')}>10. iframe 小型三分割テスト</button>
       <button disabled={!live && !busy} onClick={stop}>11. iframe 停止・解放</button>
-      <button disabled={!log.length && !previous} onClick={() => void copy()}>12. iframe 診断ログをコピー</button>
+      <button disabled={!log.length && !previous && !readInterruptedIframeCheckpoint()} onClick={() => void copy()}>12. iframe 診断ログをコピー</button>
     </div>
     <label>13. 管理対象メモリ予算 (MiB)
       <input type="number" min="0.001" step="any" value={budgetMiB} disabled={busy || disabled}

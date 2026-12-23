@@ -472,8 +472,17 @@ export class CrossSiteIframeBackend {
     const dispatch = async (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) => {
       const retainGraph = job.kind === 'decoder' || (job.kind === 'embedding' && profile === 'Performance')
       try {
-        return await runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin),
+        const result = await runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin),
           executionBudget, operation.signal, report, route, references, retainGraph ? pipeline : undefined)
+        if (prompt !== undefined && profile === 'Ultra Low Memory') {
+          // Yield between heavy stages; this is not proof of physical reclamation.
+          report('ステージ間メモリ回収待機 開始', { stage: job.kind === 'decoder' ? job.stage : 0, milliseconds: 500, physicalRelease: '未確認' })
+          requireCheckpoint?.()
+          await new Promise<void>(resolve => setTimeout(resolve, 500))
+          operation.signal.throwIfAborted()
+          report('ステージ間メモリ回収待機 完了', { completed: true, physicalRelease: '未確認' })
+        }
+        return result
       } catch (error) {
         if (pipeline && !operation.signal.aborted) this.failedReuseSettings = settings
         throw error

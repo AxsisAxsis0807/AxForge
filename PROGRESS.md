@@ -1251,3 +1251,10 @@ Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全�
 - 公開URLのマニフェスト、HTML・JS・WASM を照合し、Chromium で親・Stage 1〜3・実行 Worker が上記 ID とプロトコルで稼働することを確認した。JSPI／Asyncify の小型分割比較、予算超過時の拒否、停止・解放、テスト用 OPFS ファイルの保持も合格した。 [親](https://axsisaxsis0807.github.io/AxForge/) · [Stage 1・3](https://axforge-prep.github.io/axforge-stage/iframe-stage.html) · [Stage 2](https://axforge-runtime.github.io/axforge-stage/iframe-stage.html) · [公開検証ログ](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013777238/job/157497079254)
 - 公開先のオリジンを維持し、OPFS の削除や移行は実行していない。プリセット、安全条件、実行コードは配備対象コミットのまま使用した。利用者端末にある実4Bキャッシュの再読込は未検証。
 - 再発防止として親単独の push 時自動配備を廃止した。`main` の手動配備で候補 Actions 実行を指定し、同一実行の親子成果物、公開中の子2サイト、直前の親成果物を照合してから親を公開する。配備後の公開スモークも同じ実行で行う。 [公開手順](docs/iphone-iframe-trial.md#既存3サイトの更新順序)
+
+
+## iPhone crash recovery (2026-12-22)
+- User reports 4-token pass, Safari tab crash during 8-token trial; physical RAM and crash cause unverified.
+- c6ba76e: preserve most recent interrupted/failed checkpoint independently when starting another run.
+- 7b169c5: export build and latest checkpoint first, include interrupted checkpoint.
+- Remaining S: investigate repeated WASM/GPU/Worker lifecycle and physical memory pressure. A: preset/head gate, regression tests and device validation. No model or precision change. No deployment yet.
