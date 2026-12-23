@@ -1325,3 +1325,46 @@ PR #15 と今回の候補を同じ端末・同じ設定で比較する。既存 
 - コード差分で Qwen3.5 4B q4f16、精度設定、既存 OPFS の扱い、1536 MiB の予算と256 MiBの安全余裕を照合。iPhone 実機での固定4B出力、実4Bキャッシュ再利用、ピーク RAM・実時間・予算内動作は未確認。実機では同じ OPFS キャッシュと入力でベースラインと比較する。80%方針により、所有権を証明できない出力の最適化は延期した。
 - バイト比較は `tests/cpu-output-transfer-browser.cjs`。修正後と `main` 起点を同じベースパスで別々にビルドし、`TEST_URL`／`TEST_STAGE_DIST` と `TEST_BASELINE_URL`／`TEST_BASELINE_STAGE_DIST` で各プレビュー URL と成果物ディレクトリを指定して実行した。
 - 既存 Chromium 回帰 `stage-worker.cjs`、`three-stage.cjs`、`cache-recovery.cjs` が合格。別サイト iframe の回帰も、第1工程側で予算と経路を明示したテストスクリプトを外部から使い、このブランチの本番成果物で合格。別サイトでの JSPI File 供給、出力・状態一致、一時リソースの解放、合成 OPFS ファイルの保持を確認した。第1工程側のテスト修正はこのブランチに含めていない。
+
+## 第2工程 · メモリ管理の最適化
+
+- 承認後、改めて Draft PR #14〜#17 と `main` を取得した。基点は PR #17 の `88aa10776705485f44715ac25c80ec32a7b91277`。第1工程のハートビート、Drain、停止処理を継承する。PR #14 のクラッシュ記録は引き続き独立。PR #16 の実装・テストと既存記録を `2ce42d0`、`f3bc28d` で取り込み、`PROGRESS.md` の競合は両方の記録を残して解消した。作業ブランチは `fix/stage-memory-optimization`。 [PR #14](https://github.com/AxsisAxsis0807/AxForge/pull/14) · [PR #15](https://github.com/AxsisAxsis0807/AxForge/pull/15) · [PR #16](https://github.com/AxsisAxsis0807/AxForge/pull/16) · [PR #17](https://github.com/AxsisAxsis0807/AxForge/pull/17)
+
+### A · Tensor の寿命と CPU 出力
+
+- 実装コミット `cadfe4efd6ea1be0510315add7434c9a032a9576`。以前は `stageWorkerJob.ts` の最終処理で Tensor を一括解放していた。現在は `session.run()` の数値出力を Packet に移し、形状・継続状態とバッファ所有権を検証した直後に、入力・出力をオブジェクト単位で重複排除して `ResourceScope.release()` する。継続状態は Packet が保持する。未解放リソースは既存スコープが処理し、Tensor 解放、セッション解放、Drain、デバイス破棄、Worker 終了の順を維持する。処理中の強制終了では Worker の所有範囲を破棄するが、終了した Worker 上の個別 `dispose()` や物理回収は確認できない。
+- 固定 ORT の CPU 出力生成と `getData(true)` の実装は上記の公式ソースとインストール済みコードを再照合した。直接転送の条件とコピーへのフォールバックは PR #16 を使用し、コピー回数と送信対象バイト数を追加記録した。検査用の `smallComparison.ts` と `ortRuntime.ts` の単一 Add 出力はすでに `finally` で入力・出力を解放し、セッションを解放する。
+
+### B · GPU キャッシュと累積診断
+
+- 実装コミット `21d7368a09838f41eeb0610a0f2d33e9b3578400` と `389593e`。固定 ORT の公開型、WASM の EP オプション変換、WebGPU EP の C++ パーサーで `storageBufferCacheMode` の `disabled`、`lazyRelease`、`simple`、`bucket` を確認した。既定のキャッシュ方式は ORT に委ねる。方式を変更すると、小型試験とキャッシュ確認が必要になる。 [ORT の WASM 実装](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/session-options.ts#L152) · [ORT WebGPU EP](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/providers/webgpu/webgpu_provider_factory.cc#L294)
+- 最初の Chromium 小型比較では AxForge の4 B 診断用バッファだけが観測でき、ORT のコマンド送信は観測できなかった。固定 ORT のネイティブ WebGPU EP は `executionProviders[].device` からカスタムデバイスを登録するため、予算ガード・Drain が監視するデバイスをこのオプションで明示した。 `disabled` は両 WASM ランタイムの小型試験で、破棄済みバッファをキューに送信したという WebGPU 検証エラーが出た。ORT の DisabledCacheManager は `wgpuBufferRelease` を即時に呼び、`WebGpuContext::Flush` は遅延したコマンドをエンコードして送信する。この組み合わせに対し実4B では `disabled` を拒否する。小型診断では再現比較できる。 [ORT のデバイス登録](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/session-options.ts#L106) · [バッファ解放](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/providers/webgpu/buffer_manager.cc#L29) · [コマンド送信](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/providers/webgpu/webgpu_context.cc#L1005)
+- `gpuTrace.ts` は BindGroup、GPUBuffer の生成と明示破棄、CommandEncoder、CommandBuffer、キュー送信を計数する。実行・解放境界で観測したバッファの論理量とセッション作成・解放回数を Worker が報告し、生成側は分割 prefill を含むトークンごとに差分と累計を出す。API を経た生成数から、生存中の BindGroup 数、ORT の内部フリーリスト占有量、物理 RAM を推定しない。
+
+### A／B の検証と実機手順
+
+Node 24.22.3 の `three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` が合格した。Drain 模擬7件、出力所有権／フォールバック4件、生成2〜16トークンと分割 prefill の模擬試験で継続状態・生成 ID・トークンごとの累積を照合した。`npm run typecheck`、親子の `npm run build`、`tools/iframe/check-artifacts.mjs` は合格。親子の検証対象ビルド ID は `389593e4b8bdd1b1860dbdd0d0e8a3dc968f25a0`。Vite の既存チャンクサイズ警告あり。
+
+Chromium 156／SwiftShader で、1回の小型推論の GPU API 観測値を比較した。観測バイトは API で確保し明示破棄を観測した量で、ORT フリーリストの占有量や物理 RAM は測定していない。時間は比較を並行実行した単発観測で、方式の速度順位の根拠にしない。
+
+| 方式 | 確保合計／同時ピーク | Tensor 解放直後の未破棄観測量 | 推論時間 Asyncify／JSPI |
+| --- | --- | --- | --- |
+| ORT 既定 | 996 B／768 B | 736 B | 約4.20 s／2.04 s |
+| bucket | 996 B／768 B | 736 B | 約4.50 s／2.55 s |
+| simple | 692 B／464 B | 432 B | 約2.35 s／2.10 s |
+| lazyRelease | 692 B／464 B | 400 B | 約2.50 s／2.00 s |
+| disabled | 推論失敗、両ランタイムで GPU 検証エラー | 未計測 | 未計測 |
+
+成功した各実行で BindGroup 4、CommandEncoder 8、CommandBuffer 8、キュー送信8、セッション作成／解放各1。デバイス破棄要求後の未破棄観測量は0 B。成功した方式で初回の3出力（64 B）が PR #17 の Worker とバイト一致し、AxForge の追加コピーは3回・64 Bから0回・0 B、転送は64 B。強制GCと iframe 再読み込みによる対策は導入していない。第3工程は承認待ち。
+
+`152a974c8233f6226ff5254c6f405688cd7d2f35` の追加比較では、前ステップから KV と線形状態の両方を受け渡した。成功した4方式は JSPI・Asyncify の2ステップとも3出力すべてが PR #17 とバイト一致した。各ステップで64 Bを追加コピーなしで転送。2ステップ合計で既定／bucket は1,992 B、simple／lazyRelease は1,384 Bを確保し、全方式で観測上の破棄量と一致した。BindGroup は4→8、送信は8→16と累積し、トークン単位の件数は一定だった。小型の観測範囲では、段階をまたぐ未破棄バッファの増加を観測しなかった。
+
+5観点を個別に監査した。
+
+1. **所有権と寿命。** WASM ヒープ、入力／出力共有、部分ビュー、共有・可変長・デタッチ済みバッファの処理と、転送前の重複排除した Tensor 解放を照合した。
+2. **精度と状態。** バイト比較には logits・KV・線形状態を使い、2ステップ目の入力に1ステップ目の状態を戻す。固定レシピの模擬試験で分割 prefill と生成トークン ID を照合した。
+3. **予算と解放。** 固定 1536 MiB と256 MiB の余裕を差分で照合し、実際の ORT デバイスに既存の予算ガードを適用する。Tensor→セッション→Drain→デバイス破棄の順、ORT セッションの終了と未破棄バッファの計数を確認した。
+4. **停止と異常。** 無応答、起動例外、OPFS 転送の途中停止、旧 ping 応答、`disabled` 失敗時のセッション解放を照合した。強制終了境界では Worker 終了要求を確認する。
+5. **既存機能。** 固定モデルと ORT、LifecycleProfile、2子サイト、Output Head、予算、OPFS 保存先、PR #17 のハートビート・Drain・終了処理に対する差分と回帰試験を照合した。
+
+iPhone 16e Safari では固定キャッシュを維持したまま、PR #17 と候補の同一モデル・入力・経路 A／JSPI・Ultra Low Memory・1536 MiB／256 MiB を比較する。まず ORT 既定で Head 検証・環境診断・小型診断・キャッシュ検査を行い、通過後に実4Bの1トークンを試す。方式は一つずつ切り替え、小型診断と予算検査を通過した方式だけで同条件を再試行する。生成 ID と継続状態の形状、コピー回数／量・転送方式、`WebGPU ステージ計測` と `WebGPU トークン計測`、解放／Drain／Device Lost、OPFS 再利用、停止と再接続を保存する。実機の速度、キャッシュ再利用、物理 RAM／GPU 回収、連続推論は未検証。 [実機操作手順](docs/iphone-iframe-trial.md#iphone-16e-safari-の実機操作)
