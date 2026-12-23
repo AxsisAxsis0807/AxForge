@@ -56,6 +56,12 @@ async function collect(browser, url, dist, expectedMode) {
       const cleanup = events.findIndex(event => event.phase === 'Memory Sweeper · 解放処理結果' && event.values.completed)
       assert(cleanup > events.indexOf(report), backend + ' must clean up before returning transferred packets')
       if (expectedMode === 'direct') {
+        const released = events.findIndex(event => event.phase === '推論 Tensor 解放完了')
+        const sessionRelease = events.findIndex(event => event.phase === 'セッション解放開始')
+        assert(released > events.indexOf(report) && sessionRelease > released)
+        assert.equal(events[released].values.count, 6)
+        assert.equal(report.values.copyCount, 0)
+        assert.equal(report.values.transferBytes, bytes)
         assert.equal(report.values.transferMode, 'direct')
         assert.equal(report.values.copiedBytes, 0)
         assert.equal(report.values.avoidedCopyBytes, bytes)

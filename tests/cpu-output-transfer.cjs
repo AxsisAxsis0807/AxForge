@@ -44,7 +44,7 @@ describe('Stage CPU output transfer', async () => {
       assert.equal(packets[name].buffer.byteLength, 0)
     }
     assert.deepEqual(diagnostics, {
-      count: 2, bytes: 28, copiedBytes: 0, avoidedCopyBytes: 28, directOutputs: 2, transferMode: 'direct',
+      count: 2, bytes: 28, transferBytes: 28, copyCount: 0, copiedBytes: 0, avoidedCopyBytes: 28, directOutputs: 2, transferMode: 'direct',
     })
   })
 

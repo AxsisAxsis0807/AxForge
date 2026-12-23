@@ -65,7 +65,8 @@ export async function collectOutputPackets(
   return {
     packets,
     diagnostics: {
-      count: names.length, bytes, copiedBytes, avoidedCopyBytes: bytes - copiedBytes, directOutputs,
+      count: names.length, bytes, transferBytes: bytes, copyCount: names.length - directOutputs,
+      copiedBytes, avoidedCopyBytes: bytes - copiedBytes, directOutputs,
       transferMode: directOutputs === 0 ? 'copy' : directOutputs === names.length ? 'direct' : 'mixed',
     },
   }

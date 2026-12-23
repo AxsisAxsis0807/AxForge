@@ -476,8 +476,12 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     }
     const { packets, diagnostics } = await collectOutputPackets(outputs, outputNames, feeds, trace.currentWasmBuffer())
     for (const name of outputNames) validatePacket(packets[name], stage?.outputs.find(s => s.name === name))
-    // run() finishes the ResourceScope before stage.worker posts any packets.
     report('CPU 出力回収完了', { completed: true, ...diagnostics })
+    // Keep feeds and all returned tensors alive until packet ownership and aliases have been checked.
+    const tensors = new Set([...Object.values(outputs), ...Object.values(feeds)])
+    for (const tensor of tensors) await resources.release(tensor)
+    for (const name of Object.keys(feeds)) delete feeds[name]
+    report('推論 Tensor 解放完了', { completed: true, count: tensors.size })
     return { packets }
   } catch (error) {
     jobFailed = true
