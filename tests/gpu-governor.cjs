@@ -15,7 +15,8 @@ async function main() {
     lost: new Promise(resolve => { lose = resolve }),
     queue: { submit() {}, writeBuffer() {} },
     createBuffer({ size }) { nativeCreates++; return { size, destroy() { nativeDestroys++ } } },
-    createCommandEncoder() { throw new Error('unused') },
+    createBindGroup({ fail } = {}) { if (fail) throw new Error('invalid group'); return {} },
+    createCommandEncoder() { return { copyBufferToBuffer() {}, finish() { return {} } } },
   })
   const failures = []
   const stop = observeGpu(device, trace, {
@@ -23,6 +24,10 @@ async function main() {
     onFailure(error) { failures.push(error.message) },
   })
   const buffer = device.createBuffer({ size: 64, usage: 0 })
+  device.createBindGroup()
+  assert.throws(() => device.createBindGroup({ fail: true }), /invalid group/)
+  device.queue.submit([device.createCommandEncoder().finish()])
+  device.queue.submit(new Set())
   assert.throws(() => device.createBuffer({ size: 32, usage: 0 }), /budget/)
   assert.throws(() => device.createBuffer({ size: 129, usage: 0 }), /maxBufferSize/)
   assert.equal(nativeCreates, 1)
@@ -40,6 +45,14 @@ async function main() {
   assert.equal(snapshot.gpu.peakBytesWithoutObservedDestroy, 72)
   assert.equal(snapshot.gpu.bytesWithoutObservedDestroy, 0)
   assert.equal(snapshot.gpu.queueWriteBytes, 6)
+  assert.equal(snapshot.gpu.bindGroupsCreated, 1)
+  assert.equal(snapshot.gpu.commandEncodersCreated, 1)
+  assert.equal(snapshot.gpu.commandBuffersFinished, 1)
+  assert.equal(snapshot.gpu.queueSubmissions, 2)
+  assert.equal(snapshot.gpu.buffersCreated, 2)
+  assert.equal(snapshot.gpu.buffersDestroyed, 2)
+  assert.equal(snapshot.gpu.bufferBytesCreated, 136)
+  assert.equal(snapshot.gpu.bufferBytesDestroyed, 136)
   stop()
   console.log('PASS: GPU capacity rejected before native allocations, request peak, repeated destroy accounting, upload bytes, OOM and Device Lost')
 }

@@ -17,6 +17,7 @@ import { runStagedJob, type StageCommand, type WeightReferences, type WeightRout
 import type { Backend, Reporter } from './protocol'
 import type { Step } from './sequential'
 import type { Packets } from './tensors'
+import type { StorageBufferCacheMode } from './storageCache'
 
 type StageState = '接続中' | '初期化中' | '待機中' | '実行中' | '解放済み' | '異常終了・解放済み'
 export type StageStatus = {
@@ -455,11 +456,11 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize, profile: LifecycleProfile = 'Ultra Low Memory', requireCheckpoint?: () => void) {
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize, profile: LifecycleProfile = 'Ultra Low Memory', requireCheckpoint?: () => void, storageBufferCacheMode?: StorageBufferCacheMode) {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
-    const settings = JSON.stringify([route, runtime, limit, reserve])
+    const settings = JSON.stringify([route, runtime, limit, reserve, storageBufferCacheMode])
     const policy = lifecyclePolicy(profile, route)
     const baselineKey = JSON.stringify([settings, prompt, profile])
     const baseline = this.wholePrefill?.key === baselineKey ? this.wholePrefill.ids : undefined
@@ -535,7 +536,7 @@ export class CrossSiteIframeBackend {
     const dispatch = async (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) => {
       const retainGraph = job.kind === 'decoder' || (job.kind === 'embedding' && profile === 'Performance')
       try {
-        return await runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin),
+        return await runStagedJob({ ...job, storageBufferCacheMode }, transfer, retained, ++this.runId, command, clients.map(client => client.origin),
           executionBudget, operation.signal, report, route, references, retainGraph ? pipeline : undefined)
       } catch (error) {
         if (pipeline && !operation.signal.aborted) this.failedReuseSettings = settings
@@ -543,7 +544,7 @@ export class CrossSiteIframeBackend {
       }
     }
     try {
-      report('iframe 実行経路', { route, runtime, profile, ...policy, completed: true })
+      report('iframe 実行経路', { route, runtime, profile, ...policy, storageBufferCacheMode: storageBufferCacheMode ?? 'default', completed: true })
       if (prompt === undefined) {
         const result = await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>
             dispatch({ kind: 'fixture', stage: step.stage, inputs, backend: runtime }, transfer, retained).then(result => result.packets!), budget)

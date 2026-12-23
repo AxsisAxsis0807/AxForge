@@ -433,6 +433,9 @@ async function main() {
     assert.equal(await iframePanel.getByRole('button', { name: /^16\./ }).isDisabled(), true)
     assert.equal(await iframePanel.getByRole('button', { name: /^19\./ }).isDisabled(), true)
     await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('Asyncify')
+    const gpuCache = iframePanel.getByRole('combobox', { name: 'WebGPU ストレージバッファのキャッシュ方式' })
+    assert.equal(await gpuCache.inputValue(), '')
+    await gpuCache.selectOption('simple')
     await setAvailableBudget(0.001)
     await supply.click()
     await iframePanel.getByRole('alert').filter({ hasText: '管理対象メモリが予算を超えます' }).waitFor()
@@ -441,6 +444,9 @@ async function main() {
     await ranStaged()
     await iframePanel.getByRole('button', { name: /^12\./ }).click()
     const stagedLog = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).log
+    const gpuStages = stagedLog.filter(entry => entry.phase.endsWith('WebGPU ステージ計測') && entry.values?.stage !== undefined)
+    assert.deepEqual(gpuStages.map(entry => entry.values.storageBufferCacheMode), ['simple', 'simple', 'simple'])
+    assert(gpuStages.every(entry => entry.values.sessionsCreated === 1 && entry.values.sessionsReleased === 1))
     const phases = stagedLog.filter(entry => /^(グラフ準備と転送|外部重み転送|セッション・GPU・推論・解放) (開始|完了)$/.test(entry.phase))
     assert.equal(phases.length, 18)
     for (let i = 0; i < phases.length; i += 2) {
@@ -478,6 +484,7 @@ async function main() {
       }), true)
     }
     console.log('PASS: staged Asyncify exact outputs, phase serialization, budget refusal, bounded chunks and temporary OPFS cleanup')
+    await gpuCache.selectOption('')
     if (await page.evaluate(() => typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function')) {
       await setAvailableBudget(32)
       await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('JSPI')

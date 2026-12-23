@@ -4,15 +4,15 @@ const { readdirSync } = require('node:fs')
 const { chromium } = require('playwright')
 const sample = require('./head-fixture.json')
 
-async function collect(browser, url, dist, expectedMode) {
+async function collect(browser, url, dist, expectedMode, modes = [undefined]) {
   const workers = readdirSync(dist + '/assets').filter(name => /^stage\.worker-.*\.js$/.test(name))
   assert.equal(workers.length, 1)
   const page = await browser.newPage()
   try {
     await page.goto(url)
-    const values = await page.evaluate(async ({ fixture, entry }) => {
+    const values = await page.evaluate(async ({ fixture, entry, modes }) => {
       const results = []
-      for (const backend of ['Asyncify', 'JSPI']) {
+      for (const [backend, storageBufferCacheMode] of ['Asyncify', 'JSPI'].flatMap(backend => modes.map(mode => [backend, mode]))) {
         const worker = new Worker(new URL('./assets/' + entry, location.href), { type: 'module' })
         const packet = values => ({ type: 'float32', dims: [1, 4], buffer: Float32Array.from(values).buffer })
         const inputs = { x: packet([1, 2, 3, 4]), kv: packet([0, 0, 0, 0]), linear: packet([1, 1, 1, 1]) }
@@ -26,7 +26,7 @@ async function collect(browser, url, dist, expectedMode) {
             worker.onmessage = ({ data }) => {
               if (data.identity) {
                 worker.postMessage({ id: 'test', job: {
-                  kind: 'fixture', backend, graph: fixture.full, weights: fixture.weights, inputs,
+                  kind: 'fixture', backend, graph: fixture.full, weights: fixture.weights, inputs, storageBufferCacheMode,
                 } }, Object.values(inputs).map(input => input.buffer))
               } else if (data.error) {
                 reject(new Error(data.error))
@@ -39,16 +39,16 @@ async function collect(browser, url, dist, expectedMode) {
               }
             }
           })
-          results.push({ backend, ...result })
+          results.push({ backend, storageBufferCacheMode, ...result })
         } finally {
           clearTimeout(timer)
           worker.terminate()
         }
       }
       return results
-    }, { fixture: sample, entry: workers[0] })
+    }, { fixture: sample, entry: workers[0], modes })
 
-    for (const { backend, packets, events } of values) {
+    for (const { backend, storageBufferCacheMode, packets, events } of values) {
       const report = events.find(event => event.phase === 'CPU 出力回収完了')
       const bytes = Object.values(packets).reduce((sum, packet) => sum + packet.bytes.length, 0)
       assert(bytes > 0)
@@ -66,6 +66,12 @@ async function collect(browser, url, dist, expectedMode) {
         assert.equal(report.values.copiedBytes, 0)
         assert.equal(report.values.avoidedCopyBytes, bytes)
         assert.equal(report.values.directOutputs, Object.keys(packets).length)
+        const gpu = events.find(event => event.phase === 'WebGPU ステージ計測').values
+        assert.equal(gpu.storageBufferCacheMode, storageBufferCacheMode ?? 'default')
+        assert.equal(gpu.sessionsCreated, 1)
+        assert.equal(gpu.sessionsReleased, 1)
+        assert.equal(gpu.completed, true)
+        console.log('GPU', backend, JSON.stringify(gpu))
       }
       console.log(backend, expectedMode, bytes + ' bytes', report.values)
     }
@@ -81,10 +87,11 @@ async function main() {
     args: ['--no-sandbox', '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface'],
   })
   try {
-    const after = await collect(browser, process.env.TEST_URL, process.env.TEST_STAGE_DIST, 'direct')
+    const modes = [undefined, 'disabled', 'lazyRelease', 'simple', 'bucket']
+    const after = await collect(browser, process.env.TEST_URL, process.env.TEST_STAGE_DIST, 'direct', modes)
     const before = await collect(browser, process.env.TEST_BASELINE_URL, process.env.TEST_BASELINE_STAGE_DIST, 'baseline')
-    assert.deepEqual(after, before)
-    console.log('PASS: old and new Worker output bytes match exactly on JSPI and Asyncify')
+    for (const [index, result] of after.entries()) assert.deepEqual(result, before[Math.floor(index / modes.length)])
+    console.log('PASS: old and new Worker output bytes match on JSPI and Asyncify for every cache mode')
   } finally {
     await browser.close()
   }

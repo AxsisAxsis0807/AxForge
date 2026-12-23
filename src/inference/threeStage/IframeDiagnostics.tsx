@@ -1,4 +1,5 @@
 import { lifecycleProfiles, type LifecycleProfile } from './lifecycle'
+import { checkStorageBufferCacheMode, storageBufferCacheModes, type StorageBufferCacheMode } from './storageCache'
 import MemoryDiagnostics from './MemoryDiagnostics'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
@@ -39,6 +40,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const [route, setRoute] = useState<WeightRoute>(() => savedSettings().route === 'B' ? 'B' : 'A')
   const [runtime, setRuntime] = useState<Backend>(() => savedSettings().runtime === 'Asyncify' ? 'Asyncify' : 'JSPI')
   const [profile, setProfile] = useState<LifecycleProfile>('Ultra Low Memory')
+  const [storageBufferCacheMode, setStorageBufferCacheMode] = useState<StorageBufferCacheMode>()
   const [chunkedPrefill, setChunkedPrefill] = useState(false)
   const [prompt, setPrompt] = useState(fixedTrialPrompt)
   const [sitesConfirmed, setSitesConfirmed] = useState(false)
@@ -137,7 +139,11 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'failedPhase', 'parentVisibility', 'childVisibility', 'childMilliseconds', 'frameWidth', 'frameHeight', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error', 'status', 'physicalRelease', 'observedWasmBytes',
         'moduleLoads', 'wasmInstantiationAttemptsObserved', 'wasmInstancesObserved', 'smallProbeSessionCreates',
         'fixtureSessionCreates', 'modelSessionCreates', 'moduleLoadMilliseconds', 'wasmInstantiationMillisecondsObserved',
-        'workersCreated', 'workersTerminated', 'count', 'bytes', 'copiedBytes', 'avoidedCopyBytes', 'directOutputs', 'transferMode']
+        'workersCreated', 'workersTerminated', 'count', 'bytes', 'copyCount', 'copiedBytes', 'avoidedCopyBytes', 'directOutputs', 'transferMode',
+        'storageBufferCacheMode', 'token', 'measuredStages', 'bindGroupsCreated', 'commandEncodersCreated', 'commandBuffersFinished',
+        'queueSubmissions', 'bufferBytesCreated', 'bufferBytesDestroyed', 'observedBytesAfterRun', 'observedBytesBeforeSessionRelease', 'peakBytesWithoutObservedDestroy',
+        'bytesWithoutObservedDestroy', 'cumulativeBindGroupsCreated', 'cumulativeBufferBytesCreated', 'cumulativeBufferBytesDestroyed',
+        'inferenceMilliseconds', 'sessionsCreated', 'sessionsReleased']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
@@ -224,7 +230,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
           report('実機準備・小型推論 開始')
           requireCheckpoint()
           const usedRuntime = route === 'A' ? 'JSPI' : runtime
-          const result = await backend.runStaged(report, budgetBytes, usedRuntime, undefined, 1, route, reserveBytes)
+          const result = await backend.runStaged(report, budgetBytes, usedRuntime, undefined, 1, route, reserveBytes,
+            false, undefined, 'Ultra Low Memory', undefined, storageBufferCacheMode)
           if (stopping.current) throw new Error('実機準備を停止しました。')
           setOutput(result)
           setSmallPass(true)
@@ -248,7 +255,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         setPhase('小型比較合格')
       } else {
         const result = await backend.runStaged(report, budgetBytes, route === 'A' ? 'JSPI' : runtime,
-          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined, profile, typeof kind === 'number' ? requireCheckpoint : undefined)
+          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined, profile,
+          typeof kind === 'number' ? requireCheckpoint : undefined, storageBufferCacheMode)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
         else { setPassed(kind); setFirstTrial(true) }
@@ -311,7 +319,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
     handledPreset.current = presetRequest
     setUrls(['https://axforge-prep.github.io/axforge-stage/iframe-stage.html', 'https://axforge-runtime.github.io/axforge-stage/iframe-stage.html', 'https://axforge-prep.github.io/axforge-stage/iframe-stage.html'])
     setBudgetMiB('1536'); setReserveMiB('256'); setRoute('A'); setRuntime('JSPI')
-    setProfile('Ultra Low Memory'); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
+    setProfile('Ultra Low Memory'); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
     setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
     setPendingPreset(true)
   }, [presetRequest, disabled, busy, live, headBudgetPassed])
@@ -349,7 +357,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       <button disabled={disabled || busy || live} onClick={() => {
         setUrls(["https://axforge-prep.github.io/axforge-stage/iframe-stage.html", "https://axforge-runtime.github.io/axforge-stage/iframe-stage.html", "https://axforge-prep.github.io/axforge-stage/iframe-stage.html"])
         setBudgetMiB("1536"); setReserveMiB("256"); setRoute("A"); setRuntime("JSPI")
-        setProfile("Ultra Low Memory"); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
+        setProfile("Ultra Low Memory"); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
         setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
       }}>iPhone 16e 安定動作優先プリセットを適用</button>
       <button disabled={disabled || busy || live || !budgetSet || urls.some(url => !url.trim())}
@@ -381,6 +389,15 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         setRuntime(event.target.value as Backend); setSmallPass(false); setCachePass(false); setPassed(0)
       }}>
         <option>Asyncify</option><option>JSPI</option>
+      </select>
+    </label>
+    <label>WebGPU ストレージバッファのキャッシュ方式
+      <select value={storageBufferCacheMode ?? ''} disabled={busy || disabled} onChange={event => {
+        setStorageBufferCacheMode(checkStorageBufferCacheMode(event.target.value || undefined))
+        setSmallPass(false); setCachePass(false); setPassed(0); setConfirmed(false)
+      }}>
+        <option value="">ORT 既定</option>
+        {storageBufferCacheModes.map(mode => <option key={mode}>{mode}</option>)}
       </select>
     </label>
     <p>実 RAM は未計測です。予算は管理対象バッファと既知の処理量の見積もりに適用します。経路 A は JSPI で必要範囲を読み込みます。経路 B は一時 OPFS に書き込み、終了時に削除します。</p>

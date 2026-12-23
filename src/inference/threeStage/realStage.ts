@@ -1,4 +1,5 @@
 import { checkRuntimeDiagnostic, type RuntimeDiagnostic } from './runtimeDiagnostic'
+import { checkStorageBufferCacheMode } from './storageCache'
 import { splitPinnedHead, type SplitGraph } from './outputHead'
 import type { WorkerBudget } from './memoryBudget'
 import { checkBuildIdentity } from './buildIdentity'
@@ -295,6 +296,7 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       if (request.action !== 'infer' || !active.sealed) throw new Error('推論実行の段階が不正です。')
       if (request.backend !== 'Asyncify' && request.backend !== 'JSPI') throw new Error('WASM ランタイムが不正です。')
       const { backend } = request
+      const storageBufferCacheMode = checkStorageBufferCacheMode(request.storageBufferCacheMode)
       if (active.mode === 'direct' && backend !== 'JSPI') throw new Error('Blob 直接供給には JSPI が必要です。')
       const spec = graphSpec(target, active.override)
       const runtimeDiagnostic = diagnostics.get(backend)
@@ -321,12 +323,12 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       }
       const graph = active.graph
       active.running = workerRunner(active.abort.signal, report)(
-        { ...job, governor, prepared: { graph, maxRead: active.weights.largestRead, files: active.mode === 'direct' ? active.files : undefined } }, [graph, ...transferList(inputs)], 'iframe Stage ' + stage)
+        { ...job, governor, storageBufferCacheMode, prepared: { graph, maxRead: active.weights.largestRead, files: active.mode === 'direct' ? active.files : undefined } }, [graph, ...transferList(inputs)], 'iframe Stage ' + stage)
       const result = await active.running
       const packets: Packets = checkedPackets(result.packets, spec.outputs.filter(output =>
         !('discardFinalState' in job && job.discardFinalState && output.name.startsWith('present'))))
       await cleanup()
-      return { packets }
+      return { packets, gpuCounts: result.gpuCounts }
     } catch (error) {
       try {
         if (transaction === active) await cleanup()

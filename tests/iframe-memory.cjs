@@ -202,9 +202,13 @@ async function main() {
       initialIds.slice(window.past, window.total)), initialIds)
     const calls = []
     const timings = []
+    const gpuTokens = []
+    const gpuCounts = { bindGroupsCreated: 2, commandEncodersCreated: 1, commandBuffersFinished: 1, queueSubmissions: 1,
+      bufferBytesCreated: 128, bufferBytesDestroyed: 128, sessionsCreated: 1, sessionsReleased: 1 }
     let pass = -1
     const result = await generateTokens(initialIds, count, 'Asyncify', new AbortController().signal, (phase, values) => {
       if (phase === '連続生成速度') timings.push(values)
+      if (phase === 'WebGPU トークン計測') gpuTokens.push(values)
     }, async (job, transfers) => {
       if (job.kind === 'embedding') {
         pass++
@@ -212,7 +216,7 @@ async function main() {
         const sequence = input.dims[1]
         calls.push(['embedding', Array.from(view(input), Number)])
         structuredClone(null, { transfer: transfers })
-        return { packets: { inputs_embeds: zero({ name: 'inputs_embeds', elem_type: 1, shape: [1, sequence, 2560] }, [1, sequence, 2560]) } }
+        return { gpuCounts, packets: { inputs_embeds: zero({ name: 'inputs_embeds', elem_type: 1, shape: [1, sequence, 2560] }, [1, sequence, 2560]) } }
       }
       const window = windows[pass]
       const continued = window.past > 0
@@ -244,10 +248,23 @@ async function main() {
         if (spec.name === 'logits') new Uint16Array(packet.buffer)[job.contextTokens % 100 + 5] = 0x3c00
         packets[spec.name] = packet
       }
-      return { packets }
+      return { packets, gpuCounts }
     }, undefined, size)
     const expected = windows.filter(window => window.emitsToken).map(window => window.total % 100 + 5)
     assert.deepEqual(result.generated, expected)
+    assert.equal(gpuTokens.length, count)
+    let cumulativeStages = 0
+    gpuTokens.forEach((entry, index) => {
+      const stages = windows.filter(window => window.token === index + 1).length * 4
+      cumulativeStages += stages
+      assert.equal(entry.token, index + 1)
+      assert.equal(entry.sessionsCreated, stages)
+      assert.equal(entry.sessionsReleased, stages)
+      assert.equal(entry.bindGroupsCreated, stages * 2)
+      assert.equal(entry.cumulativeBindGroupsCreated, cumulativeStages * 2)
+      assert.equal(entry.cumulativeBufferBytesCreated, cumulativeStages * 128)
+      assert.equal(entry.cumulativeBufferBytesDestroyed, cumulativeStages * 128)
+    })
     if (initialIds === longInput) {
       reference ??= result.generated
       assert.deepEqual(result.generated, reference)
