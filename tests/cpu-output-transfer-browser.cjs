@@ -1,4 +1,4 @@
-// Compare the production Worker with the same fixture on the main baseline.
+// Compare two successive production Worker jobs with the same baseline fixture.
 const assert = require('node:assert/strict')
 const { readdirSync } = require('node:fs')
 const { chromium } = require('playwright')
@@ -11,14 +11,11 @@ async function collect(browser, url, dist, expectedMode, modes = [undefined]) {
   try {
     await page.goto(url)
     const values = await page.evaluate(async ({ fixture, entry, modes }) => {
-      const results = []
-      for (const [backend, storageBufferCacheMode] of ['Asyncify', 'JSPI'].flatMap(backend => modes.map(mode => [backend, mode]))) {
+      async function run(backend, storageBufferCacheMode, inputs) {
         const worker = new Worker(new URL('./assets/' + entry, location.href), { type: 'module' })
-        const packet = values => ({ type: 'float32', dims: [1, 4], buffer: Float32Array.from(values).buffer })
-        const inputs = { x: packet([1, 2, 3, 4]), kv: packet([0, 0, 0, 0]), linear: packet([1, 1, 1, 1]) }
         let timer
         try {
-          const result = await new Promise((resolve, reject) => {
+          return await new Promise((resolve, reject) => {
             const events = []
             timer = setTimeout(() => reject(new Error('fixture timeout: ' + backend)), 60_000)
             worker.onerror = event => reject(new Error(event.message))
@@ -39,16 +36,29 @@ async function collect(browser, url, dist, expectedMode, modes = [undefined]) {
               }
             }
           })
-          results.push({ backend, storageBufferCacheMode, ...result })
         } finally {
           clearTimeout(timer)
           worker.terminate()
         }
       }
+      const results = []
+      const packet = values => ({ type: 'float32', dims: [1, 4], buffer: Float32Array.from(values).buffer })
+      const statePacket = ({ type, dims, bytes }) => ({ type, dims, buffer: Uint8Array.from(bytes).buffer })
+      for (const [backend, storageBufferCacheMode] of ['Asyncify', 'JSPI'].flatMap(backend => modes.map(mode => [backend, mode]))) {
+        let kv = packet([0, 0, 0, 0])
+        let linear = packet([1, 1, 1, 1])
+        for (const token of [1, 2]) {
+          const result = await run(backend, storageBufferCacheMode, { x: packet([token, 2, 3, 4]), kv, linear })
+          results.push({ backend, storageBufferCacheMode, token, ...result })
+          if (result.error) break
+          kv = statePacket(result.packets.present_kv)
+          linear = statePacket(result.packets.present_linear)
+        }
+      }
       return results
     }, { fixture: sample, entry: workers[0], modes })
 
-    for (const { backend, storageBufferCacheMode, packets, events, error } of values) {
+    for (const { backend, storageBufferCacheMode, token, packets, events, error } of values) {
       if (error) {
         assert.equal(storageBufferCacheMode, 'disabled', backend + ': ' + error)
         assert.match(error, /used in submit while destroyed/i)
@@ -56,7 +66,7 @@ async function collect(browser, url, dist, expectedMode, modes = [undefined]) {
         assert.equal(failure.completed, false)
         assert.equal(failure.sessionsCreated, 1)
         assert.equal(failure.sessionsReleased, 1)
-        console.log('GPU', backend, storageBufferCacheMode, error, JSON.stringify(failure))
+        console.log('GPU', backend, storageBufferCacheMode, token, error, JSON.stringify(failure))
         continue
       }
       const report = events.find(event => event.phase === 'CPU 出力回収完了')
@@ -83,7 +93,7 @@ async function collect(browser, url, dist, expectedMode, modes = [undefined]) {
         assert.equal(gpu.completed, true)
         assert(gpu.bindGroupsCreated > 0, 'ORT must use the observed GPUDevice')
         assert(gpu.queueSubmissions > 0, 'ORT commands must reach the drained GPUQueue')
-        console.log('GPU', backend, JSON.stringify(gpu))
+        console.log('GPU', backend, token, JSON.stringify(gpu))
       }
       console.log(backend, expectedMode, bytes + ' bytes', report.values)
     }
@@ -102,8 +112,8 @@ async function main() {
     const modes = [undefined, 'disabled', 'lazyRelease', 'simple', 'bucket']
     const after = await collect(browser, process.env.TEST_URL, process.env.TEST_STAGE_DIST, 'direct', modes)
     const before = await collect(browser, process.env.TEST_BASELINE_URL, process.env.TEST_BASELINE_STAGE_DIST, 'baseline')
-    for (const { backend, packets, error } of after) {
-      if (!error) assert.deepEqual(packets, before.find(value => value.backend === backend).packets)
+    for (const { backend, token, packets, error } of after) {
+      if (!error) assert.deepEqual(packets, before.find(value => value.backend === backend && value.token === token).packets)
     }
     console.log('PASS: old and new Worker output bytes match on JSPI and Asyncify for every successful cache mode')
   } finally {
