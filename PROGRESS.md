@@ -1375,6 +1375,8 @@ iPhone 16e Safari では固定キャッシュを維持したまま、PR #17 と�
 
 ## 第3工程 · 推論構造の拡張
 
+Draft PR #19 に提出済み。ベースは PR #18 の `fix/stage-memory-optimization`。レビュー、子Cの公開、iPhone 16e Safari での固定実4B検証が残る。第4工程は承認待ち。 [PR #19](https://github.com/AxsisAxsis0807/AxForge/pull/19)
+
 - 作業起点は Draft PR #18 の `b95150819569a5b132f660fc5538112c997bd85c`。main `1baf0a6` と Draft #14〜#18 の先端、差分と依存関係を照合。#14 は別の診断復旧案、#15→#17→#18 は Drain・異常終了処理・メモリ最適化の依存列。#16 の CPU 転送は #18 に引き継がれている。作業ブランチは `feat/stage-topology-retention`。 [PR #18](https://github.com/AxsisAxsis0807/AxForge/pull/18)
 
 ### A · Stage 3 専用サイト
