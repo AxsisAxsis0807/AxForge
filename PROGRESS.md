@@ -1292,6 +1292,7 @@ Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全�
 
 ### 第1工程の実装と監査
 
+- 第1工程の変更を Draft PR #17 に提出した。ベースは PR #15 の `fix/gpu-queue-drain`。第1工程のレビューと iPhone Safari の実機検証が残る。第2工程以降は承認待ち。 [PR #17](https://github.com/AxsisAxsis0807/AxForge/pull/17)
 - 修正前 `71b58f704c345147fe34c4dee2825c0fd3916280`、今回の実装・テスト `2b3a6000a7d4c76a7ea4e775aa1989b665375cd1`。
 - **1-1 ハートビート。** `iframeBackend.ts` では3秒間隔の待機監視が接続初期化、環境検査、推論・重み準備と並行し、ping の期限超過で全ステージを切断するコード経路を確認した。処理開始時に全ステージの待機監視と送信済み ping を解除し、終了時に再開する。遅い pong は request ID と run ID の照合で無視する。待機 ping の延期、待機中の失敗、処理期限超過を別イベントにした。iPhone の実際の失敗原因がこの経路だったかは未確認。
 - **1-2 GPU Queue Drain。** PR #15 の実装を再利用。ResourceScope の逆順で Tensor、ORT セッション、GPUDevice を解放する。GPUDevice は `GPUQueue.onSubmittedWorkDone()` を最大10秒待ち、デバイス喪失・期限超過・観測済み GPU 障害を失敗として記録する。失敗時もデバイス破棄を要求し、推論エラーを保持する。強制終了・ページ離脱時は Worker を終了するため Drain 完了は未保証。物理 RAM／GPU メモリの回収は未測定。
@@ -1306,7 +1307,7 @@ Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全�
 | Node `three-stage-core.cjs`、`iframe-memory.cjs`、`gpu-governor.cjs`、`iframe-deployment.cjs`、`gpu-queue-drain.cjs` | 合格。Drain の模擬7件で完了、タイムアウト、キュー拒否、デバイス喪失、観測済み GPU 障害、同期例外、破棄例外を確認。 |
 | Chromium 156／SwiftShader `iframe-inference.cjs` の同一サイト・別サイト両モード | 合格。既存の小型出力一致、Worker 異常と停止、再接続、転送中停止時の一時 OPFS 削除と既存ファイル保持を確認。追加の時計制御試験では、送信済み ping の元の期限を超えても処理を継続し、遅い pong を無視し、完了後に全ステージの ping を再開した。待機時の古い run ID と、処理時の応答なしは別々の期限で切断した。 |
 | Chromium 156／SwiftShader `three-stage.cjs` | 合格。小型 JSPI／Asyncify、予算拒否、Worker 終了・診断ロック解放を確認。 |
-| Chromium 156／SwiftShader `stage-worker.cjs` | 合格。開発サーバー依存最適化中のページ再読み込みで初回比較が中断されたため再実行。Worker 識別、初期化失敗後の再試行、JSPI／Asyncify の Head 分離出力、セッション解放 → Drain → GPUDevice 破棄要求 → Worker 終了の順序を確認。 |
+| Chromium 156／SwiftShader `stage-worker.cjs` | 合格。開発サーバーのページ再読み込みで初回比較が中断されたため再実行。Worker 識別、初期化失敗後の再試行、JSPI／Asyncify の Head 分離出力、セッション解放 → Drain → GPUDevice 破棄要求 → Worker 終了の順序を確認。 |
 | Chromium 156 `cache-recovery.cjs`、`cache-recovery-ui.cjs` | 合格。合成 OPFS でキャッシュ保持、中断・再開、範囲取得、検証、復旧 UI を確認。 |
 | PR #15 の GitHub Actions | HEAD のチェック一覧は空。PR の記載と、このブランチでの再実行結果を区別した。 |
 
