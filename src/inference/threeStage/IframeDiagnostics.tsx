@@ -4,7 +4,7 @@ import MemoryDiagnostics from './MemoryDiagnostics'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
 import { CrossSiteIframeBackend, type StageStatus } from './iframeBackend'
-import { deploymentSites, fixedTrialPrompt } from './trial'
+import { deploymentSites, fixedTrialPrompt, stageEndpoints } from './trial'
 import { stageIds } from './iframeProtocol'
 import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
 import type { WeightRoute } from './stagedInference'
@@ -27,7 +27,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const [urls, setUrls] = useState(() => {
     const first = import.meta.env.VITE_IFRAME_STAGE_A_URL
     const second = import.meta.env.VITE_IFRAME_STAGE_B_URL
-    if (first && second) return [first, second, first]
+    if (first && second) return [first, second, import.meta.env.VITE_IFRAME_STAGE_C_URL ?? '']
     return stageIds.map(stage => (import.meta.env['VITE_IFRAME_STAGE_' + stage + '_URL'] as string | undefined) ?? '')
   })
   const [stages, setStages] = useState<StageStatus[]>([])
@@ -324,7 +324,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   useEffect(() => {
     if (!presetRequest || handledPreset.current === presetRequest || disabled || busy || live || !headBudgetPassed) return
     handledPreset.current = presetRequest
-    setUrls(['https://axforge-prep.github.io/axforge-stage/iframe-stage.html', 'https://axforge-runtime.github.io/axforge-stage/iframe-stage.html', 'https://axforge-prep.github.io/axforge-stage/iframe-stage.html'])
+    setUrls(['https://axforge-prep.github.io/axforge-stage/iframe-stage.html', 'https://axforge-runtime.github.io/axforge-stage/iframe-stage.html', ''])
     setBudgetMiB('1536'); setReserveMiB('256'); setRoute('A'); setRuntime('JSPI')
     setProfile('Ultra Low Memory'); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
     setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
@@ -341,6 +341,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const availability = (supported: boolean) => environments.length === 0
     ? (phase === '実行環境確認中' ? '検証中' : '未検証') : supported ? '利用可能' : '利用不可'
   const siteStatus = connected ? deploymentSites(new URL(location.href), stages.map(stage => new URL(stage.origin))) : 'unknown'
+  const missingStageUrl = stageEndpoints(urls).some(url => !url)
   const sitesReady = siteStatus === 'distinct' || (siteStatus === 'unknown' && sitesConfirmed)
   const canGenerate = headBudgetPassed && sitesReady && routeReady && connected && smallPass && cachePass && confirmed && budgetSet &&
     !!prompt.trim() && storageBufferCacheMode !== 'disabled' && !disabled && !busy
@@ -351,6 +352,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       return <div key={stage} className="grid gap-1">
         <label className="grid gap-1">Stage {stage} URL
           <input type="url" value={urls[stage - 1]} disabled={disabled || busy || live}
+            placeholder={stage === 3 ? '子C（空欄は Stage 1 と同じ子A）' : undefined}
             onChange={event => setUrls(current => current.map((value, index) => index === stage - 1 ? event.target.value : value))} />
         </label>
         <p className="break-all">Stage {stage} · {status?.state ?? '未接続'} · {status?.origin ?? 'origin 未確定'}
@@ -363,14 +365,14 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
     })}
     <div className="diagnostic-actions">
       <button disabled={disabled || busy || live} onClick={() => {
-        setUrls(["https://axforge-prep.github.io/axforge-stage/iframe-stage.html", "https://axforge-runtime.github.io/axforge-stage/iframe-stage.html", "https://axforge-prep.github.io/axforge-stage/iframe-stage.html"])
+        setUrls(["https://axforge-prep.github.io/axforge-stage/iframe-stage.html", "https://axforge-runtime.github.io/axforge-stage/iframe-stage.html", ""])
         setBudgetMiB("1536"); setReserveMiB("256"); setRoute("A"); setRuntime("JSPI")
         setProfile("Ultra Low Memory"); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
         setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
       }}>iPhone 16e 安定動作優先プリセットを適用</button>
-      <button disabled={disabled || busy || live || !budgetSet || urls.some(url => !url.trim())}
+      <button disabled={disabled || busy || live || !budgetSet || missingStageUrl}
         onClick={() => void start('prepare-device')}>実機検証の事前準備をまとめて実行</button>
-      <button disabled={disabled || busy || live || urls.some(url => !url.trim())} onClick={() => void start('connect')}>9. 3 ステージ接続・再接続</button>
+      <button disabled={disabled || busy || live || missingStageUrl} onClick={() => void start('connect')}>9. 3 ステージ接続・再接続</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('environment')}>9a. iframe 実行環境を確認</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('run')}>10. iframe 小型三分割テスト</button>
       <button disabled={!live && !busy} onClick={stop}>11. iframe 停止・解放</button>

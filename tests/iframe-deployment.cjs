@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const { resolve } = require('node:path')
+const { spawnSync } = require('node:child_process')
 
 async function main() {
   const { stageHeaders } = await import('../tools/iframe/package-stage.mjs')
@@ -11,6 +12,14 @@ async function main() {
   }
   assert.match(headers['Content-Security-Policy'], /worker-src 'self'/)
   assert.match(headers['Content-Security-Policy'], /script-src 'self' 'wasm-unsafe-eval'/)
+  const pages = childC => spawnSync(process.execPath, [resolve(__dirname, '../tools/iframe/pages-targets.mjs')], {
+    encoding: 'utf8',
+    env: { ...process.env, VITE_IFRAME_STAGE_A_URL: 'https://a.github.io/stage/iframe-stage.html',
+      VITE_IFRAME_STAGE_B_URL: 'https://b.github.io/stage/iframe-stage.html', VITE_IFRAME_STAGE_C_URL: childC },
+  })
+  assert.equal(pages('').status, 0)
+  assert.equal(pages('https://c.github.io/stage/iframe-stage.html').status, 0)
+  assert.match(pages('https://b.github.io/other/iframe-stage.html').stderr, /separate GitHub Pages owners/)
   if (process.argv[2]) {
     const root = resolve(process.argv[2])
     assert.equal(fs.existsSync(resolve(root, 'index.html')), false)

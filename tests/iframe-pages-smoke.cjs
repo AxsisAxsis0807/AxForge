@@ -95,8 +95,11 @@ async function main() {
     assert(await model.getByRole('button', { name: /^6\./ }).isDisabled())
     await model.getByRole('button', { name: /^8\. Cross-Site/ }).click()
     const panel = page.getByRole('region', { name: '別サイト iframe 診断' })
+    const childC = process.env.VITE_IFRAME_STAGE_C_URL
+    if (childC) assert.equal(await panel.getByRole('textbox', { name: 'Stage 3 URL' }).inputValue(), childC)
     await panel.getByRole('button', { name: /^9\./ }).click()
     await panel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
+    if (childC) assert.equal(new URL(await page.locator('iframe[title="AxForge Stage 3"]').getAttribute('src')).origin, new URL(childC).origin)
     for (const stage of [1, 2, 3]) {
       const status = panel.getByText(new RegExp('^Stage ' + stage + ' · .*プロトコル '))
       assert((await status.textContent()).includes('プロトコル ' + identity.protocol + ' · ' + identity.build))

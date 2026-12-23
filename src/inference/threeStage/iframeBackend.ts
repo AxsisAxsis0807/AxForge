@@ -6,7 +6,7 @@ import { maxGraphBytes } from './realStage'
 import { lifecyclePolicy, type LifecycleProfile } from './lifecycle'
 import type { PrefillSize } from './prefill'
 import { buildIdentity, checkBuildIdentity } from './buildIdentity'
-import { checkTrialPrefix, checkTrialStart, deploymentSites } from './trial'
+import { checkTrialPrefix, checkTrialStart, deploymentSites, stageEndpoints } from './trial'
 import { preflightModel } from './partitionLoad'
 import type { TokenCount } from './protocol'
 import { generateDiagnostic, runFixture, verifyIframeCache, withDiagnosticLock } from './controller'
@@ -321,8 +321,7 @@ export class CrossSiteIframeBackend {
 
   async connect(values: string[], report: Reporter = () => {}) {
     if (this.state !== 'idle' || this.stopping) throw new Error('先に既存の接続を停止してください。')
-    if (values.length !== stageIds.length) throw new Error('3 ステージの URL を指定してください。')
-    const urls = values.map(stageUrl)
+    const urls = stageEndpoints(values).map(stageUrl)
     if (urls.some(url => url.origin === location.origin)) throw new Error('親画面と異なる origin を指定してください。')
     const operation = this.operation = new AbortController()
     this.state = 'connecting'
@@ -526,6 +525,7 @@ export class CrossSiteIframeBackend {
     const certifyHead = async (split?: SplitGraph[]) => {
       if (!split) throw new Error('Output Head の分離検証が未完了です。')
       const retained = split.reduce((bytes, value) => bytes + value.graph.byteLength, 0)
+      report('Stage 3・Output Head 実行先', { stage: 3, context: clients[2].origin, outputHeadTarget: 4, completed: true })
       await executionBudget.phase('実行側 Output Head 構造照合', clients[2].origin, retained + 8 * maxGraphBytes, async () => {
         const file = await cachedFile(plan.revision, plan.source_graph)
         if (!file || file.size <= 0 || file.size > maxGraphBytes) throw new Error('固定デコーダーグラフがありません。')

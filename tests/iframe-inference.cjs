@@ -24,12 +24,13 @@ async function stageServer(host, crossSite) {
     if (path.endsWith('/iframe-stage.html')) fetchSites.add(request.headers['sec-fetch-site'])
     const file = resolve(dist, path.slice(stagePath.length))
     if (path === '/blank') return response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html>')
-    if (path === '/stale-heartbeat' || path === '/busy-heartbeat') {
+    if (path === '/stale-heartbeat' || path === '/busy-heartbeat' || path === '/stale-build') {
       return response.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><script>
         window.addEventListener('message', ({ source, origin, data, ports }) => {
           if (source !== parent || origin !== ${JSON.stringify(parentOrigin)} || data.kind !== 'connect') return
           const port = ports[0]
-          port.postMessage({ ...data, kind: 'connected' })
+          const identity = location.pathname === '/stale-build' ? { ...data.identity, build: 'old-stage-build' } : data.identity
+          port.postMessage({ ...data, kind: 'connected', identity })
           port.onmessage = ({ data }) => {
             if (data.kind === 'init') port.postMessage({ ...data, kind: 'ready' })
             if (data.kind === 'ping') {
@@ -225,6 +226,20 @@ async function main() {
     const frames = page.locator('iframe[title^="AxForge Stage"]')
     const input = stage => iframePanel.getByRole('textbox', { name: 'Stage ' + stage + ' URL' })
     for (const [index, { origin }] of stages.entries()) await input(index + 1).fill(origin + stagePath + 'iframe-stage.html')
+    if (!crossSite) {
+      await input(3).fill('')
+      await connect.click()
+      await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
+      const third = page.locator('iframe[title="AxForge Stage 3"]')
+      assert.equal(new URL(await third.getAttribute('src')).origin, stages[0].origin)
+      await stop.click()
+      await iframePanel.getByRole('status').filter({ hasText: /^停止・解放済み/ }).waitFor()
+      await input(3).fill(stages[2].origin + '/stale-build')
+      await connect.click()
+      await iframePanel.getByRole('alert').filter({ hasText: /不一致です \(build\)/ }).first().waitFor()
+      assert.equal(await frames.count(), 0)
+      await input(3).fill(stages[2].origin + stagePath + 'iframe-stage.html')
+    }
     await connect.click()
     await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
     assert.equal(await frames.count(), 3)

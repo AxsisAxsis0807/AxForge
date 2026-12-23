@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate_run:
-        description: Successful main run of iframe-artifacts.yml used to deploy both children
+        description: Successful main run of iframe-artifacts.yml used to deploy the configured children
         type: string
         required: true
       previous_pages_run:
@@ -23,6 +23,7 @@ concurrency:
 env:
   VITE_IFRAME_STAGE_A_URL: ${{ vars.AXFORGE_IFRAME_STAGE_A_URL }}
   VITE_IFRAME_STAGE_B_URL: ${{ vars.AXFORGE_IFRAME_STAGE_B_URL }}
+  VITE_IFRAME_STAGE_C_URL: ${{ vars.AXFORGE_IFRAME_STAGE_C_URL }}
   AXFORGE_STAGE_DIST: dist-stage
 
 jobs:
@@ -63,7 +64,7 @@ jobs:
           path: dist-stage
           run-id: ${{ inputs.candidate_run }}
           github-token: ${{ github.token }}
-      - name: Check artifact identity and both public children
+      - name: Check artifact identity and configured public children
         env:
           RELEASE_SHA: ${{ steps.source.outputs.sha }}
         run: |
