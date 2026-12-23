@@ -41,6 +41,7 @@ export async function runFixture(backend: Backend, signal: AbortSignal, report: 
     let values: number[] = []
     for (let token = 1; token <= steps; token++) {
       signal.throwIfAborted()
+      if (steps > 1) report('小型トークン開始', { token })
       const makeInputs = () => ({ ...fixtureInputs(), ...(state ? { state: float32([...state], [4]) } : {}) })
       const inputs = makeInputs()
       const reference = (await runSmall(fixture.full, inputs, transferList(inputs), state?.byteLength ?? 0, '小型・分割前')).packets!

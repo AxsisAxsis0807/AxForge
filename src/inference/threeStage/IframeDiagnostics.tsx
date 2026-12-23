@@ -135,6 +135,9 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       return [...events.slice(-299), entry]
     })
     const active = checkpoint.current
+    if (active?.operation === 'supply' && /(?:小型トークン開始|小型トークン照合完了|iframe 実行経路|小型常駐予算評価|セッション作成完了|セッション解放完了|外部重み参照準備完了|Worker 生成|Worker 終了要求完了|CPU 出力回収完了|WebGPU ステージ計測|常駐ステージ計測|ORT 使用終了)$/.test(phase)) {
+      active.fixtureObservations = [...(active.fixtureObservations ?? []).slice(-139), entry]
+    }
     if (active && (completed || phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.includes('エラー') || phase === '失敗' || phase.startsWith('メモリ予算') || phase.endsWith('解放処理結果') ||
         /(?:ORT 使用終了|ランタイム診断計測|Tokenizer ORT 構成計測|初期化失敗工程)$/.test(phase))) {
       // Persist bounded metadata only. Detailed runtime events stay in the current session.
@@ -145,7 +148,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         'storageBufferCacheMode', 'token', 'measuredStages', 'bindGroupsCreated', 'commandEncodersCreated', 'commandBuffersFinished',
         'queueSubmissions', 'bufferBytesCreated', 'bufferBytesDestroyed', 'observedBytesAfterRun', 'observedBytesBeforeSessionRelease', 'peakBytesWithoutObservedDestroy',
         'bytesWithoutObservedDestroy', 'cumulativeBindGroupsCreated', 'cumulativeBufferBytesCreated', 'cumulativeBufferBytesDestroyed',
-        'inferenceMilliseconds', 'sessionsCreated', 'sessionsReleased']
+        'inferenceMilliseconds', 'sessionsCreated', 'sessionsReleased', 'backend', 'configuration', 'childOrigins',
+        'residentBytes', 'wasmBytes', 'gpuBytes', 'retainedCpuTensorBytes', 'reservedBytes', 'retained', 'maxRetainedStages', 'reason']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
       const checkpointEntry = { ...entry, values: detail }

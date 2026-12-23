@@ -324,6 +324,9 @@ export class CrossSiteIframeBackend {
     if (this.state !== 'idle' || this.stopping) throw new Error('先に既存の接続を停止してください。')
     const urls = stageEndpoints(values).map(stageUrl)
     if (urls.some(url => url.origin === location.origin)) throw new Error('親画面と異なる origin を指定してください。')
+    if (urls[2].origin === urls[1].origin && urls[2].origin !== urls[0].origin) {
+      throw new Error('Stage 3 は子Aまたは子Bと異なる専用の子Cを指定してください。')
+    }
     const operation = this.operation = new AbortController()
     this.state = 'connecting'
     window.addEventListener('pagehide', this.pageHide, { once: true })
@@ -587,8 +590,8 @@ export class CrossSiteIframeBackend {
         return result
       } catch (error) {
         if (!retainTarget && resident && error instanceof MemoryBudgetExceeded && !operation.signal.aborted) {
-          await closeResident().catch(cleanupError => report('常駐解放失敗', { error: String(cleanupError) }))
-          operation.signal.throwIfAborted()
+          try { await closeResident() } catch { throw error }
+          if (operation.signal.aborted) throw error
           allowance = 0
           report('常駐解除・逐次解放へ切り替え', { reason: '新規ステージの合算予算不足', completed: true })
           return dispatch(job, transfer, retained)
@@ -598,7 +601,10 @@ export class CrossSiteIframeBackend {
       }
     }
     try {
-      report('iframe 実行経路', { route, runtime, profile, ...policy, storageBufferCacheMode: storageBufferCacheMode ?? 'default', completed: true })
+      const childOrigins = new Set(clients.map(client => client.origin)).size
+      report('iframe 実行経路', { route, runtime, profile, ...policy, childOrigins,
+        configuration: childOrigins === 3 ? policy.maxRetainedStages ? 'D' : 'B' : policy.maxRetainedStages ? 'C' : 'A',
+        storageBufferCacheMode: storageBufferCacheMode ?? 'default', completed: true })
       if (prompt === undefined) {
         if (policy.maxRetainedStages && fixtureSteps > 1) {
           const candidate = 24 * 1024 * 1024

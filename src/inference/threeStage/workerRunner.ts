@@ -82,6 +82,7 @@ export function retainedWorker(signal: AbortSignal, report: Reporter, label: str
   const workerId = crypto.randomUUID()
   report(label + ' · Worker 生成', { id: workerId, workersCreated: ++workersCreated })
   let ready = false
+  let cleanExit = false
   let ended: Error | undefined
   let pending: { id: string; send: () => void; resolve: (value: Result) => void; reject: (error: Error) => void } | undefined
   let timer: number | undefined
@@ -125,7 +126,10 @@ export function retainedWorker(signal: AbortSignal, report: Reporter, label: str
         pending = undefined
         window.clearTimeout(timer)
         call.resolve(data.result)
-        if (!data.result.retained) terminate(new Error('常駐 Worker の解放完了'))
+        if (!data.result.retained) {
+          cleanExit = true
+          terminate(new Error('常駐 Worker の解放完了'))
+        }
       }
     } catch (error) {
       terminate(error instanceof Error ? error : new Error(String(error)))
@@ -153,7 +157,10 @@ export function retainedWorker(signal: AbortSignal, report: Reporter, label: str
     start: (job: Job, retainBytes: number, transfer: ArrayBuffer[]) => request({ job, retainBytes }, transfer, 30 * 60_000),
     run: (next: NonNullable<RetainedRequest['next']>, transfer: ArrayBuffer[]) => request({ next }, transfer, 30 * 60_000),
     close: async (cancel = false) => {
-      if (ended) return
+      if (ended) {
+        if (!cancel && !cleanExit) throw ended
+        return
+      }
       if (pending) {
         terminate(new DOMException('常駐 Worker の実行を停止しました。', 'AbortError'))
         return

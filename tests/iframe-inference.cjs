@@ -226,6 +226,71 @@ async function main() {
     const frames = page.locator('iframe[title^="AxForge Stage"]')
     const input = stage => iframePanel.getByRole('textbox', { name: 'Stage ' + stage + ' URL' })
     for (const [index, { origin }] of stages.entries()) await input(index + 1).fill(origin + stagePath + 'iframe-stage.html')
+    if (process.env.TEST_RETENTION === '1') {
+      const profile = iframePanel.getByRole('combobox', { name: '実験用のリソース再利用' })
+      const supply = iframePanel.getByRole('button', { name: /^14\./ })
+      const steps = iframePanel.getByRole('combobox', { name: '小型試験のステップ数' })
+      const staged = iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ })
+      const config = []
+      for (const three of [false, true]) {
+        await input(3).fill(three ? stages[2].origin + stagePath + 'iframe-stage.html' : '')
+        await connect.click()
+        await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
+        assert.equal(new URL(await page.locator('iframe[title="AxForge Stage 3"]').getAttribute('src')).origin,
+          stages[three ? 2 : 0].origin)
+        await iframePanel.getByRole('button', { name: /^9a\./ }).click()
+        await iframePanel.getByText('実行環境確認完了', { exact: true }).waitFor({ timeout: 90_000 })
+        await iframePanel.getByRole('combobox', { name: /外部重みの供給経路/ }).selectOption('B')
+        await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption(process.env.TEST_JSPI === '1' ? 'JSPI' : 'Asyncify')
+        for (const retain of [false, true]) {
+          await profile.selectOption(retain ? 'Retained Stages' : 'Ultra Low Memory')
+          await steps.selectOption('2')
+          await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('320')
+          await supply.click()
+          await staged.waitFor({ timeout: 90_000 })
+          await iframePanel.getByRole('button', { name: /^12\./ }).click()
+          const events = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).checkpoint.fixtureObservations
+          const tokens = events.filter(entry => entry.phase === '小型トークン照合完了').slice(-2)
+          assert.equal(tokens.length, 2)
+          const output = tokens.map(entry => entry.values.output)
+          const state = tokens.map(entry => entry.values.state)
+          const from = events.findLastIndex(entry => entry.phase === 'iframe 実行経路')
+          const trial = events.slice(from)
+          const stage1 = phase => trial.filter(entry => entry.phase === 'iframe Stage 1 · ' + phase && entry.values.stage === 1)
+          assert.equal(stage1('セッション作成完了').length, retain ? 1 : 2)
+          assert.equal(stage1('セッション解放完了').length, retain ? 1 : 2)
+          assert.equal(stage1('Worker 生成').length, retain ? 1 : 2)
+          assert.equal(stage1('Worker 終了要求完了').length, retain ? 1 : 2)
+          const observed = trial.filter(entry => /(?:WebGPU ステージ計測|常駐ステージ計測)$/.test(entry.phase))
+          config.push({ mode: three ? retain ? 'D' : 'B' : retain ? 'C' : 'A', output, state,
+            sessions: trial.filter(entry => entry.phase.endsWith('セッション作成完了')).length,
+            loads: trial.filter(entry => entry.phase.endsWith('外部重み参照準備完了')).length,
+            workers: trial.filter(entry => entry.phase.endsWith('Worker 生成')).length,
+            terminated: trial.filter(entry => entry.phase.endsWith('Worker 終了要求完了')).length,
+            cpuCopied: trial.filter(entry => entry.phase.endsWith('CPU 出力回収完了')).reduce((bytes, entry) => bytes + entry.values.copiedBytes, 0),
+            wasm: trial.filter(entry => entry.phase.endsWith('ORT 使用終了')).map(entry => entry.values.observedWasmBytes),
+            stages: observed.map(entry => ({ stage: entry.values.stage, gpu: entry.values.bufferBytesCreated,
+              bindGroups: entry.values.bindGroupsCreated, inferenceMilliseconds: entry.values.inferenceMilliseconds })) })
+        }
+        if (three) {
+          await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('288')
+          await supply.click()
+          await staged.waitFor({ timeout: 90_000 })
+          await iframePanel.getByRole('button', { name: /^12\./ }).click()
+          const events = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).checkpoint.fixtureObservations
+          assert.equal(events.findLast(entry => entry.phase === '小型常駐予算評価').values.reservedBytes, 0)
+        }
+        await stop.click()
+        await iframePanel.getByRole('status').filter({ hasText: /^停止・解放済み/ }).waitFor()
+        assert.equal(await frames.count(), 0)
+      }
+      for (const entry of config) {
+        assert.deepEqual(entry.output, config[0].output)
+        assert.deepEqual(entry.state, config[0].state)
+        console.log('Retention:', JSON.stringify(entry))
+      }
+      return
+    }
     if (!crossSite) {
       await input(3).fill('')
       await connect.click()
@@ -255,7 +320,7 @@ async function main() {
       'iframe 読み込み開始', 'iframe 読み込み完了', 'MessageChannel 接続開始', 'MessageChannel 接続完了',
       'init 送信開始', 'init 受信完了', '内部初期化開始', '内部初期化完了', 'ready 送信開始', 'ready 受信完了',
     ]
-    const connectionLog = log.log.filter(entry => connectionSteps.some(step => entry.phase.endsWith(' · ' + step)))
+    const connectionLog = log.log.filter(entry => connectionSteps.some(step => entry.phase.endsWith(' · ' + step))).slice(-3 * connectionSteps.length)
     assert.deepEqual(connectionLog.map(entry => entry.phase),
       [1, 2, 3].flatMap(stage => connectionSteps.map(step => 'Stage ' + stage + ' · ' + step)))
     for (const entry of connectionLog) assert.ok(entry.values.milliseconds >= 0)

@@ -184,7 +184,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
     let failedPhase = 'ORT module loader'
     try {
       const ort = await import('../ortRuntime')
-      if (job.backend === 'JSPI' && !ort.supportsJspi()) return { environment: { supported: false } }
+      if (job.backend === 'JSPI' && !ort.supportsJspi()) throw new Error('WebAssembly JSPI を利用できません。')
       failedPhase = 'ORT module configuration'
       await ort.probeOnnx(job.backend, 'wasm', phase => { failedPhase = phase; report(phase) }, trace, job.backend === 'Asyncify')
       return { environment: { supported: true }, runtimeDiagnostic: runtimeDiagnostic(job.backend, self.location.origin) }
@@ -192,7 +192,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
       report('初期化失敗工程', { failedPhase, error: String(error) })
       throw error
     } finally {
-      report('ランタイム診断計測', { ...trace.ortMeasurements(), physicalRelease: '未確認' })
+      report('ランタイム診断計測', { backend: job.backend, ...trace.ortMeasurements(), physicalRelease: '未確認' })
     }
   }
   if (job.kind === 'tokenize' || job.kind === 'decode' || job.kind === 'tokenizer-reference') return tokenize(job, report)
@@ -522,8 +522,6 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
         const gpuBytes = gpu?.bytesWithoutObservedDestroy
         const residentBytes = wasmBytes === undefined || gpuBytes === undefined ? undefined : wasmBytes + gpuBytes
         value.retained = residentBytes !== undefined && residentBytes <= retention.budget
-        report('常駐ステージ計測', { completed: true, residentBytes, wasmBytes, gpuBytes, retainedCpuTensorBytes: 0,
-          retained: value.retained, reservedBytes: retention.budget, physicalRelease: '未確認' })
         if (gpu) {
           const counts = { bindGroupsCreated: gpu.bindGroupsCreated, commandEncodersCreated: gpu.commandEncodersCreated,
             commandBuffersFinished: gpu.commandBuffersFinished, queueSubmissions: gpu.queueSubmissions,
@@ -532,10 +530,15 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
           if (prior) for (const key of Object.keys(counts) as (keyof typeof counts)[]) value.gpuCounts[key] -= prior[key]
           prior = counts
         }
+        report('常駐ステージ計測', { completed: true, residentBytes, wasmBytes, gpuBytes, retainedCpuTensorBytes: 0,
+          ...value.gpuCounts, inferenceMilliseconds, retained: value.retained, reservedBytes: retention.budget, physicalRelease: '未確認' })
         return value
       }
       if (resident(result).retained) {
         result = await retention.hold(result, async next => {
+          if (next.governor.limit !== governor?.limit || next.governor.reserve !== governor.reserve) {
+            throw new Error('常駐セッションの予算設定が変わりました。')
+          }
           governor = next.governor
           return resident(await infer(next.inputs))
         })
