@@ -289,6 +289,8 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
   if (job.kind === 'tokenizer-candidate') throw new Error('Tokenizer 専用 Worker が必要です。')
   const isFixture = job.kind === 'fixture'
   if (retention && !isFixture && job.kind !== 'embedding') throw new Error('このステージは常駐できません。')
+  if (retention && (!job.governor || !Number.isSafeInteger(retention.budget) || retention.budget <= 0 ||
+      retention.budget >= job.governor.limit - job.governor.reserve)) throw new Error('常駐セッションの予算が不正です。')
   if (!isFixture) {
     checkRuntimeDiagnostic(job.runtimeDiagnostic, job.backend, self.location.origin)
     report('ORT 診断成果物照合完了', { completed: true, ...job.runtimeDiagnostic })
@@ -519,7 +521,8 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
       const resident = (value: Result) => {
         const wasmBytes = trace.currentWasmBytes()
         const gpu = trace.gpuMeasurements()
-        const gpuBytes = gpu?.bytesWithoutObservedDestroy
+        // A zero sample is insufficient if the createBuffer hook did not run.
+        const gpuBytes = gpu?.createRequests ? gpu.bytesWithoutObservedDestroy : undefined
         const residentBytes = wasmBytes === undefined || gpuBytes === undefined ? undefined : wasmBytes + gpuBytes
         value.retained = residentBytes !== undefined && residentBytes <= retention.budget
         if (gpu) {

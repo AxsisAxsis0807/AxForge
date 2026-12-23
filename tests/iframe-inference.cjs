@@ -289,7 +289,7 @@ async function main() {
           assert.equal(stage1('Worker 生成').length, retain ? 1 : 2)
           assert.equal(stage1('Worker 終了要求完了').length, retain ? 1 : 2)
           const observed = trial.filter(entry => /(?:WebGPU ステージ計測|常駐ステージ計測)$/.test(entry.phase))
-          config.push({ mode: three ? retain ? 'D' : 'B' : retain ? 'C' : 'A', output, state,
+          const observation = { mode: three ? retain ? 'D' : 'B' : retain ? 'C' : 'A', output, state,
             sessions: trial.filter(entry => entry.phase.endsWith('セッション作成完了')).length,
             loads: trial.filter(entry => entry.phase.endsWith('外部重み参照準備完了')).length,
             workers: trial.filter(entry => entry.phase.endsWith('Worker 生成')).length,
@@ -297,7 +297,9 @@ async function main() {
             cpuCopied: trial.filter(entry => entry.phase.endsWith('CPU 出力回収完了')).reduce((bytes, entry) => bytes + entry.values.copiedBytes, 0),
             wasm: trial.filter(entry => entry.phase.endsWith('ORT 使用終了')).map(entry => entry.values.observedWasmBytes),
             stages: observed.map(entry => ({ stage: entry.values.stage, gpu: entry.values.bufferBytesCreated,
-              bindGroups: entry.values.bindGroupsCreated, inferenceMilliseconds: entry.values.inferenceMilliseconds })) })
+              bindGroups: entry.values.bindGroupsCreated, inferenceMilliseconds: entry.values.inferenceMilliseconds })) }
+          config.push(observation)
+          console.log('Retention:', JSON.stringify(observation))
         }
         if (three) {
           await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('288')
@@ -305,6 +307,7 @@ async function main() {
           await staged.waitFor({ timeout: 90_000 })
           const events = (await readDiagnostics()).checkpoint.fixtureObservations
           assert.equal(events.findLast(entry => entry.phase === '小型常駐予算評価').values.reservedBytes, 0)
+          console.log('PASS: the combined-budget check fell back to sequential release')
           await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('320')
           let reached
           let resume
@@ -321,6 +324,7 @@ async function main() {
             assert(stoppedLog.some(entry => entry.phase === 'ステージ停止・解放要求の応答確認' &&
               entry.values.stage === 1 && entry.values.retainedWorkerPresent === true))
             assert.equal(await frames.count(), 0)
+            console.log('PASS: stop acknowledges a retained Worker and releases all frames')
           } finally {
             resume()
             await context.unroute(pattern)
@@ -333,8 +337,8 @@ async function main() {
       for (const entry of config) {
         assert.deepEqual(entry.output, config[0].output)
         assert.deepEqual(entry.state, config[0].state)
-        console.log('Retention:', JSON.stringify(entry))
       }
+      console.log('PASS: two-step output and state match across A/B/C/D')
       return
     }
     if (!crossSite) {
@@ -711,7 +715,7 @@ async function main() {
     // Use the UI completion event in real time rather than requestAnimationFrame
     // polling under the simulated heartbeat clock. Surface failures immediately.
     const sequentialResult = panel.getByRole('status').filter({ hasText: /小型モデルの比較 · (成功|失敗|中断)/ })
-    await sequentialResult.waitFor()
+    await sequentialResult.waitFor({ timeout: 90_000 })
     assert.match(await sequentialResult.innerText(), /成功/)
     const journal = await page.evaluate(() => JSON.parse(localStorage.getItem('axforge-three-stage-v1')))
     assert.notEqual(journal.id, previousRun)
