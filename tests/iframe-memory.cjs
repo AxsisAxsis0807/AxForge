@@ -304,6 +304,41 @@ async function main() {
       return {}
     }), { name: 'AbortError' })
   assert.equal(startedJobs, 1, 'a cancelled embedding must not start a decoder')
+  const { retainedWorker } = await import('../src/inference/threeStage/workerRunner.ts')
+  const { buildIdentity } = await import('../src/inference/threeStage/buildIdentity.ts')
+  const browserGlobals = { Worker: globalThis.Worker, window: globalThis.window }
+  let instance
+  let terminations = 0
+  globalThis.window = globalThis
+  globalThis.Worker = class {
+    constructor() {
+      instance = this
+      queueMicrotask(() => this.onmessage({ data: { identity: buildIdentity } }))
+    }
+    postMessage(data) {
+      if (data.job) {
+        this.firstId = data.id
+        queueMicrotask(() => this.onmessage({ data: { id: data.id, result: { retained: true } } }))
+      }
+    }
+    terminate() { terminations++ }
+  }
+  try {
+    const worker = retainedWorker(new AbortController().signal, () => {}, 'mock retained Worker')
+    await worker.start({ kind: 'fixture' }, 24 * MiB, [])
+    const next = { inputs: {}, governor: { limit: 64 * MiB, reserve: 0, hostBytes: 0 } }
+    const active = worker.run(next, [])
+    await assert.rejects(worker.run(next, []), /処理中/)
+    instance.onmessage({ data: { id: instance.firstId, result: { retained: true } } })
+    assert.equal(terminations, 0)
+    instance.onmessage({ data: { id: instance.firstId, error: 'WebGPU Device Lost during idle teardown' } })
+    await assert.rejects(active, /WebGPU Device Lost/)
+    await assert.rejects(worker.close(), /WebGPU Device Lost/)
+    assert.equal(terminations, 1)
+  } finally {
+    Object.assign(globalThis, browserGlobals)
+  }
+  console.log('PASS: retained Worker rejects parallel runs, ignores stale successes and propagates terminal GPU loss')
   console.log('PASS: mocked 2/4/8/16 token paths preserve KV and linear state, extend positions, prune final state and measure continuation')
   console.log('PASS: ONNX range validation, packed range boundaries, preflight and exclusion, chunk shrink, ACK backpressure, detach and cancellation')
 }
