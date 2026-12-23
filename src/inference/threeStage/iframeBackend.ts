@@ -693,9 +693,9 @@ export class CrossSiteIframeBackend {
     const clients = this.stages
     this.stopping = Promise.allSettled(clients.map(async (client, index) => {
       const started = performance.now()
-      await client.command(++this.runId, { action: 'cancel' }, [], report ?? (() => {}))
+      const reply = await client.command(++this.runId, { action: 'cancel' }, [], report ?? (() => {}))
       report?.('ステージ停止・解放要求の応答確認', { route, stage: index + 1, context: client.origin,
-        milliseconds: performance.now() - started, completed: true })
+        retainedWorkerPresent: reply.retainedWorkerPresent === true, milliseconds: performance.now() - started, completed: true })
     })).then(results => {
       const failed = results.findIndex(result => result.status === 'rejected')
       const failure = results[failed]

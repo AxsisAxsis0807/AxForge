@@ -203,6 +203,7 @@ async function main() {
   let browser
   try {
     const crossSite = process.env.TEST_CROSS_SITE === '1'
+    const fourSites = process.env.TEST_FOUR_SITES === '1'
     const hosts = crossSite ? ['localhost', '[::1]', 'localhost'] : ['127.0.0.1', '127.0.0.1', '127.0.0.1']
     for (const host of hosts) stages.push(await stageServer(host, crossSite))
     browser = await chromium.launch({
@@ -210,9 +211,26 @@ async function main() {
       args: ['--no-sandbox', '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface'],
     })
     const context = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] })
+    if (fourSites) {
+      const { stageHeaders } = await import('../tools/iframe/package-stage.mjs')
+      const headers = stageHeaders('https://example.com')
+      headers['Content-Security-Policy'] = headers['Content-Security-Policy'].replace('https://example.com', parentOrigin)
+      for (const [i, stage] of stages.entries()) {
+        // Serve the production child bundle on three distinct registrable sites inside Chromium.
+        stage.origin = 'https://axforge-fixture-' + (i + 1) + '.github.io'
+        await context.route(stage.origin + '/**', async route => {
+          const path = new URL(route.request().url()).pathname
+          const file = resolve(dist, path.slice(stagePath.length))
+          if (!path.startsWith(stagePath) || !file.startsWith(dist + sep)) return route.fulfill({ status: 404 })
+          try {
+            await route.fulfill({ body: await readFile(file), headers, contentType: contentTypes[extname(file)] || 'application/octet-stream' })
+          } catch { await route.fulfill({ status: 404 }) }
+        })
+      }
+    }
     // The exact-origin policy test needs to load the child under a disallowed parent,
     // so run it separately from the configuration that blocks embedding at the HTTP layer.
-    if (!crossSite) await checkProtocol(context, stages[0].origin, stages[1].origin)
+    if (!crossSite && !fourSites) await checkProtocol(context, stages[0].origin, stages[1].origin)
     const page = await context.newPage()
     const panel = await open(page)
     const workerButton = panel.getByRole('button', { name: '4. 小型三分割テスト' })
@@ -240,8 +258,8 @@ async function main() {
           stages[three ? 2 : 0].origin)
         await iframePanel.getByRole('button', { name: /^9a\./ }).click()
         await iframePanel.getByText('実行環境確認完了', { exact: true }).waitFor({ timeout: 90_000 })
-        await iframePanel.getByRole('combobox', { name: /外部重みの供給経路/ }).selectOption('B')
-        await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption(process.env.TEST_JSPI === '1' ? 'JSPI' : 'Asyncify')
+        await iframePanel.getByRole('combobox', { name: /外部重みの供給経路/ }).selectOption(fourSites ? 'A' : 'B')
+        if (!fourSites) await iframePanel.getByRole('combobox', { name: 'iframe の WASM ランタイム' }).selectOption('Asyncify')
         for (const retain of [false, true]) {
           await profile.selectOption(retain ? 'Retained Stages' : 'Ultra Low Memory')
           await steps.selectOption('2')
@@ -279,8 +297,29 @@ async function main() {
           await iframePanel.getByRole('button', { name: /^12\./ }).click()
           const events = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).checkpoint.fixtureObservations
           assert.equal(events.findLast(entry => entry.phase === '小型常駐予算評価').values.reservedBytes, 0)
+          await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('320')
+          let reached
+          let resume
+          const started = new Promise(resolve => { reached = resolve })
+          const holdWorker = new Promise(resolve => { resume = resolve })
+          const pattern = stages[1].origin + stagePath + 'assets/stage.worker-*.js'
+          await context.route(pattern, async route => { reached(); await holdWorker; await route.abort().catch(() => {}) })
+          try {
+            await supply.click()
+            await Promise.race([started, page.waitForTimeout(60_000).then(() => { throw Error('Stage 2 Worker が起動しませんでした。') })])
+            await stop.click()
+            await iframePanel.getByRole('status').filter({ hasText: /^停止・解放済み/ }).waitFor()
+            await iframePanel.getByRole('button', { name: /^12./ }).click()
+            const stoppedLog = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).log
+            assert(stoppedLog.some(entry => entry.phase === 'ステージ停止・解放要求の応答確認' &&
+              entry.values.stage === 1 && entry.values.retainedWorkerPresent === true))
+            assert.equal(await frames.count(), 0)
+          } finally {
+            resume()
+            await context.unroute(pattern)
+          }
         }
-        await stop.click()
+        if (await frames.count()) await stop.click()
         await iframePanel.getByRole('status').filter({ hasText: /^停止・解放済み/ }).waitFor()
         assert.equal(await frames.count(), 0)
       }

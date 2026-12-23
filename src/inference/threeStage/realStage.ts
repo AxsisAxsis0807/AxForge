@@ -179,8 +179,9 @@ export function realStage(stage: number, signal: AbortSignal, report: Reporter) 
       return { crossOriginBlob: await sample.slice(1, 2).text() === 'b' }
     }
     if (request.action === 'cancel') {
+      const retainedWorkerPresent = resident !== undefined
       await cancel()
-      return {}
+      return { retainedWorkerPresent }
     }
     if (request.action === 'release-retained') {
       await dropResident()
