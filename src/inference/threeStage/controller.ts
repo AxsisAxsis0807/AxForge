@@ -316,7 +316,7 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     const generatedAt = performance.now()
     if (measuredStages) {
       const delta = Object.fromEntries(gpuKeys.map(key => [key, gpuCounts[key] - previousGpuCounts[key]]))
-      report('WebGPU トークン計測', { completed: true, token, measuredStages, ...delta,
+      report('WebGPU トークン計測', { completed: true, token, measuredStages, ...delta, milliseconds: generatedAt - previousTokenAt,
         cumulativeBindGroupsCreated: gpuCounts.bindGroupsCreated, cumulativeBufferBytesCreated: gpuCounts.bufferBytesCreated,
         cumulativeBufferBytesDestroyed: gpuCounts.bufferBytesDestroyed, physicalRelease: '未確認' })
       previousGpuCounts = { ...gpuCounts }

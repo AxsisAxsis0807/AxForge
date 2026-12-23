@@ -8,9 +8,10 @@ import { deploymentSites, fixedTrialPrompt } from './trial'
 import { stageIds } from './iframeProtocol'
 import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
 import type { WeightRoute } from './stagedInference'
-import type { Backend, JournalEvent, TokenCount } from './protocol'
+import { diagnosticTokenCounts, type Backend, type JournalEvent, type TokenCount } from './protocol'
 
 const settingsKey = 'axforge-iframe-settings-v1'
+const gpuTokenLogLimit = Math.max(...diagnosticTokenCounts)
 function savedSettings(): Record<string, unknown> {
   try { const value = JSON.parse(localStorage.getItem(settingsKey) ?? '{}'); return value && typeof value === 'object' ? value : {} } catch { return {} }
 }
@@ -146,7 +147,12 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         'inferenceMilliseconds', 'sessionsCreated', 'sessionsReleased']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
-      active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
+      const checkpointEntry = { ...entry, values: detail }
+      active.checkpoints = [...active.checkpoints.slice(-31), checkpointEntry]
+      if (phase === 'WebGPU トークン計測') {
+        active.gpuTokens = [...(active.gpuTokens ?? []).slice(1 - gpuTokenLogLimit), checkpointEntry]
+        flush()
+      }
       if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算')) flush()
       else if (saveTimer.current === undefined) saveTimer.current = window.setTimeout(flush, 1000)
     }
@@ -174,7 +180,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
 
   async function start(kind: 'prepare-device' | 'connect' | 'run' | 'environment' | 'supply' | 'cache' | TokenCount) {
     if (operation.current) return
-    const record: IframeCheckpoint = { build: buildId, operation: String(kind), started: Date.now(), outcome: 'running', checkpoints: [] }
+    const record: IframeCheckpoint = { build: buildId, operation: String(kind), started: Date.now(), outcome: 'running', checkpoints: [],
+      storageBufferCacheMode: storageBufferCacheMode ?? 'default' }
     if (typeof kind === 'number' && !saveIframeCheckpoint(record)) {
       setPersistence(false)
       setPhase('安全条件による保留')
@@ -335,7 +342,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
     ? (phase === '実行環境確認中' ? '検証中' : '未検証') : supported ? '利用可能' : '利用不可'
   const siteStatus = connected ? deploymentSites(new URL(location.href), stages.map(stage => new URL(stage.origin))) : 'unknown'
   const sitesReady = siteStatus === 'distinct' || (siteStatus === 'unknown' && sitesConfirmed)
-  const canGenerate = headBudgetPassed && sitesReady && routeReady && connected && smallPass && cachePass && confirmed && budgetSet && !!prompt.trim() && !disabled && !busy
+  const canGenerate = headBudgetPassed && sitesReady && routeReady && connected && smallPass && cachePass && confirmed && budgetSet &&
+    !!prompt.trim() && storageBufferCacheMode !== 'disabled' && !disabled && !busy
   return <section className="grid gap-2" aria-label="別サイト iframe 診断">
     <p>各ステージの iframe URL を設定し、小型モデルで出力を比較します。ブラウザーのプロセス分離や物理 RAM の解放時刻はこの診断では計測できません。</p>
     {stageIds.map(stage => {
@@ -397,7 +405,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         setSmallPass(false); setCachePass(false); setPassed(0); setConfirmed(false)
       }}>
         <option value="">ORT 既定</option>
-        {storageBufferCacheModes.map(mode => <option key={mode}>{mode}</option>)}
+        {storageBufferCacheModes.map(mode => <option key={mode} value={mode}>{mode === 'disabled' ? 'disabled（小型診断のみ）' : mode}</option>)}
       </select>
     </label>
     <p>実 RAM は未計測です。予算は管理対象バッファと既知の処理量の見積もりに適用します。経路 A は JSPI で必要範囲を読み込みます。経路 B は一時 OPFS に書き込み、終了時に削除します。</p>

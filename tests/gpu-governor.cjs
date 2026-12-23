@@ -3,6 +3,11 @@ const assert = require('node:assert/strict')
 async function main() {
   const { observeGpu } = await import('../src/inference/gpuTrace.ts')
   const { createInitializationTrace } = await import('../src/inference/initializationTrace.ts')
+  const { checkStorageBufferCacheMode, storageBufferCacheModes } = await import('../src/inference/threeStage/storageCache.ts')
+  assert.equal(checkStorageBufferCacheMode(undefined, true), undefined)
+  for (const mode of storageBufferCacheModes) assert.equal(checkStorageBufferCacheMode(mode), mode)
+  assert.throws(() => checkStorageBufferCacheMode('disabled', true), /小型診断専用/)
+  assert.throws(() => checkStorageBufferCacheMode('unknown'), /不正/)
   let snapshot
   const trace = createInitializationTrace(value => { snapshot = structuredClone(value) })
   let nativeCreates = 0

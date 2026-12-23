@@ -17,7 +17,7 @@ import { runStagedJob, type StageCommand, type WeightReferences, type WeightRout
 import type { Backend, Reporter } from './protocol'
 import type { Step } from './sequential'
 import type { Packets } from './tensors'
-import type { StorageBufferCacheMode } from './storageCache'
+import { checkStorageBufferCacheMode, type StorageBufferCacheMode } from './storageCache'
 
 type StageState = '接続中' | '初期化中' | '待機中' | '実行中' | '解放済み' | '異常終了・解放済み'
 export type StageStatus = {
@@ -458,6 +458,7 @@ export class CrossSiteIframeBackend {
 
   async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize, profile: LifecycleProfile = 'Ultra Low Memory', requireCheckpoint?: () => void, storageBufferCacheMode?: StorageBufferCacheMode) {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
+    checkStorageBufferCacheMode(storageBufferCacheMode, prompt !== undefined)
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
     const settings = JSON.stringify([route, runtime, limit, reserve, storageBufferCacheMode])

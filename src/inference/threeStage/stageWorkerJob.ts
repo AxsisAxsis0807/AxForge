@@ -346,7 +346,7 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
   let inferenceMilliseconds: number | undefined
   let cacheMode: ReturnType<typeof checkStorageBufferCacheMode>
   try {
-    cacheMode = checkStorageBufferCacheMode(job.storageBufferCacheMode)
+    cacheMode = checkStorageBufferCacheMode(job.storageBufferCacheMode, !isFixture)
     const wasmStarted = performance.now()
     report('ORT 構成開始', { requested: job.backend })
     const runtime = isFixture
@@ -437,7 +437,9 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     const start = performance.now()
     initializationPhase = 'ORT session creation (including lazy WASM initialization)'
     const session = await ort.createStageSession(graph, {
-      executionProviders: [cacheMode === undefined ? 'webgpu' : { name: 'webgpu', storageBufferCacheMode: cacheMode }],
+      // The native WebGPU EP registers the device from the provider option.
+      // Use the same device for ORT, the budget governor, and Queue Drain.
+      executionProviders: [{ name: 'webgpu', device, storageBufferCacheMode: cacheMode }],
       externalData, preferredOutputLocation: 'cpu',
       extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' },
     }, isFixture ? 'fixture-session-create' : 'model-session-create', trace)

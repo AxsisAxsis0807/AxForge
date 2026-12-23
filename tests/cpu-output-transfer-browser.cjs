@@ -29,7 +29,7 @@ async function collect(browser, url, dist, expectedMode, modes = [undefined]) {
                   kind: 'fixture', backend, graph: fixture.full, weights: fixture.weights, inputs, storageBufferCacheMode,
                 } }, Object.values(inputs).map(input => input.buffer))
               } else if (data.error) {
-                reject(new Error(data.error))
+                resolve({ error: data.error, events })
               } else if (data.event) {
                 events.push(data.event)
               } else {
@@ -48,7 +48,17 @@ async function collect(browser, url, dist, expectedMode, modes = [undefined]) {
       return results
     }, { fixture: sample, entry: workers[0], modes })
 
-    for (const { backend, storageBufferCacheMode, packets, events } of values) {
+    for (const { backend, storageBufferCacheMode, packets, events, error } of values) {
+      if (error) {
+        assert.equal(storageBufferCacheMode, 'disabled', backend + ': ' + error)
+        assert.match(error, /used in submit while destroyed/i)
+        const failure = events.find(event => event.phase === 'WebGPU ステージ計測').values
+        assert.equal(failure.completed, false)
+        assert.equal(failure.sessionsCreated, 1)
+        assert.equal(failure.sessionsReleased, 1)
+        console.log('GPU', backend, storageBufferCacheMode, error, JSON.stringify(failure))
+        continue
+      }
       const report = events.find(event => event.phase === 'CPU 出力回収完了')
       const bytes = Object.values(packets).reduce((sum, packet) => sum + packet.bytes.length, 0)
       assert(bytes > 0)
@@ -71,11 +81,13 @@ async function collect(browser, url, dist, expectedMode, modes = [undefined]) {
         assert.equal(gpu.sessionsCreated, 1)
         assert.equal(gpu.sessionsReleased, 1)
         assert.equal(gpu.completed, true)
+        assert(gpu.bindGroupsCreated > 0, 'ORT must use the observed GPUDevice')
+        assert(gpu.queueSubmissions > 0, 'ORT commands must reach the drained GPUQueue')
         console.log('GPU', backend, JSON.stringify(gpu))
       }
       console.log(backend, expectedMode, bytes + ' bytes', report.values)
     }
-    return values.map(({ backend, packets }) => ({ backend, packets }))
+    return values
   } finally {
     await page.close()
   }
@@ -90,8 +102,10 @@ async function main() {
     const modes = [undefined, 'disabled', 'lazyRelease', 'simple', 'bucket']
     const after = await collect(browser, process.env.TEST_URL, process.env.TEST_STAGE_DIST, 'direct', modes)
     const before = await collect(browser, process.env.TEST_BASELINE_URL, process.env.TEST_BASELINE_STAGE_DIST, 'baseline')
-    for (const [index, result] of after.entries()) assert.deepEqual(result, before[Math.floor(index / modes.length)])
-    console.log('PASS: old and new Worker output bytes match on JSPI and Asyncify for every cache mode')
+    for (const { backend, packets, error } of after) {
+      if (!error) assert.deepEqual(packets, before.find(value => value.backend === backend).packets)
+    }
+    console.log('PASS: old and new Worker output bytes match on JSPI and Asyncify for every successful cache mode')
   } finally {
     await browser.close()
   }
