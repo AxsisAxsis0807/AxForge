@@ -250,6 +250,16 @@ async function main() {
       const steps = iframePanel.getByRole('combobox', { name: '小型試験のステップ数' })
       const staged = iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ })
       const config = []
+      let previousCopy
+      async function readDiagnostics() {
+        await iframePanel.getByRole('button', { name: /^12\./ }).click()
+        await page.waitForFunction(async previous => {
+          const value = await navigator.clipboard.readText()
+          return value && value !== previous
+        }, previousCopy)
+        previousCopy = await page.evaluate(() => navigator.clipboard.readText())
+        return JSON.parse(previousCopy)
+      }
       for (const three of [false, true]) {
         await input(3).fill(three ? stages[2].origin + stagePath + 'iframe-stage.html' : '')
         await connect.click()
@@ -266,8 +276,7 @@ async function main() {
           await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('320')
           await supply.click()
           await staged.waitFor({ timeout: 90_000 })
-          await iframePanel.getByRole('button', { name: /^12\./ }).click()
-          const events = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).checkpoint.fixtureObservations
+          const events = (await readDiagnostics()).checkpoint.fixtureObservations
           const tokens = events.filter(entry => entry.phase === '小型トークン照合完了').slice(-2)
           assert.equal(tokens.length, 2)
           const output = tokens.map(entry => entry.values.output)
@@ -294,8 +303,7 @@ async function main() {
           await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('288')
           await supply.click()
           await staged.waitFor({ timeout: 90_000 })
-          await iframePanel.getByRole('button', { name: /^12\./ }).click()
-          const events = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).checkpoint.fixtureObservations
+          const events = (await readDiagnostics()).checkpoint.fixtureObservations
           assert.equal(events.findLast(entry => entry.phase === '小型常駐予算評価').values.reservedBytes, 0)
           await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('320')
           let reached
@@ -309,8 +317,7 @@ async function main() {
             await Promise.race([started, page.waitForTimeout(60_000).then(() => { throw Error('Stage 2 Worker が起動しませんでした。') })])
             await stop.click()
             await iframePanel.getByRole('status').filter({ hasText: /^停止・解放済み/ }).waitFor()
-            await iframePanel.getByRole('button', { name: /^12./ }).click()
-            const stoppedLog = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).log
+            const stoppedLog = (await readDiagnostics()).log
             assert(stoppedLog.some(entry => entry.phase === 'ステージ停止・解放要求の応答確認' &&
               entry.values.stage === 1 && entry.values.retainedWorkerPresent === true))
             assert.equal(await frames.count(), 0)

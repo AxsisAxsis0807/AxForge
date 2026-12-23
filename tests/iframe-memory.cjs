@@ -67,6 +67,16 @@ async function main() {
   assert.deepEqual(stageEndpoints(['a', 'b', 'c']), ['a', 'b', 'c'])
   assert.equal(deploymentSites(parent, ['a', 'b', 'c'].map(name => new URL('https://' + name + '.github.io'))), 'distinct')
   assert.equal(deploymentSites(parent, ['https://localhost:8', 'https://b.github.io', 'https://localhost:9'].map(url => new URL(url))), 'same')
+  const { lifecyclePolicy, retentionAllowance } = await import('../src/inference/threeStage/lifecycle.ts')
+  const MiB = 1024 * 1024
+  for (const profile of ['Ultra Low Memory', 'Balanced', 'Performance']) {
+    assert.equal(lifecyclePolicy(profile, 'A').maxRetainedStages, 0)
+    assert.equal(lifecyclePolicy(profile, 'B').releaseWorkerAfterStage, true)
+  }
+  assert.equal(lifecyclePolicy('Retained Stages', 'A').maxRetainedStages, 1)
+  assert.equal(retentionAllowance(1280 * MiB, 900 * MiB, 384290816), 380 * MiB)
+  assert.equal(retentionAllowance(1280 * MiB, 970 * MiB, 384290816), 0)
+  assert.equal(retentionAllowance(1280 * MiB, 774609408, 774609408), 0)
   console.log('PASS: graph operations/initializers/boundaries, corrupt node rejection, symbolic shape, sites and staged token prerequisites')
   const { PipelineCache, pipelineKey } = await import('../src/inference/threeStage/pipelineCache.ts')
   const pipeline = new PipelineCache(4)

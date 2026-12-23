@@ -11,8 +11,10 @@
 ## 既存3サイトの更新順序
 
 1. `main` で **Build Cross-Site Iframe trial artifacts** を手動実行する。親と子の成果物を同じソースコミットから生成し、ビルド ID と通信プロトコルを照合する。
-2. 子2サイトは同じ実行の `axforge-iframe-stage` を追加する。HTML・識別子を更新し、同梱の `.nojekyll`・相対パスと既存のハッシュ付きファイルを保持する。両子の Pages 配備完了を確認する。
-3. `main` で **Deploy AxForge to GitHub Pages** を手動実行する。`candidate_run` に手順1の実行 ID、`previous_pages_run` に現在の親の配備実行 ID を指定する。ワークフローは候補成果物と公開中の子2サイトを照合し、現在の公開親に対応する成果物から旧ハッシュ付きファイルを引き継いでから、同じ候補の親成果物を公開する。
+2. 構成済みの各子に同じ実行の `axforge-iframe-stage` を追加する。HTML・識別子を更新し、同梱の `.nojekyll`・相対パスと既存のハッシュ付きファイルを保持する。各子の Pages 配備完了を確認する。
+3. `main` で **Deploy AxForge to GitHub Pages** を手動実行する。`candidate_run` に手順1の実行 ID、`previous_pages_run` に現在の親の配備実行 ID を指定する。ワークフローは候補成果物が記録した URL と公開中の各子を照合し、現在の公開親に対応する成果物から旧ハッシュ付きファイルを引き継いでから、同じ候補の親成果物を公開する。
+
+Stage 3 専用の子Cを公開構成に追加する場合は、親・子A・子Bと異なる GitHub Pages 所有者の配備先を用意し、候補ビルドの前に `AXFORGE_IFRAME_STAGE_C_URL` をその `iframe-stage.html` の HTTPS URL に設定する。手順2で子Cにも同じ可搬成果物を配備する。親を公開する前に候補ビルドの URL 一覧と各子の入口・識別子・アセットを照合する。変数を空欄にすると既存の子A／子B構成になる。診断画面では個別試行で Stage 3 URL を入力でき、空欄なら子Aを使う。
 4. 同じ Actions 実行の `verify` で公開3サイトの配信情報と Chromium の公開スモークを確認する。公開ブラウザーの小型試験と、固定4Bの状態を保持する端末上の検証は記録を分ける。
 
 GitHub Pages では生成した `_headers` がレスポンスに反映される前提を置かない。CSP ヘッダーを設定できる配信先では同梱の `frame-ancestors` を適用する。Pages ではアプリが親の正確な origin、親 Window、専用 MessageChannel、ビルド識別子を検査する。公開確認で CSP・Permissions-Policy の応答を記録し、Safari 側では secure context と iframe 内 Worker の WebGPU／shader-f16、JSPI、Asyncify を実際にプローブする。A は親の File 参照を受け取るため、子の埋め込み OPFS が使えない場合も選べる。B は子側 OPFS と Web Locks を必要とする。C は親側の Sequential。
