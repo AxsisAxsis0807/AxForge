@@ -28,7 +28,7 @@ async function main() {
   const { packedPosition, weightPlan } = await import('../src/inference/threeStage/weightRanges.ts')
   const { default: fixture } = await import('../src/inference/threeStage/fixture.json')
   const { graphIntegrity, checkedModelTensors } = await import('../src/inference/threeStage/integrity.ts')
-  const { checkTrialPrefix, checkTrialStart, deploymentSites, fixedTrialPrompt } = await import('../src/inference/threeStage/trial.ts')
+  const { checkTrialPrefix, checkTrialStart, deploymentSites, fixedTrialPrompt, stageEndpoints } = await import('../src/inference/threeStage/trial.ts')
   const full = Buffer.from(fixture.full, 'base64')
   const outputNames = fixture.stages.flatMap(stage => stage.outputs.filter(spec => spec.original_output).map(spec => spec.name))
   const inspect = graphIntegrity(full, fixture.stages, outputNames)
@@ -63,6 +63,20 @@ async function main() {
   assert.equal(deploymentSites(parent, ['https://a.github.io/', 'https://b.github.io/'].map(url => new URL(url))), 'distinct')
   assert.equal(deploymentSites(parent, [new URL('https://owner.github.io/other'), new URL('https://b.github.io/')]), 'same')
   assert.equal(deploymentSites(parent, [new URL('https://a.example.org'), new URL('https://b.example.org')]), 'unknown')
+  assert.deepEqual(stageEndpoints(['a', 'b', '  ']), ['a', 'b', 'a'])
+  assert.deepEqual(stageEndpoints(['a', 'b', 'c']), ['a', 'b', 'c'])
+  assert.equal(deploymentSites(parent, ['a', 'b', 'c'].map(name => new URL('https://' + name + '.github.io'))), 'distinct')
+  assert.equal(deploymentSites(parent, ['https://localhost:8', 'https://b.github.io', 'https://localhost:9'].map(url => new URL(url))), 'same')
+  const { lifecyclePolicy, retentionAllowance } = await import('../src/inference/threeStage/lifecycle.ts')
+  const MiB = 1024 * 1024
+  for (const profile of ['Ultra Low Memory', 'Balanced', 'Performance']) {
+    assert.equal(lifecyclePolicy(profile, 'A').maxRetainedStages, 0)
+    assert.equal(lifecyclePolicy(profile, 'B').releaseWorkerAfterStage, true)
+  }
+  assert.equal(lifecyclePolicy('Retained Stages', 'A').maxRetainedStages, 1)
+  assert.equal(retentionAllowance(1280 * MiB, 900 * MiB, 384290816), 380 * MiB)
+  assert.equal(retentionAllowance(1280 * MiB, 970 * MiB, 384290816), 0)
+  assert.equal(retentionAllowance(1280 * MiB, 774609408, 774609408), 0)
   console.log('PASS: graph operations/initializers/boundaries, corrupt node rejection, symbolic shape, sites and staged token prerequisites')
   const { PipelineCache, pipelineKey } = await import('../src/inference/threeStage/pipelineCache.ts')
   const pipeline = new PipelineCache(4)
@@ -290,6 +304,41 @@ async function main() {
       return {}
     }), { name: 'AbortError' })
   assert.equal(startedJobs, 1, 'a cancelled embedding must not start a decoder')
+  const { retainedWorker } = await import('../src/inference/threeStage/workerRunner.ts')
+  const { buildIdentity } = await import('../src/inference/threeStage/buildIdentity.ts')
+  const browserGlobals = { Worker: globalThis.Worker, window: globalThis.window }
+  let instance
+  let terminations = 0
+  globalThis.window = globalThis
+  globalThis.Worker = class {
+    constructor() {
+      instance = this
+      queueMicrotask(() => this.onmessage({ data: { identity: buildIdentity } }))
+    }
+    postMessage(data) {
+      if (data.job) {
+        this.firstId = data.id
+        queueMicrotask(() => this.onmessage({ data: { id: data.id, result: { retained: true } } }))
+      }
+    }
+    terminate() { terminations++ }
+  }
+  try {
+    const worker = retainedWorker(new AbortController().signal, () => {}, 'mock retained Worker')
+    await worker.start({ kind: 'fixture' }, 24 * MiB, [])
+    const next = { inputs: {}, governor: { limit: 64 * MiB, reserve: 0, hostBytes: 0 } }
+    const active = worker.run(next, [])
+    await assert.rejects(worker.run(next, []), /処理中/)
+    instance.onmessage({ data: { id: instance.firstId, result: { retained: true } } })
+    assert.equal(terminations, 0)
+    instance.onmessage({ data: { id: instance.firstId, error: 'WebGPU Device Lost during idle teardown' } })
+    await assert.rejects(active, /WebGPU Device Lost/)
+    await assert.rejects(worker.close(), /WebGPU Device Lost/)
+    assert.equal(terminations, 1)
+  } finally {
+    Object.assign(globalThis, browserGlobals)
+  }
+  console.log('PASS: retained Worker rejects parallel runs, ignores stale successes and propagates terminal GPU loss')
   console.log('PASS: mocked 2/4/8/16 token paths preserve KV and linear state, extend positions, prune final state and measure continuation')
   console.log('PASS: ONNX range validation, packed range boundaries, preflight and exclusion, chunk shrink, ACK backpressure, detach and cancellation')
 }

@@ -108,7 +108,7 @@ function accept(event: MessageEvent<unknown>) {
         const cancelling = request.action === 'cancel'
         if (cancelling) realRun = request.runId
         if (!cancelling) {
-          if (['prepare', 'begin', 'probe', 'blob-probe', 'certify-head'].some(action => request.action === action) && request.runId <= realRun) return
+          if (['prepare', 'begin', 'probe', 'blob-probe', 'certify-head', 'resume', 'release-retained'].some(action => request.action === action) && request.runId <= realRun) return
           realBusy = true
           realRun = request.runId
           eventRequest = request

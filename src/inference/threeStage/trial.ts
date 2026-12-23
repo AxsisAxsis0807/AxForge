@@ -2,6 +2,12 @@ import type { TokenCount } from './protocol'
 
 export const fixedTrialPrompt = '1 + 1 の答えを数字だけで答えてください。'
 
+export function stageEndpoints(values: readonly string[]) {
+  if (values.length < 2 || values.length > 3) throw new Error('子A・子Bと、任意の子Cの URL を指定してください。')
+  const [a, b, c] = values.map(value => value.trim())
+  return [a, b, c || a]
+}
+
 export function checkTrialStart(count: TokenCount, prompt: string, prefix?: readonly number[], initialPassed = false) {
   if (!initialPassed && prompt !== fixedTrialPrompt) throw new Error('初回の実4B試行は固定入力を使用してください。')
   if (count > 1 && (prefix?.length ?? 0) < count / 2) throw new Error('直前のトークン段階が未成功です。')
@@ -22,10 +28,11 @@ export function compareSites(left: URL, right: URL) {
 }
 
 export function deploymentSites(parent: URL, stages: URL[]) {
-  const parentPairs = stages.map(url => compareSites(parent, url))
-  if (parentPairs.includes('same')) return 'same'
-  const preparationPairs = stages.map(url => stages.map(candidate => compareSites(url, candidate)))
-  if (preparationPairs.some(pairs => pairs.every(pair => pair === 'same'))) return 'same'
-  return parentPairs.every(pair => pair === 'distinct') && preparationPairs.every(pairs => pairs.includes('distinct'))
-    ? 'distinct' : 'unknown'
+  // Stage 3 may share child A. A third origin, when supplied, must also be a separate site.
+  const children = [...new Map(stages.map(url => [url.origin, url])).values()]
+  if (children.length < 2) return 'same'
+  const pairs = children.flatMap((url, index) => [compareSites(parent, url),
+    ...children.slice(index + 1).map(candidate => compareSites(url, candidate))])
+  if (pairs.includes('same')) return 'same'
+  return pairs.every(pair => pair === 'distinct') ? 'distinct' : 'unknown'
 }

@@ -11,7 +11,7 @@ import type { SplitGraph } from './outputHead'
 import { plan } from './recipe'
 import { sequential, halfToNumber, type StageRun } from './sequential'
 import { getPacket, type Backend, type Job, type Reporter, type Result, type StageGpuCounts } from './protocol'
-import { int64, transferList, validatePacket, zero, type Packets } from './tensors'
+import { float32, int64, transferList, validatePacket, zero, type Packets } from './tensors'
 
 export async function withDiagnosticLock<T>(real: boolean, task: () => Promise<T>) {
   if (!navigator.locks) throw new Error('Web Locks に対応していません。')
@@ -25,7 +25,7 @@ export async function withDiagnosticLock<T>(real: boolean, task: () => Promise<T
     : task())
 }
 
-export async function runFixture(backend: Backend, signal: AbortSignal, report: Reporter, runStage?: StageRun, budget?: MemoryBudget, onDiagnostic?: (value: RuntimeDiagnostic) => void) {
+export async function runFixture(backend: Backend, signal: AbortSignal, report: Reporter, runStage?: StageRun, budget?: MemoryBudget, onDiagnostic?: (value: RuntimeDiagnostic) => void, steps: 1 | 2 = 1) {
   return withDiagnosticLock(false, async () => {
     const run = workerRunner(signal, report)
     const runSmall = (graph: string, inputs: Packets, transfer: ArrayBuffer[], retained: number, label: string) => {
@@ -37,15 +37,27 @@ export async function runFixture(backend: Backend, signal: AbortSignal, report: 
         governor: budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: estimate.hostBytes } }, transfer, label)
       return budget ? budget.phase('小型 Worker', label, estimate.parts, task) : task()
     }
-    const inputs = fixtureInputs()
-    const reference = (await runSmall(fixture.full, inputs, transferList(inputs), 0, '小型・分割前')).packets!
-    const referenceBytes = bufferBytes(transferList(reference))
-    const output = await sequential(fixture.stages, fixtureInputs(), async (step, feeds, transfer, retained) => {
-      if (runStage) return runStage(step, feeds, transfer, retained + referenceBytes)
-      const stage = fixture.stages.find(s => s.stage === step.stage)!
-      return (await runSmall(stage.graph, feeds, transfer, retained + referenceBytes, '小型 Stage ' + step.stage)).packets!
-    })
-    const values = compareFixture(reference, output, report)
+    let state: Float32Array | undefined
+    let values: number[] = []
+    for (let token = 1; token <= steps; token++) {
+      signal.throwIfAborted()
+      if (steps > 1) report('小型トークン開始', { token })
+      const makeInputs = () => ({ ...fixtureInputs(), ...(state ? { state: float32([...state], [4]) } : {}) })
+      const inputs = makeInputs()
+      const reference = (await runSmall(fixture.full, inputs, transferList(inputs), state?.byteLength ?? 0, '小型・分割前')).packets!
+      const referenceBytes = bufferBytes(transferList(reference)) + (state?.byteLength ?? 0)
+      const output = await sequential(fixture.stages, makeInputs(), async (step, feeds, transfer, retained) => {
+        if (runStage) return runStage(step, feeds, transfer, retained + referenceBytes)
+        const stage = fixture.stages.find(s => s.stage === step.stage)!
+        return (await runSmall(stage.graph, feeds, transfer, retained + referenceBytes, '小型 Stage ' + step.stage)).packets!
+      })
+      const compared = compareFixture(reference, output, report, token === 1)
+      if (token === 1) values = compared
+      if (steps > 1) {
+        state = new Float32Array(output.s1.buffer)
+        report('小型トークン照合完了', { completed: true, token, output: compared, state: [...state] })
+      }
+    }
     if (onDiagnostic) {
       const { runtimeDiagnostic } = await run({ kind: 'runtime-probe', backend }, [], '小型ランタイム診断')
       checkRuntimeDiagnostic(runtimeDiagnostic, backend, location.origin)
@@ -160,6 +172,7 @@ function nextState(outputs: Packets, total: number) {
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }>
 export type ModelExecution = {
   run: (job: ModelJob, transfer: ArrayBuffer[], retainedBytes: number) => Promise<Result>
+  finish?: () => Promise<void>
   preflight: (inputTokens: number, count: TokenCount, chunkSize?: PrefillSize, split?: SplitGraph[], embeddingLoad?: Result['embeddingLoad']) => void | Promise<void>
 }
 
@@ -221,6 +234,7 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
       }
       report(phase, values)
     }, runModel, expectedPrefix, chunkSize, checked.split)
+    await execution?.finish?.()
     const decoded = await run({ kind: 'decode', ids: generated, governor }, [], 'デコード')
     return { ids: generated, text: decoded.text ?? '', milliseconds: performance.now() - started }
   })

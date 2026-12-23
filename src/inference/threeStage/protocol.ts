@@ -24,10 +24,11 @@ export type StageGpuCounts = {
   bindGroupsCreated: number; commandEncodersCreated: number; commandBuffersFinished: number; queueSubmissions: number;
   bufferBytesCreated: number; bufferBytesDestroyed: number; sessionsCreated: number; sessionsReleased: number
 }
-export type Result = { tokenizerCases?: TokenizerCases; packets?: Packets; gpuCounts?: StageGpuCounts; runtimeDiagnostic?: RuntimeDiagnostic; split?: SplitGraph[]; embeddingLoad?: { logicalBytes: number; largestRead: number; graphBytes: number }; ids?: number[]; text?: string; hashes?: string[]; stageBytes?: number[]; environment?: Record<string, unknown> }
+export type Result = { tokenizerCases?: TokenizerCases; packets?: Packets; gpuCounts?: StageGpuCounts; retained?: boolean; runtimeDiagnostic?: RuntimeDiagnostic; split?: SplitGraph[]; embeddingLoad?: { logicalBytes: number; largestRead: number; graphBytes: number }; ids?: number[]; text?: string; hashes?: string[]; stageBytes?: number[]; environment?: Record<string, unknown> }
 export type JournalEvent = { phase: string; at: number; values?: Record<string, unknown> }
 export type WorkerMessage = { identity: unknown } | { id: string; event: JournalEvent } | { id: string; result: Result } | { id: string; error: string }
-export type Request = { id: string; job: Job }
+export type Request = { id: string; job: Job; retainBytes?: number }
+export type RetainedRequest = { id: string; next: { inputs: Packets; governor: WorkerBudget } | null }
 export type Reporter = (phase: string, values?: Record<string, unknown>) => void
 export function getPacket(result: Result, name: string): Packet {
   const packet = result.packets?.[name]
