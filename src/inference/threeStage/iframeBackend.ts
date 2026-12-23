@@ -38,6 +38,7 @@ type Pending = {
   reject: (error: Error) => void
 }
 const stopped = () => new DOMException('iframe を停止・解放しました。', 'AbortError')
+class StageDeadlineExceeded extends Error {}
 
 class IframeStage {
   private frame: HTMLIFrameElement | undefined
@@ -45,6 +46,8 @@ class IframeStage {
   private requestId = 0
   private pending = new Map<number, Pending>()
   private heartbeat: number | undefined
+  private heartbeatRequest: number | undefined
+  private heartbeatPaused = false
   private status: StageStatus
 
   private options: {
@@ -73,7 +76,12 @@ class IframeStage {
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`Stage ${this.options.stage} · ${kind} がタイムアウトしました。`))
+        const action = (fields as { action?: string } | undefined)?.action
+        const error = new StageDeadlineExceeded(`Stage ${this.options.stage} · ${action ?? kind} がタイムアウトしました。`)
+        reject(error)
+        if (kind !== 'ping') (report ?? this.options.report)('iframe 処理期限超過', {
+          stage: this.options.stage, context: this.origin, kind, action, runId, requestId: id, error: String(error),
+        })
       }, timeout ?? this.options.timeout)
       this.pending.set(id, {
         runId, expected, report,
@@ -177,18 +185,46 @@ class IframeStage {
   }
 
   private scheduleHeartbeat() {
-    if (!this.port) return
+    if (!this.port || this.heartbeatPaused || this.heartbeat !== undefined || this.heartbeatRequest !== undefined) return
     this.heartbeat = window.setTimeout(async () => {
+      this.heartbeat = undefined
+      const id = this.heartbeatRequest = this.requestId + 1
       const started = performance.now()
       try {
         await this.exchange('ping', 'pong', 0)
-        if (!this.port) return
+        if (!this.port || this.heartbeatRequest !== id) return
         this.update({ heartbeatMs: performance.now() - started })
-        this.scheduleHeartbeat()
       } catch (error) {
-        if (this.port) this.options.onFailure(this.options.stage, error)
+        if (this.port && this.heartbeatRequest === id) {
+          this.options.report('iframe 待機中のハートビート失敗', { stage: this.options.stage, context: this.origin, error: String(error) })
+          this.options.onFailure(this.options.stage, error)
+        }
+      } finally {
+        if (this.heartbeatRequest === id) {
+          this.heartbeatRequest = undefined
+          this.scheduleHeartbeat()
+        }
       }
     }, 3000)
+  }
+
+  pauseHeartbeat() {
+    this.heartbeatPaused = true
+    window.clearTimeout(this.heartbeat)
+    this.heartbeat = undefined
+    const id = this.heartbeatRequest
+    this.heartbeatRequest = undefined
+    if (id !== undefined) {
+      const ping = this.pending.get(id)
+      this.pending.delete(id)
+      ping?.reject(new DOMException('ステージ処理の開始により ping を取り消しました。', 'AbortError'))
+      this.options.report('iframe 処理開始に伴うハートビート延期', { stage: this.options.stage, context: this.origin, requestId: id })
+    }
+  }
+
+  resumeHeartbeat() {
+    this.heartbeatPaused = false
+    this.scheduleHeartbeat()
   }
 
   async run(step: Step, runId: number, packets: Packets, transfer: ArrayBuffer[]) {
@@ -208,6 +244,11 @@ class IframeStage {
     try {
       return await this.exchange('real', 'real-result', runId, undefined, transfer, undefined, fields, report,
         fields.action === 'infer' ? 30 * 60_000 : fields.action === 'cancel' ? 5000 : undefined)
+    } catch (error) {
+      if (error instanceof StageDeadlineExceeded && ['probe', 'blob-probe', 'prepare', 'certify-head'].includes(fields.action)) {
+        this.options.onFailure(this.options.stage, error)
+      }
+      throw error
     } finally {
       if (this.port && (timed || fields.action === 'cancel')) {
         this.update({ state: '待機中', timing: '実行往復', milliseconds: performance.now() - started })
@@ -219,6 +260,8 @@ class IframeStage {
 
   dispose(reason: Error, error?: unknown) {
     window.clearTimeout(this.heartbeat)
+    this.heartbeat = undefined
+    this.heartbeatRequest = undefined
     for (const pending of this.pending.values()) pending.reject(reason)
     this.pending.clear()
     if (this.port) {
@@ -242,6 +285,12 @@ class IframeStage {
     }
     this.update(error === undefined ? { state: '解放済み' } : { state: '異常終了・解放済み', error: String(error) })
   }
+}
+
+// The stages can share a WebKit process, including stages hosted on the same child site.
+function pauseHeartbeats(clients: IframeStage[]) {
+  clients.forEach(client => client.pauseHeartbeat())
+  return () => clients.forEach(client => client.resumeHeartbeat())
 }
 
 export class CrossSiteIframeBackend {
@@ -270,7 +319,7 @@ export class CrossSiteIframeBackend {
   }
 
   async connect(values: string[], report: Reporter = () => {}) {
-    if (this.state !== 'idle') throw new Error('先に既存の接続を停止してください。')
+    if (this.state !== 'idle' || this.stopping) throw new Error('先に既存の接続を停止してください。')
     if (values.length !== stageIds.length) throw new Error('3 ステージの URL を指定してください。')
     const urls = values.map(stageUrl)
     if (urls.some(url => url.origin === location.origin)) throw new Error('親画面と異なる origin を指定してください。')
@@ -284,6 +333,7 @@ export class CrossSiteIframeBackend {
           if (this.stages === clients) this.release(stage, error)
         },
       }))
+    const resumeHeartbeats = pauseHeartbeats(clients)
     try {
       for (const [index, client] of clients.entries()) {
         operation.signal.throwIfAborted()
@@ -297,6 +347,7 @@ export class CrossSiteIframeBackend {
       operation.signal.throwIfAborted()
       this.state = 'ready'
     } finally {
+      resumeHeartbeats()
       if (this.operation === operation) this.operation = undefined
     }
   }
@@ -307,6 +358,7 @@ export class CrossSiteIframeBackend {
     const operation = this.operation = new AbortController()
     const runId = ++this.runId
     this.state = 'running'
+    const resumeHeartbeats = pauseHeartbeats(clients)
     try {
       return await runFixture('Asyncify', operation.signal, report, async (step, inputs, transfer) => {
         operation.signal.throwIfAborted()
@@ -320,6 +372,7 @@ export class CrossSiteIframeBackend {
         }
       })
     } finally {
+      resumeHeartbeats()
       if (this.operation === operation) {
         this.operation = undefined
         this.state = 'ready'
@@ -336,6 +389,7 @@ export class CrossSiteIframeBackend {
     this.wholePrefill = undefined
     const operation = this.operation = new AbortController()
     this.state = 'running'
+    const resumeHeartbeats = pauseHeartbeats(this.stages)
     try {
       return await withDiagnosticLock(false, async () => {
         const environments: Record<string, unknown>[] = []
@@ -365,6 +419,7 @@ export class CrossSiteIframeBackend {
         return environments
       })
     } finally {
+      resumeHeartbeats()
       if (this.operation === operation) {
         this.operation = undefined
         this.state = 'ready'
@@ -444,11 +499,19 @@ export class CrossSiteIframeBackend {
     this.state = 'running'
     this.staged = true
     this.activeRoute = route
-    report('iframe 実行経路', { route, runtime, profile, ...policy, completed: true })
+    const resumeHeartbeats = pauseHeartbeats(clients)
     const command = async (stage: number, id: number, fields: StageCommand, transfer: ArrayBuffer[] = []) => {
+      if (fields.action === 'cancel' && this.stopping && this.stages === clients) {
+        const failure = await this.stopping
+        if (failure !== undefined) throw failure
+        return {}
+      }
+      if (this.stages !== clients) throw operation.signal.reason ?? stopped()
       if (fields.action !== 'cancel') operation.signal.throwIfAborted()
       try {
-        return await clients[stage - 1].command(id, fields, transfer, report)
+        const reply = await clients[stage - 1].command(id, fields, transfer, report)
+        if (fields.action !== 'cancel') operation.signal.throwIfAborted()
+        return reply
       } catch (error) {
         if (fields.action === 'cancel' && this.stages === clients && !this.stopping) {
           this.release(stageIds[stage - 1], error)
@@ -480,6 +543,7 @@ export class CrossSiteIframeBackend {
       }
     }
     try {
+      report('iframe 実行経路', { route, runtime, profile, ...policy, completed: true })
       if (prompt === undefined) {
         const result = await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>
             dispatch({ kind: 'fixture', stage: step.stage, inputs, backend: runtime }, transfer, retained).then(result => result.packets!), budget)
@@ -524,10 +588,11 @@ export class CrossSiteIframeBackend {
     } finally {
       pipeline?.clear()
       references?.files.clear()
-      if (this.stopping) await this.stopping
-      this.staged = false
-      this.activeRoute = undefined
+      if (this.stages === clients && this.stopping) await this.stopping
+      resumeHeartbeats()
       if (this.operation === operation) {
+        this.staged = false
+        this.activeRoute = undefined
         this.operation = undefined
         this.state = 'ready'
       }
@@ -539,7 +604,8 @@ export class CrossSiteIframeBackend {
     if (!this.staged) { this.release(); return Promise.resolve() }
     this.operation?.abort(stopped())
     const route = this.activeRoute
-    this.stopping = Promise.allSettled(this.stages.map(async (client, index) => {
+    const clients = this.stages
+    this.stopping = Promise.allSettled(clients.map(async (client, index) => {
       const started = performance.now()
       await client.command(++this.runId, { action: 'cancel' }, [], report ?? (() => {}))
       report?.('ステージ停止・解放要求の応答確認', { route, stage: index + 1, context: client.origin,
@@ -548,7 +614,7 @@ export class CrossSiteIframeBackend {
       const failed = results.findIndex(result => result.status === 'rejected')
       const failure = results[failed]
       const error = failure?.status === 'rejected' ? failure.reason : undefined
-      this.release(stageIds[failed], error)
+      if (this.stages === clients) this.release(stageIds[failed], error)
       return error
     }).finally(() => { this.stopping = undefined })
     return this.stopping
@@ -566,6 +632,8 @@ export class CrossSiteIframeBackend {
     const reason = error instanceof Error ? error : stopped()
     this.operation?.abort(reason)
     this.operation = undefined
+    this.staged = false
+    this.activeRoute = undefined
     const clients = this.stages
     this.stages = []
     this.state = 'idle'

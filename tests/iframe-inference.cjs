@@ -24,7 +24,7 @@ async function stageServer(host, crossSite) {
     if (path.endsWith('/iframe-stage.html')) fetchSites.add(request.headers['sec-fetch-site'])
     const file = resolve(dist, path.slice(stagePath.length))
     if (path === '/blank') return response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html>')
-    if (path === '/stale-heartbeat') {
+    if (path === '/stale-heartbeat' || path === '/busy-heartbeat') {
       return response.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><script>
         window.addEventListener('message', ({ source, origin, data, ports }) => {
           if (source !== parent || origin !== ${JSON.stringify(parentOrigin)} || data.kind !== 'connect') return
@@ -32,7 +32,16 @@ async function stageServer(host, crossSite) {
           port.postMessage({ ...data, kind: 'connected' })
           port.onmessage = ({ data }) => {
             if (data.kind === 'init') port.postMessage({ ...data, kind: 'ready' })
-            if (data.kind === 'ping') port.postMessage({ ...data, kind: 'pong', runId: 99 })
+            if (data.kind === 'ping') {
+              window.pings = (window.pings || 0) + 1
+              if (location.pathname === '/stale-heartbeat') port.postMessage({ ...data, kind: 'pong', runId: 99 })
+              else window.replyToPing = () => port.postMessage({ ...data, kind: 'pong' })
+            }
+            if (data.kind === 'real') {
+              const reply = () => port.postMessage({ ...data, kind: 'real-result', environment: {}, crossOriginBlob: true })
+              if (data.action === 'probe' && data.stage === 1) window.finishProbe = reply
+              else reply()
+            }
             if (data.kind === 'release') port.close()
           }
         })
@@ -534,6 +543,31 @@ async function main() {
     await iframePanel.getByText('Error: Stage 1 · ping がタイムアウトしました。', { exact: true }).waitFor()
     assert.equal(await frames.count(), 0)
     console.log('PASS: a pong with a stale run ID is ignored and heartbeat timeout tears down all stages')
+
+    for (const [index, stage] of stages.entries()) await input(index + 1).fill(stage.origin + '/busy-heartbeat')
+    await connect.click()
+    await iframePanel.getByText('3 ステージ接続済み', { exact: true }).waitFor()
+    const mockFrames = page.frames().filter(frame => frame.url().includes('/busy-heartbeat'))
+    const firstMock = mockFrames.find(frame => new URL(frame.url()).searchParams.get('stage') === '1')
+    assert.equal(mockFrames.length, 3)
+    await page.clock.runFor(8000)
+    assert.deepEqual(await Promise.all(mockFrames.map(frame => frame.evaluate(() => window.pings))), [1, 1, 1])
+    await environment.click()
+    await firstMock.waitForFunction(() => window.finishProbe)
+    await page.clock.fastForward(27_000)
+    assert.equal(await frames.count(), 3)
+    await Promise.all(mockFrames.map(frame => frame.evaluate(() => window.replyToPing())))
+    await firstMock.evaluate(() => { window.finishProbe(); delete window.finishProbe })
+    await ready.waitFor()
+    await page.clock.runFor(3500)
+    assert.deepEqual(await Promise.all(mockFrames.map(frame => frame.evaluate(() => window.pings))), [2, 2, 2])
+    console.log('PASS: an in-flight idle ping cannot disconnect an active operation, stale pongs are ignored, and all heartbeats resume')
+    await environment.click()
+    await firstMock.waitForFunction(() => window.finishProbe)
+    await page.clock.fastForward(31_000)
+    await iframePanel.getByText('Error: Stage 1 · probe がタイムアウトしました。', { exact: true }).first().waitFor()
+    assert.equal(await frames.count(), 0)
+    console.log('PASS: the operation deadline tears down all stages when the probe never responds')
 
     await panel.getByRole('button', { name: '8. Sequential Worker Backend に戻す' }).click()
     assert.equal(await workerButton.isEnabled(), true)
