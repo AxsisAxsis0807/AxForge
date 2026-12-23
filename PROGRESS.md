@@ -1345,6 +1345,8 @@ PR #15 と今回の候補を同じ端末・同じ設定で比較する。既存 
 
 Node 24.22.3 の `three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` が合格した。Drain 模擬7件、出力所有権／フォールバック4件、生成2〜16トークンと分割 prefill の模擬試験で継続状態・生成 ID・トークンごとの累積を照合した。`npm run typecheck`、親子の `npm run build`、`tools/iframe/check-artifacts.mjs` は合格。親子の検証対象ビルド ID は `389593e4b8bdd1b1860dbdd0d0e8a3dc968f25a0`。Vite の既存チャンクサイズ警告あり。
 
+Chromium 156／SwiftShader の `iframe-inference.cjs` は同一サイト・別サイトとも合格。小型の分割出力、キャッシュ方式の親子間伝達、予算拒否、一時 OPFS の削除と既存ファイルの保持、停止と再接続、遅い ping と操作期限を確認した。並行実行中の初回同一サイト試験は末尾の Sequential 再実行が待機上限を超えたため、最終候補をそのまま再実行した。`stage-worker.cjs` と `three-stage.cjs` も合格。JSPI／Asyncify の Head 分離、Queue Drain と Worker 解放順、初期化失敗と再試行、生成停止と診断ロック解放を照合した。
+
 Chromium 156／SwiftShader で、1回の小型推論の GPU API 観測値を比較した。観測バイトは API で確保し明示破棄を観測した量で、ORT フリーリストの占有量や物理 RAM は測定していない。時間は比較を並行実行した単発観測で、方式の速度順位の根拠にしない。
 
 | 方式 | 確保合計／同時ピーク | Tensor 解放直後の未破棄観測量 | 推論時間 Asyncify／JSPI |
