@@ -7,6 +7,8 @@ export type IframeCheckpoint = {
   started: number
   outcome: 'running' | 'passed' | 'failed' | 'stopped'
   checkpoints: JournalEvent[]
+  gpuTokens?: JournalEvent[]
+  storageBufferCacheMode?: string
   error?: string
 }
 

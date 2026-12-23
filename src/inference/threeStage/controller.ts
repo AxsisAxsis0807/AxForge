@@ -10,7 +10,7 @@ import { checkDiagnosticContext, inferenceWindows, type PrefillSize } from './pr
 import type { SplitGraph } from './outputHead'
 import { plan } from './recipe'
 import { sequential, halfToNumber, type StageRun } from './sequential'
-import { getPacket, type Backend, type Job, type Reporter, type Result } from './protocol'
+import { getPacket, type Backend, type Job, type Reporter, type Result, type StageGpuCounts } from './protocol'
 import { int64, transferList, validatePacket, zero, type Packets } from './tensors'
 
 export async function withDiagnosticLock<T>(real: boolean, task: () => Promise<T>) {
@@ -240,6 +240,17 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
   const started = performance.now()
   let firstTokenAt = started
   let previousTokenAt = started
+  const gpuCounts: StageGpuCounts = { bindGroupsCreated: 0, commandEncodersCreated: 0, commandBuffersFinished: 0,
+    queueSubmissions: 0, bufferBytesCreated: 0, bufferBytesDestroyed: 0, sessionsCreated: 0, sessionsReleased: 0 }
+  const gpuKeys = Object.keys(gpuCounts) as (keyof StageGpuCounts)[]
+  let previousGpuCounts = { ...gpuCounts }
+  let measuredStages = 0
+  function accumulateGpu(result: Result) {
+    const counts = result.gpuCounts
+    if (!counts || !gpuKeys.every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0)) return
+    for (const key of gpuKeys) gpuCounts[key] += counts[key]
+    measuredStages++
+  }
   for (const window of inferenceWindows(initialIds.length, count, chunkSize)) {
     signal.throwIfAborted()
     const { past, sequence: length, total, token } = window
@@ -249,6 +260,7 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     const label = window.prefill && chunkSize ? `Prefill ${past}–${total}` : `Token ${token}`
     const input = { input_ids: int64(ids.map(BigInt), [1, length]) }
     const result = await runModel({ kind: 'embedding', inputs: input, backend }, transferList(input), `${label} · 埋め込み`, bufferBytes(transferList(state.packets)))
+    accumulateGpu(result)
     signal.throwIfAborted()
     checkedModelTensors(result.packets!, graphSpec(0).outputs, length, total, true)
     const positions = Array.from({ length: 3 * length }, (_, i) => BigInt(past + i % length))
@@ -266,6 +278,7 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
       const result = await runModel({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: final,
         contextTokens: past + length, sequenceTokens: length, split: split?.find(value => value.part.stage === part.stage) },
         transfer, `${label} · ${part.stage === 4 ? 'Output Head' : 'Stage ' + part.stage}`, retainedBytes)
+      accumulateGpu(result)
       const outputs = part.outputs.filter(spec => !final || !spec.name.startsWith('present'))
       checkedModelTensors(result.packets!, outputs, length, total, true)
       report('推論境界 Tensor 照合完了', { completed: true, token: step + 1, stage: part.stage,
@@ -301,6 +314,14 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     })
     generated.push(id)
     const generatedAt = performance.now()
+    if (measuredStages) {
+      const delta = Object.fromEntries(gpuKeys.map(key => [key, gpuCounts[key] - previousGpuCounts[key]]))
+      report('WebGPU トークン計測', { completed: true, token, measuredStages, ...delta, milliseconds: generatedAt - previousTokenAt,
+        cumulativeBindGroupsCreated: gpuCounts.bindGroupsCreated, cumulativeBufferBytesCreated: gpuCounts.bufferBytesCreated,
+        cumulativeBufferBytesDestroyed: gpuCounts.bufferBytesDestroyed, physicalRelease: '未確認' })
+      previousGpuCounts = { ...gpuCounts }
+      measuredStages = 0
+    }
     if (step === 0) firstTokenAt = generatedAt
     report('実 4B トークン計算完了', { completed: true, token: step + 1, id, contextTokens: total, milliseconds: generatedAt - started, intervalMilliseconds: generatedAt - previousTokenAt })
     previousTokenAt = generatedAt

@@ -16,7 +16,9 @@ export type InitializationSnapshot = {
   stages: Partial<Record<TraceStage, Summary>>
   memory?: { firstBytes: number; previousBytes: number; currentBytes: number; maxBytes: number; observedGrowths: number }
   gpu?: { createRequests: number; maxRequestedBytes: number; maxStagingBytes: number; buffersWithoutObservedDestroy: number;
-    bytesWithoutObservedDestroy: number; peakBytesWithoutObservedDestroy: number; submittedStagingCopyBytes: number; queueWriteBytes: number }
+    bytesWithoutObservedDestroy: number; peakBytesWithoutObservedDestroy: number; submittedStagingCopyBytes: number; queueWriteBytes: number;
+    buffersCreated: number; buffersDestroyed: number; bufferBytesCreated: number; bufferBytesDestroyed: number;
+    bindGroupsCreated: number; commandEncodersCreated: number; commandBuffersFinished: number; queueSubmissions: number }
   ort: { moduleLoads: number; wasmInstantiationAttemptsObserved: number; wasmInstancesObserved: number;
     smallProbeSessionCreates: number; fixtureSessionCreates: number; modelSessionCreates: number }
   unavailable: string[]
@@ -119,6 +121,7 @@ export function createInitializationTrace(report: (snapshot: InitializationSnaps
 
   return {
     start, mark, measure, observeMemory, noteUnavailable, flush,
+    currentWasmBuffer: () => memory?.buffer,
     currentWasmBytes() {
       observeMemory()
       return state.memory?.currentBytes
@@ -133,6 +136,7 @@ export function createInitializationTrace(report: (snapshot: InitializationSnaps
       }
     },
     currentGpuBytes: () => state.gpu?.bytesWithoutObservedDestroy ?? 0,
+    gpuMeasurements: () => state.gpu && { ...state.gpu },
     sampleGpu(gpu: NonNullable<InitializationSnapshot['gpu']>) {
       if (!active) return
       state.gpu = gpu

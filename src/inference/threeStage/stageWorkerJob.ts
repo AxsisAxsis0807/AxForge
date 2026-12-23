@@ -8,6 +8,8 @@ import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventory
 import { openDirectWeights, openStagedWeights } from './stagedWeights'
 import { splitPinnedHead } from './outputHead'
 import { graphIntegrity } from './integrity'
+import { collectOutputPackets } from './outputPackets'
+import { checkStorageBufferCacheMode } from './storageCache'
 import { ResourceScope } from './resourceScope'
 import { initialWasmBytes, MemoryBudget } from './memoryBudget'
 import { uniqueWeightBytes, weightPlan, type WeightRange } from './weightRanges'
@@ -17,7 +19,7 @@ import { observeGpu } from '../gpuTrace'
 import { observeBlobReads, trackWeights } from '../weightProgress'
 import { embedding, hash, pinnedCacheFiles, plan, reconstruct } from './recipe'
 import { type Job, type Reporter, type Result } from './protocol'
-import { validatePacket, view, type Packet, type Packets, type PacketType } from './tensors'
+import { validatePacket, view, type Packet } from './tensors'
 
 export { buildIdentity } from './buildIdentity'
 export { transferList } from './tensors'
@@ -124,15 +126,6 @@ function ortTensor(Tensor: typeof Ort.Tensor, packet: Packet): Ort.Tensor {
     case 'bool': return new Tensor('bool', data as Uint8Array, packet.dims)
   }
 }
-async function packetFrom(tensor: Ort.Tensor): Promise<Packet> {
-  const data = await tensor.getData()
-  if (!ArrayBuffer.isView(data)) throw new Error('数値テンソル以外の出力は未対応です。')
-  // Own exactly one transferable CPU buffer, independent of ORT/WASM/GPU memory.
-  const copy = new Uint8Array(data.byteLength)
-  copy.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
-  return validatePacket({ type: tensor.type as PacketType, dims: [...tensor.dims], buffer: copy.buffer })
-}
-
 async function probe(report: Reporter): Promise<Result> {
   async function check<T>(name: string, run: () => T | Promise<T>) {
     try { return await run() }
@@ -345,7 +338,15 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
   const interval = setInterval(() => { trace.observeMemory(); trace.flush(); tracker?.flush() }, 1000)
   let initializationPhase: string | undefined = 'ORT module configuration'
   let jobFailed = false
+  const result: Result = {}
+  let sessionsCreated = 0
+  let sessionsReleased = 0
+  let observedBytesAfterRun: number | undefined
+  let observedBytesBeforeSessionRelease: number | undefined
+  let inferenceMilliseconds: number | undefined
+  let cacheMode: ReturnType<typeof checkStorageBufferCacheMode>
   try {
+    cacheMode = checkStorageBufferCacheMode(job.storageBufferCacheMode, !isFixture)
     const wasmStarted = performance.now()
     report('ORT 構成開始', { requested: job.backend })
     const runtime = isFixture
@@ -436,13 +437,18 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     const start = performance.now()
     initializationPhase = 'ORT session creation (including lazy WASM initialization)'
     const session = await ort.createStageSession(graph, {
-      executionProviders: ['webgpu'], externalData, preferredOutputLocation: 'cpu',
+      // The native WebGPU EP registers the device from the provider option.
+      // Use the same device for ORT, the budget governor, and Queue Drain.
+      executionProviders: [{ name: 'webgpu', device, storageBufferCacheMode: cacheMode }],
+      externalData, preferredOutputLocation: 'cpu',
       extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' },
     }, isFixture ? 'fixture-session-create' : 'model-session-create', trace)
     initializationPhase = undefined
+    sessionsCreated++
     resources.own(session, 'ORT セッション', async () => {
       report('セッション解放開始')
       await session.release()
+      sessionsReleased++
       report('セッション解放完了')
     })
     checkCapacity(0, trace.currentGpuBytes())
@@ -469,10 +475,11 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
     // Select only outputs with consumers. ORT can omit collecting state into CPU outputs.
     const outputNames = discardFinalState ? session.outputNames.filter(name => !name.startsWith('present')) : session.outputNames
     const outputs = discardFinalState ? await session.run(feeds, outputNames) : await session.run(feeds)
+    inferenceMilliseconds = performance.now() - inferenceStarted
+    observedBytesAfterRun = trace.currentGpuBytes()
     for (const tensor of Object.values(outputs)) resources.own(tensor, '出力 Tensor', () => tensor.dispose())
     checkCapacity(0, trace.currentGpuBytes())
-    report('推論完了・CPU 出力回収', { completed: true, milliseconds: performance.now() - inferenceStarted, target: job.kind })
-    const packets: Packets = {}
+    report('推論完了・CPU 出力回収', { completed: true, milliseconds: inferenceMilliseconds, target: job.kind })
     for (const name of outputNames) {
       const tensor = outputs[name]
       if (job.kind === 'decoder' && name.startsWith('present')) {
@@ -482,10 +489,18 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
         }
 
       }
-      packets[name] = validatePacket(await packetFrom(tensor), stage?.outputs.find(s => s.name === name))
     }
-    report('CPU 出力回収完了', { count: Object.keys(packets).length, bytes: Object.values(packets).reduce((n, p) => n + p.buffer.byteLength, 0) })
-    return { packets }
+    const { packets, diagnostics } = await collectOutputPackets(outputs, outputNames, feeds, trace.currentWasmBuffer())
+    for (const name of outputNames) validatePacket(packets[name], stage?.outputs.find(s => s.name === name))
+    report('CPU 出力回収完了', { completed: true, ...diagnostics })
+    // Keep feeds and all returned tensors alive until packet ownership and aliases have been checked.
+    const tensors = new Set([...Object.values(outputs), ...Object.values(feeds)])
+    for (const tensor of tensors) await resources.release(tensor)
+    for (const name of Object.keys(feeds)) delete feeds[name]
+    observedBytesBeforeSessionRelease = trace.currentGpuBytes()
+    report('推論 Tensor 解放完了', { completed: true, count: tensors.size })
+    result.packets = packets
+    return result
   } catch (error) {
     jobFailed = true
     if (initializationPhase) report('初期化失敗工程', { failedPhase: initializationPhase, error: String(error) })
@@ -500,6 +515,15 @@ export async function run(job: Job, report: Reporter): Promise<Result> {
         const released = await resources.close()
         for (const name of Object.keys(feeds)) delete feeds[name]
         const failures = released.filter(item => item.outcome === 'failed')
+        const gpu = trace.gpuMeasurements()
+        if (gpu) {
+          const { bindGroupsCreated, commandEncodersCreated, commandBuffersFinished, queueSubmissions, bufferBytesCreated, bufferBytesDestroyed } = gpu
+          result.gpuCounts = { bindGroupsCreated, commandEncodersCreated, commandBuffersFinished, queueSubmissions,
+            bufferBytesCreated, bufferBytesDestroyed, sessionsCreated, sessionsReleased }
+          report('WebGPU ステージ計測', { ...gpu, sessionsCreated, sessionsReleased, inferenceMilliseconds,
+            observedBytesAfterRun, observedBytesBeforeSessionRelease, completed: !jobFailed && failures.length === 0,
+            storageBufferCacheMode: cacheMode ?? 'default', physicalRelease: '未確認' })
+        }
         report('Memory Sweeper · 解放処理結果', { completed: failures.length === 0, released, releasedCount: released.length - failures.length, failureCount: failures.length,
           physicalRelease: '未確認', milliseconds: performance.now() - releaseStarted })
         if (failures.length && !jobFailed) throw new Error(

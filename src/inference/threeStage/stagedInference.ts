@@ -12,6 +12,7 @@ import { transferList, type Packets } from './tensors'
 import { modelSequence, stageMemory, tensorBytes } from './partitionLoad'
 import type { BlobWeights } from './stagedWeights'
 import { chunkLimit, weightPlan } from './weightRanges'
+import type { StorageBufferCacheMode } from './storageCache'
 
 function repliesBytes(value: unknown) {
   if (!value || typeof value !== 'object') return undefined
@@ -20,7 +21,7 @@ function repliesBytes(value: unknown) {
 }
 
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }> |
-  { kind: 'fixture'; stage: number; inputs: Packets; backend: Backend }
+  { kind: 'fixture'; stage: number; inputs: Packets; backend: Backend; storageBufferCacheMode?: StorageBufferCacheMode }
 export type WeightRoute = 'A' | 'B'
 // Lives inside one real inference trial under the existing model-cache lock.
 export type WeightReferences = { manifest?: Manifest; files: Map<string, File> }
@@ -30,7 +31,7 @@ export type StageCommand = { action: 'certify-head'; graph: ArrayBuffer } |
   { action: 'begin'; target: number; graph: ArrayBuffer; splitHead?: boolean; blobWeights?: BlobWeights } |
   { action: 'chunk'; target: number; name: string; offset: number; buffer: ArrayBuffer } |
   { action: 'seal'; target: number } |
-  { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; governor: WorkerBudget; contextTokens?: number; discardFinalState?: boolean } |
+  { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; governor: WorkerBudget; contextTokens?: number; discardFinalState?: boolean; storageBufferCacheMode?: StorageBufferCacheMode } |
   { action: 'cancel' } | { action: 'probe' } | { action: 'blob-probe'; sample: File }
 type Command = (stage: number, id: number, fields: StageCommand, transfer?: ArrayBuffer[]) => Promise<Record<string, unknown>>
 
@@ -192,6 +193,7 @@ export async function runStagedJob(
     const stateStarted = performance.now()
     const reply = await budget.phase('セッション・GPU・推論・解放', origins[stage - 1], estimate.parts, () =>
       command(stage, id, { action: 'infer', target, packets: job.inputs, backend: job.backend, governor,
+        storageBufferCacheMode: job.storageBufferCacheMode,
         sentAt: performance.timeOrigin + performance.now(), contextTokens: total, discardFinalState: job.kind === 'decoder' && !!job.discardFinalState }, transfer), stage)
     completed = true
     report('ステージ状態受領', { context: origins[stage - 1], stage,
@@ -199,7 +201,7 @@ export async function runStagedJob(
       messageDeliveryMilliseconds: typeof reply.sentAt === 'number'
         ? Math.max(0, performance.timeOrigin + performance.now() - reply.sentAt) : undefined,
       transferBytes: repliesBytes(reply.packets) })
-    return { packets: checkedPackets(reply.packets, spec.outputs.filter(output =>
+    return { gpuCounts: reply.gpuCounts as Result['gpuCounts'], packets: checkedPackets(reply.packets, spec.outputs.filter(output =>
       !(job.kind === 'decoder' && job.discardFinalState && output.name.startsWith('present')))) }
   } catch (error) {
     failed = true
