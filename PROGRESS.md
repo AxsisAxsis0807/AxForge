@@ -1402,6 +1402,10 @@ iPhone 16e Safari では固定キャッシュを維持したまま、PR #17 と�
 
 各 Worker の観測 WASM 容量は16 MiB、追加 CPU 出力コピーは0 B。Stage 1 の第2ステップの GPU 確保は388 Bから64 Bへ減り、分割全体では第1→第2ステップの確保量が逐次の972 B→972 Bに対して部分常駐では972 B→648 Bだった。BindGroup の生成は各ステップ5件。時間は小型の単発観測で、JSPI と Asyncify はデータ供給経路も異なるため、速度や物理メモリ分離の結論には使わない。小型試験は64 MiBの実効枠で保持、32 MiBで逐次に戻り、停止時には子Aの保持 Worker の停止要求応答と全 iframe の解放を確認した。
 
+ローカル検証は `npm run typecheck`、親子の `npm run build`、`tools/iframe/check-artifacts.mjs`、`three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` が合格。最終コードの成果物 ID は `b0ef86a9be51db2696710340d8580b8173092d84`。4サイト候補の URL 一覧、親と3つの子成果物を照合し、古い子Cの識別子は模擬試験で拒否した。Chromium の同一／別サイト `iframe-inference.cjs` は `6ae42f9` のブラウザービルドで合格した。並行実行中に先行候補で Sequential 再実行のテスト待機上限を超えたため、待機上限を90秒にして再検査した。
+
+最終の `d0b30d3`、`b0ef86a` では、待機中に失われたデバイス由来の終了エラーを、次の要求が始まった直後でも受け取れるようにした。模擬 Worker で旧成功応答の無視、並列要求の拒否、次の要求が待機中の GPU デバイス喪失、終了要求が1回であることを確認した。4構成の再現コマンドは、ローカル候補を配信して `TEST_RETENTION=1 node tests/iframe-inference.cjs`（経路 B／Asyncify）と、`TEST_RETENTION=1 TEST_FOUR_SITES=1 node tests/iframe-inference.cjs`（経路 A／JSPI、別サイトの子をローカル応答）を使う。
+
 5観点を個別に監査した。
 
 1. 接続は厳密な親／子オリジンと MessagePort を使用し、全ステージで同一ビルド・プロトコル・モデルリビジョンを照合する。子C未指定の子Aフォールバック、子Cの旧ビルド拒否、配備変数と候補の照合を確認した。
