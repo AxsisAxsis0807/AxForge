@@ -1328,6 +1328,8 @@ PR #15 と今回の候補を同じ端末・同じ設定で比較する。既存 
 
 ## 第2工程 · メモリ管理の最適化
 
+Draft PR #18 に提出済み。ベースは PR #17 の `fix/iframe-inference-monitoring`。第2工程のレビューと iPhone 16e Safari の実機検証が残る。第3工程は承認待ち。 [PR #18](https://github.com/AxsisAxsis0807/AxForge/pull/18)
+
 - 承認後、改めて Draft PR #14〜#17 と `main` を取得した。基点は PR #17 の `88aa10776705485f44715ac25c80ec32a7b91277`。第1工程のハートビート、Drain、停止処理を継承する。PR #14 のクラッシュ記録は引き続き独立。PR #16 の実装・テストと既存記録を `2ce42d0`、`f3bc28d` で取り込み、`PROGRESS.md` の競合は両方の記録を残して解消した。作業ブランチは `fix/stage-memory-optimization`。 [PR #14](https://github.com/AxsisAxsis0807/AxForge/pull/14) · [PR #15](https://github.com/AxsisAxsis0807/AxForge/pull/15) · [PR #16](https://github.com/AxsisAxsis0807/AxForge/pull/16) · [PR #17](https://github.com/AxsisAxsis0807/AxForge/pull/17)
 
 ### A · Tensor の寿命と CPU 出力
