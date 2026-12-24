@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 const origin = new URL('https://axsisaxsis0807.github.io/AxForge/')
 const expected = JSON.parse(await readFile(new URL('./parent-sha256.json', import.meta.url), 'utf8'))
 for (const [path, sha] of Object.entries(expected)) {
-  assert.match(path, /^(?:index\.html|axforge-build\.json|assets\/[A-Za-z0-9_.-]+)$/)
+  assert.match(path, /^(?:(?:index|iframe-stage)\.html|axforge-build\.json|assets\/[A-Za-z0-9_.-]+)$/)
   const response = await fetch(new URL(path, origin), { redirect: 'error', signal: AbortSignal.timeout(20_000) })
   assert.ok(response.ok, `${path} HTTP ${response.status}`)
   const bytes = Buffer.from(await response.arrayBuffer())
