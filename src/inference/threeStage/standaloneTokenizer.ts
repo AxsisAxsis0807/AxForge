@@ -29,9 +29,14 @@ export function standaloneTokenizer(model: object, config: Record<string, unknow
   const tokenizer = new Tokenizer(model, config)
   const template = new Template(source)
   return {
-    format: prompt => template.render({ messages: [{ role: 'user', content: prompt }], tools: null, documents: null,
+    format: messages => template.render({ messages, tools: null, documents: null,
       ...special, add_generation_prompt: true, enable_thinking: false }),
-    encode: text => tokenizer.encode(text, { add_special_tokens: false }).ids,
-    decode: ids => tokenizer.decode(ids, { skip_special_tokens: true, clean_up_tokenization_spaces: null }),
+    encode: (text, addSpecial = false) => tokenizer.encode(text, { add_special_tokens: addSpecial }).ids,
+    decode: (ids, skipSpecial = true) => tokenizer.decode(ids, { skip_special_tokens: skipSpecial, clean_up_tokenization_spaces: null }),
+    controls: { bos: special.bos_token === undefined ? undefined : tokenizer.token_to_id(special.bos_token),
+      eos: special.eos_token === undefined ? undefined : tokenizer.token_to_id(special.eos_token),
+      special: [...tokenizer.get_added_tokens_decoder().values()].filter(token => token.special).map(token => token.id) },
+    stops: (ids, eos, limit) => ({ eos: ids.map(id => eos.includes(id)),
+      length: [limit - 1, limit, limit + 1].map(length => length >= limit), interrupted: true }),
   }
 }

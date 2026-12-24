@@ -1,9 +1,11 @@
 import { drainAndDestroyGpu } from './gpuQueueDrain'
-import { compareCases } from './tokenizerComparison'
+import { compareCases, type TokenizerMessage } from './tokenizerComparison'
+import { tokenizerStopIds } from './tokenizerCache'
 import { checkRuntimeDiagnostic, runtimeDiagnostic } from './runtimeDiagnostic'
 /// <reference types="@webgpu/types" />
 import { diagnosticInputLimit } from './prefill'
 import type * as Ort from 'onnxruntime-web/webgpu'
+import type { Manifest } from '../protocol'
 import { cachedFile, readManifest, verifyManifest, findCachedRevision, inventoryCachedRevision, listCachedRevisions, inventoryCacheFiles } from '../storage'
 import { openDirectWeights, openStagedWeights } from './stagedWeights'
 import { splitPinnedHead } from './outputHead'
@@ -53,8 +55,7 @@ async function manifest(report?: Reporter) {
   if (saved.revision !== plan.revision) throw new Error(`キャッシュリビジョン不一致: 保存済み ${saved.revision} / 必要 ${plan.revision}。既存ファイルは保持されています。`)
   return saved
 }
-async function graphFile(path: string, max: number) {
-  const saved = await manifest()
+async function graphFile(saved: Manifest, path: string, max: number) {
   const size = saved.files[path]
   const file = await cachedFile(saved.revision, path)
   if (!file || !Number.isSafeInteger(size) || size <= 0 || size > max || file.size !== size) {
@@ -87,13 +88,14 @@ async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' | 'token
   }
   const { loadTokenizer } = await import('../engine')
   const started = performance.now()
-  const tokenizer = await loadTokenizer(saved.revision, Object.hasOwn(saved.digests ?? {}, 'chat_template.jinja'))
-  const decode = (ids: number[]) => tokenizer.decode(ids, { skip_special_tokens: true })
+  const tokenizer = await loadTokenizer(saved.revision, Object.hasOwn(saved.digests ?? {}, 'chat_template.jinja'),
+    values => report('Tokenizer OPFS 照合計測', { ...values, completed: true }))
+  const decode = (ids: number[], skipSpecial = true) => tokenizer.decode(ids, { skip_special_tokens: skipSpecial })
   if (job.kind === 'decode') return { text: decode(job.ids) }
   const options = { tokenize: false, add_generation_prompt: true, enable_thinking: false } as const
-  const format = (prompt: string) => tokenizer.apply_chat_template([{ role: 'user', content: prompt }], options)
-  const encode = (formatted: string) => {
-    const input = tokenizer(formatted, { add_special_tokens: false })
+  const format = (messages: TokenizerMessage[]) => tokenizer.apply_chat_template(messages, options)
+  const encode = (formatted: string, addSpecial = false) => {
+    const input = tokenizer(formatted, { add_special_tokens: addSpecial })
     try {
       const ids = Array.from(input.input_ids.data, Number)
       if (input.input_ids.dims[0] !== 1 || input.input_ids.dims.at(-1) !== ids.length) throw new Error('入力 Tensor の形状が不正です。')
@@ -106,10 +108,24 @@ async function tokenize(job: Extract<Job, { kind: 'tokenize' | 'decode' | 'token
   }
   if (job.kind === 'tokenizer-reference') {
     report('Tokenizer 従来経路計測', { initializationMs: performance.now() - started, physicalMemory: '未計測' })
-    return { tokenizerCases: compareCases({ format, encode, decode }) }
+    const { EosTokenCriteria, MaxLengthCriteria, InterruptableStoppingCriteria } = await import('@huggingface/transformers')
+    return { tokenizerCases: compareCases({ format, decode, encode: (text, addSpecial) => {
+      const ids = encode(text, addSpecial)
+      const plain = tokenizer(text, { add_special_tokens: addSpecial ?? false, return_tensor: false }).input_ids
+      if (ids.length !== plain.length || ids.some((id, index) => id !== plain[index])) throw new Error('Tensor を省いた入力 ID が一致しません。')
+      return ids
+    }, controls: { bos: tokenizer.bos_token_id ?? undefined, eos: tokenizer.eos_token_id ?? undefined, special: tokenizer.all_special_ids },
+    stops: (ids, eos, limit) => {
+      const interrupt = new InterruptableStoppingCriteria()
+      interrupt.interrupt()
+      return { eos: new EosTokenCriteria(eos)(ids.map(id => [id]), []),
+        length: new MaxLengthCriteria(limit)([limit - 1, limit, limit + 1].map(length => Array(length).fill(0)), []),
+        interrupted: interrupt([[0]], [])[0] }
+    } }, await tokenizerStopIds(saved)) }
   }
   if (job.kind !== 'tokenize') throw new Error('Tokenizer 要求が不正です。')
-  const ids = encode(format(job.prompt))
+  const ids = tokenizer(format([{ role: 'user', content: job.prompt }]), { add_special_tokens: false, return_tensor: false }).input_ids
+  report('Tokenizer 入力準備', { tokenizer: 'Transformers.js', tokenCount: ids.length, inputTensorsCreated: 0, completed: true })
   if (ids.length < 1 || ids.length > diagnosticInputLimit) throw new Error(`入力はチャット形式で 1〜${diagnosticInputLimit} トークンにしてください。`)
   if (ids.some(id => !Number.isSafeInteger(id) || id < 0)) throw new Error('トークン ID が不正です。')
   return { ids }
@@ -211,7 +227,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
     report('固定キャッシュ検証完了', { completed: true, milliseconds: performance.now() - verifyStarted,
       files: Object.keys(saved.files).length, officialDigestsRequired: !!job.strict,
       filesWithoutOfficialDigest: Object.keys(saved.files).filter(path => !Object.hasOwn(saved.digests ?? {}, path)) })
-    const source = await graphFile(plan.source_graph, 2 * 1024 * 1024)
+    const source = await graphFile(saved, plan.source_graph, 2 * 1024 * 1024)
     const hashes: string[] = []
     const stageBytes: number[] = []
     const decoderRanges: WeightRange[] = []
@@ -240,7 +256,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
       report('分割グラフ検証済み', { stage: stage.stage, bytes: graph.byteLength, hash: hashes.at(-1) })
     }
     if (integrity) report('固定グラフ構造照合完了', { ...integrity.finish(), completed: true })
-    const embed = await graphFile(embedding.graph, 2 * 1024 * 1024)
+    const embed = await graphFile(saved, embedding.graph, 2 * 1024 * 1024)
     if (await hash(embed) !== embedding.hash) throw new Error('埋め込みグラフの SHA-256 が一致しません。')
     let embeddingLoad: Result['embeddingLoad']
     if (job.exactRanges) {
@@ -296,6 +312,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
     report('ORT 診断成果物照合完了', { completed: true, ...job.runtimeDiagnostic })
   }
   const prepared = job.prepared
+  const localManifest = !prepared && !isFixture ? await manifest() : undefined
   const stage = job.kind === 'decoder' ? job.split?.part ?? plan.stages.find(s => s.stage === job.stage) : undefined
   if (job.kind === 'decoder' && stage?.stage !== job.stage) throw new Error('分割番号が不正です。')
   let graph: Uint8Array<ArrayBuffer>
@@ -317,11 +334,11 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
   } else if (job.kind === 'fixture') {
     graph = decode64(job.graph)
   } else if (job.kind === 'embedding') {
-    graph = await graphFile(embedding.graph, 2 * 1024 * 1024)
+    graph = await graphFile(localManifest!, embedding.graph, 2 * 1024 * 1024)
     if (await hash(graph) !== embedding.hash) throw new Error('埋め込みグラフの SHA-256 が一致しません。')
     paths = [embedding.weight]
   } else {
-    graph = await reconstruct(await graphFile(plan.source_graph, 2 * 1024 * 1024), stage!)
+    graph = await reconstruct(await graphFile(localManifest!, plan.source_graph, 2 * 1024 * 1024), stage!)
     paths = stage!.external_locations.map(path => 'onnx/' + path)
   }
   report('グラフハッシュ確認・準備完了', { bytes: graph.byteLength })
@@ -429,7 +446,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
     } else if (job.kind === 'fixture') {
       externalData = [{ path: 'weights.bin', data: decode64(job.weights) }]
     } else {
-      const saved = await manifest()
+      const saved = localManifest!
       const source = runtime.backend === 'JSPI' ? 'blob' : 'sync'
       tracker = trackWeights(source, paths.reduce((n, p) => n + (saved.files[p] ?? 0), 0),
         progress => report('重み範囲読み込み', { ...progress }))

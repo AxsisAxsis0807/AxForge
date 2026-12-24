@@ -30,7 +30,7 @@ env.fetch = async () => new Response(null, { status: 404 })
 env.allowRemoteModels = false
 env.useBrowserCache = false
 env.useCustomCache = true
-let tokenizerRevision: string | undefined
+let tokenizerFiles: { revision: string; files: Map<string, File>; reused: number } | undefined
 let initializationTrace: InitializationTrace | undefined
 let observeWholeFile: { revision: string; paths: Set<string>; read: WeightReader } | undefined
 env.customCache = {
@@ -39,16 +39,18 @@ env.customCache = {
     const [revision, ...segments] = key.slice(modelFilePrefix.length).split('/')
     const path = segments.join('/')
     // Transformers.js 4.3.2 probes tokenizer_config.json without passing revision.
-    const pinned = revision === 'main' && path === 'tokenizer_config.json' ? tokenizerRevision : revision
+    const pinned = revision === 'main' && path === 'tokenizer_config.json' ? tokenizerFiles?.revision : revision
     if (!pinned || pinned === 'main') return undefined
     const observer = observeWholeFile
     const graph = path.endsWith('.onnx')
     const weight = observer?.revision === pinned && observer.paths.has(path)
     const trace = initializationTrace
-    const file = trace && (graph || weight)
+    const snapshot = tokenizerFiles?.revision === pinned ? tokenizerFiles.files.get(path) : undefined
+    if (snapshot) tokenizerFiles!.reused++
+    const file = snapshot ?? (trace && (graph || weight)
       ? await trace.measure(graph ? 'graph-reference' : 'external-reference', () => cachedFile(pinned, path), { path },
         (value) => ({ found: Boolean(value), ...(value && { bytes: value.size }) }))
-      : await cachedFile(pinned, path)
+      : await cachedFile(pinned, path))
     if (!file) return undefined
     const response = new Response(file, { headers: { 'Content-Length': String(file.size) } })
     if (weight || (trace && graph)) {
@@ -96,17 +98,21 @@ export async function planFiles(revision: string, available: Map<string, number 
   return needed.filter((file) => file !== 'config.json' && available.has(file))
 }
 
-export async function loadTokenizer(revision: string, allowTemplateFile = true) {
+export async function loadTokenizer(revision: string, allowTemplateFile = true, report?: (values: { requiredFileSnapshots: number; reusedFileSnapshots: number }) => void) {
+  const files = new Map<string, File>()
   for (const path of ['tokenizer_config.json', 'tokenizer.json']) {
-    if (!(await cachedFile(revision, path))?.size) throw new Error(`${path} がありません。キャッシュを検査・修復してください。`)
+    const file = await cachedFile(revision, path)
+    if (!file?.size) throw new Error(`${path} がありません。キャッシュを検査・修復してください。`)
+    files.set(path, file)
   }
-
-  tokenizerRevision = revision
+  if (tokenizerFiles) throw new Error('この Worker では Tokenizer を読み込み中です。')
+  const lookup = tokenizerFiles = { revision, files, reused: 0 }
   let tokenizer
   try {
     tokenizer = await AutoTokenizer.from_pretrained(modelId, localOptions(revision))
   } finally {
-    tokenizerRevision = undefined
+    tokenizerFiles = undefined
+    report?.({ requiredFileSnapshots: lookup.files.size, reusedFileSnapshots: lookup.reused })
   }
   if (!tokenizer.chat_template) {
     if (!allowTemplateFile) throw new Error('固定キャッシュのチャットテンプレートに公式ハッシュの記録がありません。')
