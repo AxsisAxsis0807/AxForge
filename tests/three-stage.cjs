@@ -76,10 +76,16 @@ async function main() {
       await context.unroute(brokenWasm)
       await panel.getByRole('combobox').selectOption('Asyncify')
       await panel.getByRole('button',{name:'4. 小型三分割テスト'}).click()
-      await page.waitForFunction(({ key, id }) => {
-        const value = JSON.parse(localStorage.getItem(key))
-        return value?.id !== id && value?.backend === 'Asyncify' && typeof value.finished === 'number'
-      }, { key, id: failed.id }, { polling: 100 })
+      try {
+        await page.waitForFunction(({ key, id }) => {
+          const value = JSON.parse(localStorage.getItem(key))
+          return value?.id !== id && value?.backend === 'Asyncify' && typeof value.finished === 'number'
+        }, { key, id: failed.id }, { polling: 100, timeout: 120_000 })
+      } catch (cause) {
+        const latest = await journal()
+        throw new Error(JSON.stringify({ backend: latest?.backend, outcome: latest?.outcome,
+          events: latest?.events?.slice(-5) }), { cause })
+      }
       const recovered = await journal()
       assert.equal(recovered.outcome, 'success', JSON.stringify(recovered.events.slice(-8)))
       assert.deepEqual(recovered.result, [8, 11, 14, 17])

@@ -1,5 +1,5 @@
-import { cachedFile, readManifest } from '../storage'
-import { matchesDigest } from '../cacheIntegrity'
+import { readManifest } from '../storage'
+import { tokenizerStopIds, verifiedTokenizerFile } from './tokenizerCache'
 import { MemoryBudget, type WorkerBudget } from './memoryBudget'
 import { buildIdentity } from './buildIdentity'
 import type { Reporter } from './protocol'
@@ -18,11 +18,7 @@ export async function run(governor: WorkerBudget, report: Reporter) {
     digestScratchEstimate: 1024 * 1024 }, '比較 Worker')
   const fileReads: Record<string, number> = {}
   async function read(path: string) {
-    const file = await cachedFile(saved.revision, path)
-    const digest = saved.digests?.[path]
-    if (!file?.size || file.size !== saved.files[path] || !digest || !await matchesDigest(file, digest)) {
-      throw new Error('固定キャッシュの Tokenizer ファイルを照合できません: ' + path)
-    }
+    const file = await verifiedTokenizerFile(saved, path)
     fileReads[path] = file.size
     return file.text()
   }
@@ -33,5 +29,5 @@ export async function run(governor: WorkerBudget, report: Reporter) {
   const tokenizer = standaloneTokenizer(JSON.parse(await read('tokenizer.json')), config, fallback)
   report('Tokenizer 独立経路計測', { initializationMs: performance.now() - started, fileReads, moduleLoads: 0,
     wasmInstancesObserved: 0, wasmCapacityBytes: 0, gpuDeviceCreations: 0, physicalMemory: '未計測' })
-  return { tokenizerCases: compareCases(tokenizer) }
+  return { tokenizerCases: compareCases(tokenizer, await tokenizerStopIds(saved)) }
 }

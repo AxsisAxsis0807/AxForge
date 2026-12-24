@@ -12,6 +12,7 @@ import { transferList, type Packets } from './tensors'
 import { modelSequence, stageMemory, tensorBytes } from './partitionLoad'
 import type { BlobWeights } from './stagedWeights'
 import { chunkLimit, weightPlan } from './weightRanges'
+import type { StorageBufferCacheMode } from './storageCache'
 
 function repliesBytes(value: unknown) {
   if (!value || typeof value !== 'object') return undefined
@@ -20,7 +21,7 @@ function repliesBytes(value: unknown) {
 }
 
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }> |
-  { kind: 'fixture'; stage: number; inputs: Packets; backend: Backend }
+  { kind: 'fixture'; stage: number; inputs: Packets; backend: Backend; storageBufferCacheMode?: StorageBufferCacheMode }
 export type WeightRoute = 'A' | 'B'
 // Lives inside one real inference trial under the existing model-cache lock.
 export type WeightReferences = { manifest?: Manifest; files: Map<string, File> }
@@ -30,13 +31,15 @@ export type StageCommand = { action: 'certify-head'; graph: ArrayBuffer } |
   { action: 'begin'; target: number; graph: ArrayBuffer; splitHead?: boolean; blobWeights?: BlobWeights } |
   { action: 'chunk'; target: number; name: string; offset: number; buffer: ArrayBuffer } |
   { action: 'seal'; target: number } |
-  { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; governor: WorkerBudget; contextTokens?: number; discardFinalState?: boolean } |
+  { action: 'infer'; target: number; packets: Packets; backend: Backend; sentAt: number; governor: WorkerBudget; contextTokens?: number; discardFinalState?: boolean; storageBufferCacheMode?: StorageBufferCacheMode; retainBytes?: number } |
+  { action: 'resume'; target: number; packets: Packets; governor: WorkerBudget } |
+  { action: 'release-retained' } |
   { action: 'cancel' } | { action: 'probe' } | { action: 'blob-probe'; sample: File }
 type Command = (stage: number, id: number, fields: StageCommand, transfer?: ArrayBuffer[]) => Promise<Record<string, unknown>>
 
 export async function runStagedJob(
   job: ModelJob, transfer: ArrayBuffer[], retained: number, id: number, command: Command, origins: string[],
-  budget: MemoryBudget, signal: AbortSignal, report: Reporter, route: WeightRoute = 'B', references?: WeightReferences, pipeline?: PipelineCache,
+  budget: MemoryBudget, signal: AbortSignal, report: Reporter, route: WeightRoute = 'B', references?: WeightReferences, pipeline?: PipelineCache, retainBytes?: number,
 ): Promise<Result> {
   const target = job.kind === 'embedding' ? 0 : job.kind === 'decoder' ? job.stage : -job.stage
   const stage = target === 4 ? 3 : Math.abs(target) || 1
@@ -56,6 +59,7 @@ export async function runStagedJob(
   let prepared: ArrayBuffer | undefined
   let begun = false
   let completed = false
+  let failed = false
   let removeSample: (() => Promise<void>) | undefined
   const files = new Map<string, File>()
   if (route === 'A' && job.backend !== 'JSPI') throw new Error('経路 A には JSPI が必要です。')
@@ -191,6 +195,8 @@ export async function runStagedJob(
     const stateStarted = performance.now()
     const reply = await budget.phase('セッション・GPU・推論・解放', origins[stage - 1], estimate.parts, () =>
       command(stage, id, { action: 'infer', target, packets: job.inputs, backend: job.backend, governor,
+        storageBufferCacheMode: job.storageBufferCacheMode,
+        retainBytes,
         sentAt: performance.timeOrigin + performance.now(), contextTokens: total, discardFinalState: job.kind === 'decoder' && !!job.discardFinalState }, transfer), stage)
     completed = true
     report('ステージ状態受領', { context: origins[stage - 1], stage,
@@ -198,18 +204,31 @@ export async function runStagedJob(
       messageDeliveryMilliseconds: typeof reply.sentAt === 'number'
         ? Math.max(0, performance.timeOrigin + performance.now() - reply.sentAt) : undefined,
       transferBytes: repliesBytes(reply.packets) })
-    return { packets: checkedPackets(reply.packets, spec.outputs.filter(output =>
+    return { retained: reply.retained === true, gpuCounts: reply.gpuCounts as Result['gpuCounts'], packets: checkedPackets(reply.packets, spec.outputs.filter(output =>
       !(job.kind === 'decoder' && job.discardFinalState && output.name.startsWith('present')))) }
+  } catch (error) {
+    failed = true
+    throw error
   } finally {
     prepared = undefined
     files.clear()
+    const settleCleanup = async (phase: string, work: () => Promise<void>) => {
+      try {
+        await work()
+      } catch (error) {
+        report(phase, { context: executionOrigin, stage, route, completed: false, error: String(error) })
+        if (!failed) throw error
+      }
+    }
     try {
       if (begun && !completed) {
-        await command(stage, id, { action: 'cancel' })
-        report('ステージ解放要求の応答確認', { context: origins[stage - 1], stage, route, completed: true })
+        await settleCleanup('ステージ解放要求失敗', async () => {
+          await command(stage, id, { action: 'cancel' })
+          report('ステージ解放要求の応答確認', { context: executionOrigin, stage, route, completed: true })
+        })
       }
     } finally {
-      await removeSample?.()
+      if (removeSample) await settleCleanup('小型試験用 OPFS の解放失敗', removeSample)
     }
   }
 }

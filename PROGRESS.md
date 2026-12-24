@@ -1251,3 +1251,294 @@ Chromium の Production Build と合成 OPFS Tokenizer で12ケースが完全�
 - 公開URLのマニフェスト、HTML・JS・WASM を照合し、Chromium で親・Stage 1〜3・実行 Worker が上記 ID とプロトコルで稼働することを確認した。JSPI／Asyncify の小型分割比較、予算超過時の拒否、停止・解放、テスト用 OPFS ファイルの保持も合格した。 [親](https://axsisaxsis0807.github.io/AxForge/) · [Stage 1・3](https://axforge-prep.github.io/axforge-stage/iframe-stage.html) · [Stage 2](https://axforge-runtime.github.io/axforge-stage/iframe-stage.html) · [公開検証ログ](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013777238/job/157497079254)
 - 公開先のオリジンを維持し、OPFS の削除や移行は実行していない。プリセット、安全条件、実行コードは配備対象コミットのまま使用した。利用者端末にある実4Bキャッシュの再読込は未検証。
 - 再発防止として親単独の push 時自動配備を廃止した。`main` の手動配備で候補 Actions 実行を指定し、同一実行の親子成果物、公開中の子2サイト、直前の親成果物を照合してから親を公開する。配備後の公開スモークも同じ実行で行う。 [公開手順](docs/iphone-iframe-trial.md#既存3サイトの更新順序)
+
+
+## GPU Queue Drain 検証候補 (2026-12-22)
+
+- 修正前 blob: `ad9f45b36e8e79fdea63aab55d3577e4e9a54c07` (`stageWorkerJob.ts`)。
+- 修正コミット: `88f16fce31ea636a31c92c62933880723493f771`。GPUDevice finalizer で投入済み queue work の完了を最大10秒待機し、失敗時も destroy を実行する。失敗は ResourceScope に伝播する。
+- 物理 RAM 回収は未確認。モデル、精度、OPFS、予算、JSPI policy は変更なし。
+- CI・iPhone 実機・回帰監査は未実施。次工程は同一条件での1-token比較と解放ログ確認。マージ保留。
+
+## 第1工程 · GPU Queue Drain 監査 (2026-12-22)
+
+- 監査開始点は `fix/gpu-queue-drain` の `c969bac9f27427bfbb0365bef85c5d30407bcc7a`。既存 Drain は `88f16fce31ea636a31c92c62933880723493f771`、今回の実装とテストは `84db3ccaa1b20b80af0fcc2b120a3d987dfad403`。第1工程の差分を `main` 宛てのドラフトに集約した。 [PR #15](https://github.com/AxsisAxsis0807/AxForge/pull/15)
+- キュー完了と GPU デバイス喪失を並行監視し、同時に通知された喪失や、観測済み GPU 障害も Drain 失敗として扱う。タイムアウトは10秒。Drain の成功・失敗にかかわらずデバイス破棄を要求し、結果を別イベントに記録する。推論や初期化がすでに失敗している場合は元のエラーを返し、解放エラーの詳細は Memory Sweeper の診断に残す。推論成功後の解放失敗は Worker の失敗として返す。
+- 固定 Qwen3.5 4B q4f16 のリビジョン・精度設定、OPFS のパス・読み取り方式・キャッシュ回復処理、1536 MiB の予算・256 MiB の安全余裕をコード差分で照合した。iPhone のメモリ予算は実測待ち。
+- Node.js 24.22.3 で Drain の模擬テスト7件、GPU Governor、three-stage-core、iframe-memory、iframe-deployment が合格。TypeScript と親子の Production Build は成功。同一ビルド ID と親オリジンを CI 設定に合わせて指定した再実行で親子成果物の照合も合格。
+- Chromium 156 / SwiftShader では JSPI・Asyncify の小型分割 ONNX の出力が未分割グラフと一致。セッション解放、Drain 開始・完了、デバイス破棄要求、Worker 終了要求の順序を各実行で照合した。成果物の識別と不一致の拒否、初期化失敗後の別 Worker での再試行、Head の事前検査も合格。
+- Deep Research の原文は対象ブランチと接続済み Drive の AxForge 検索から確認できなかった。上記の判断はブランチ内の検証候補記録、実装差分、実行したテストに基づく。iPhone での固定モデル1トークン比較、実機 GPU・物理 RAM の回収と予算内動作、利用者の既存実4B OPFS キャッシュの再利用は未確認。Drain 完了とデバイス破棄要求は物理解放の確認に含めない。
+- 強制停止・ページ離脱時は既存どおり親が Worker を終了するため Drain 完了を保証しない。通常解放とは別の停止経路であり、80%方針により停止プロトコルの変更と軽微な性能調整は延期する。実機では同一設定・既存 OPFS キャッシュで修正前後の1トークン出力と解放ログを比較し、物理メモリを計測する。
+- 既存の `three-stage.cjs`、`inference-initialization.cjs`、`cache-recovery.cjs`、`cache-recovery-ui.cjs` と合成 Tokenizer 比較12ケースが Chromium で合格。OPFS の範囲再開、キャンセル時の既存ファイル保持、復旧 UI を合成データで検証した。
+- iframe 回帰テストの旧設定では、小型テストの総予算を既定の安全余裕より小さくしていたため実行ボタンが無効になった。テスト入力を「256 MiB＋従来の使用可能量」に変更した。実装側の予算設定は同一。テスト修正コミット `8770f6c5cf6f3f89273a646a68e390b671164ad9`。
+- 未修正のテスト入力による開始ボタンの無効化は、監査開始点 `c969bac9f27427bfbb0365bef85c5d30407bcc7a` でも再現した。既定経路 A／JSPI とテストの前提 B／Asyncify の差も確認し、テストが経路とランタイムを明示するようにした。テスト修正コミット `2d937189efe802826da12955dfa48d36a04fc4ad`。
+- 修正後の `iframe-inference.cjs` は同一サイト・別サイトの両モードで終了コード0。同一サイトで B／Asyncify・JSPI の出力一致、予算拒否、一時 OPFS の片付け、転送中断、既存ファイル保持、接続タイムアウト後の再実行を確認。別サイトで埋め込み OPFS 拒否下の A／JSPI File 供給、出力・状態一致、不正メタデータの拒否、既存ファイル保持を確認。いずれも Chromium／SwiftShader と小型合成データによる結果。
+- 検証は Cloud のローカル実行。GitHub Actions の実行結果と iPhone 実機結果は未確認のため、PR はドラフト。
+
+## AxForge 統合修正・実用化計画への引き継ぎ
+
+本統合修正計画を正式な開発計画とし、旧計画の指示による追加作業は停止した。既存 PR、ブランチ、コミット、実装と検証記録を保持する。確認した `main` は `1baf0a69ba28f337a8aff289ec1be6e3ee463654`。PR #15 は未マージの Draft で、引き継ぎ時点の HEAD は `71b58f704c345147fe34c4dee2825c0fd3916280`。今回の作業ブランチ `fix/iframe-inference-monitoring` は PR #15 の HEAD を起点とし、そのブランチをベースに Draft PR を提出する。 [PR #15](https://github.com/AxsisAxsis0807/AxForge/pull/15)
+
+- Draft PR #14（`26e6075fd46c0a22a9e35c93bf6a82e05d1d1d82`）には中断チェックポイント保持・出力順と、Ultra Low Memory の実4Bでのステージ間500 ms 待機がある。第5工程の障害再調査と診断に引き継ぐ。4トークン成功・8トークン中の Safari タブクラッシュは既存の端末報告で、物理メモリ回収とクラッシュ原因は未確認。今回と `iframeBackend.ts` に接点があるため、統合時に診断の退行と待機条件を再照合する。 [PR #14](https://github.com/AxsisAxsis0807/AxForge/pull/14)
+- Draft PR #16（`fa6a4f8072195ae5f7df96f16f9983162d16f1bd`）は CPU 出力転送の第2工程候補。小型 Chromium／SwiftShader では JSPI・Asyncify とも64 Bの出力が一致し、追加コピーが64 Bから0 Bになったと記録されている。承認後に PR #15 の Worker 解放差分との整合と、固定実4Bでの互換性・計測を確認する。 [PR #16](https://github.com/AxsisAxsis0807/AxForge/pull/16)
+
+| 工程 | 引き継ぎと再開位置 |
+| --- | --- |
+| 1 推論監視・解放 | PR #15 の GPU Queue Drain とテストを引き継ぎ、ハートビートと異常終了経路の差分を追加。第1工程の実装・回帰結果を以下に記録する。 |
+| 2 メモリ管理 | 既存 ResourceScope と GPU 診断を維持。出力回収後の Tensor 寿命、コピー、固定 ORT のキャッシュ設定、BindGroup 累積の検証を引き継ぐ。 |
+| 3 推論構造 | 既存の子2サイトと Output Head 分離を基準とする。子C、Retained Stages の常駐予算評価、実4Bでの JSPI／Asyncify 比較は承認後に再開する。 |
+| 4 初期化 | 旧 Phase 1-1 の実行時小型セッション分離と Phase 1-2 の比較専用 Tokenizer を引き継ぐ。固定モデルの Tokenizer 一致、初期化と重複確保の再監査は未完了。 |
+| 5 実用化 | プリセット、公開復旧、小型試験の記録を保持。iPhone Safari で1トークン10回から64トークン、通常チャット、4構成比較の順で検証する。 |
+
+### 第1工程の実装と監査
+
+- 第1工程の変更を Draft PR #17 に提出した。ベースは PR #15 の `fix/gpu-queue-drain`。第1工程のレビューと iPhone Safari の実機検証が残る。第2工程以降は承認待ち。 [PR #17](https://github.com/AxsisAxsis0807/AxForge/pull/17)
+- 修正前 `71b58f704c345147fe34c4dee2825c0fd3916280`、今回の実装・テスト `2b3a6000a7d4c76a7ea4e775aa1989b665375cd1`。
+- **1-1 ハートビート。** `iframeBackend.ts` では3秒間隔の待機監視が接続初期化、環境検査、推論・重み準備と並行し、ping の期限超過で全ステージを切断するコード経路を確認した。処理開始時に全ステージの待機監視と送信済み ping を解除し、終了時に再開する。遅い pong は request ID と run ID の照合で無視する。待機 ping の延期、待機中の失敗、処理期限超過を別イベントにした。iPhone の実際の失敗原因がこの経路だったかは未確認。
+- **1-2 GPU Queue Drain。** PR #15 の実装を再利用。ResourceScope の逆順で Tensor、ORT セッション、GPUDevice を解放する。GPUDevice は `GPUQueue.onSubmittedWorkDone()` を最大10秒待ち、デバイス喪失・期限超過・観測済み GPU 障害を失敗として記録する。失敗時もデバイス破棄を要求し、推論エラーを保持する。強制終了・ページ離脱時は Worker を終了するため Drain 完了は未保証。物理 RAM／GPU メモリの回収は未測定。
+- **1-3 終了経路。** `iframeBackend.ts`、`realStage.ts`、`stagedInference.ts` で停止と実行の解放待ちを共有し、旧接続の処理が再接続後の状態を上書きできないようにした。経路 B で転送停止と Writer 初期化が競合する際に Writer／ロックを二重解放する経路と、seal 後に終了済み Writer を再終了する経路を修正した。解放エラーを別に記録し、先に発生した推論・転送エラーを保持する。各操作の期限、Worker エラーと応答復号エラー、GPU 喪失の既存監視を確認した。
+- 5周の監査では、①タイマーと MessagePort の応答照合、② Tensor → ORT セッション → GPUDevice の解放順と Drain 異常、③正常終了・停止・タイムアウト・推論失敗・Worker 異常時の所有権、④固定モデル・予算・OPFS・既存構成の差分、⑤テストの正常系・異常系と実機で残る検証を個別に照合した。固定 Qwen3.5 4B q4f16、1536 MiB／256 MiB、3つの既存 LifecycleProfile、2子サイト、Output Head、モデルキャッシュ用 OPFS に仕様変更なし。
+
+### 第1工程の回帰結果
+
+| 環境・検査 | 結果 |
+| --- | --- |
+| Node 24.22.3、`npm run typecheck`、親と可搬子の `npm run build`、`tools/iframe/check-artifacts.mjs` | 合格。配備設定の親子成果物は実装コミットを同じビルド ID として照合。既存のチャンクサイズ警告あり。 |
+| Node `three-stage-core.cjs`、`iframe-memory.cjs`、`gpu-governor.cjs`、`iframe-deployment.cjs`、`gpu-queue-drain.cjs` | 合格。Drain の模擬7件で完了、タイムアウト、キュー拒否、デバイス喪失、観測済み GPU 障害、同期例外、破棄例外を確認。 |
+| Chromium 156／SwiftShader `iframe-inference.cjs` の同一サイト・別サイト両モード | 合格。既存の小型出力一致、Worker 異常と停止、再接続、転送中停止時の一時 OPFS 削除と既存ファイル保持を確認。追加の時計制御試験では、送信済み ping の元の期限を超えても処理を継続し、遅い pong を無視し、完了後に全ステージの ping を再開した。待機時の古い run ID と、処理時の応答なしは別々の期限で切断した。 |
+| Chromium 156／SwiftShader `three-stage.cjs` | 合格。小型 JSPI／Asyncify、予算拒否、Worker 終了・診断ロック解放を確認。 |
+| Chromium 156／SwiftShader `stage-worker.cjs` | 合格。開発サーバーのページ再読み込みで初回比較が中断されたため再実行。Worker 識別、初期化失敗後の再試行、JSPI／Asyncify の Head 分離出力、セッション解放 → Drain → GPUDevice 破棄要求 → Worker 終了の順序を確認。 |
+| Chromium 156 `cache-recovery.cjs`、`cache-recovery-ui.cjs` | 合格。合成 OPFS でキャッシュ保持、中断・再開、範囲取得、検証、復旧 UI を確認。 |
+| PR #15 の GitHub Actions | HEAD のチェック一覧は空。PR の記載と、このブランチでの再実行結果を区別した。 |
+
+### iPhone 16e Safari の未検証項目
+
+PR #15 と今回の候補を同じ端末・同じ設定で比較する。既存 OPFS を保持し、A／JSPI・Ultra Low Memory・1536 MiB／256 MiB を選択する。親子のビルド ID を確認し、Output Head と環境／小型モデル／キャッシュを事前検査してから、同じ固定入力で実4Bの1トークンを試す。前後の生成 ID、処理開始と待機監視のログ、処理期限超過、WebGPU Device Lost、Tensor／ORT の解放結果、Drain と GPUDevice 破棄要求、Worker 終了、一時 OPFS の片付けと固定キャッシュの再利用を保存する。転送中と推論中の停止、再接続後の再実行も行う。可能なら端末側のピークメモリを併記し、論理上の解放とは別に扱う。固定実4Bの連続推論と通常チャットは未検証。 [実機操作手順](docs/iphone-iframe-trial.md#iphone-16e-safari-の実機操作)
+
+## 第2工程 · CPU 出力の二重コピー削減
+- 起点は `main` の `1baf0a69ba28f337a8aff289ec1be6e3ee463654`。実装・テストコミットは `71700f6e02a487abdd7f8f1867ddf305499eed9a`。PR #15 のコミットを含まない独立したドラフト。 [PR #16](https://github.com/AxsisAxsis0807/AxForge/pull/16)
+- 修正前は `getData()` で得たビューを AxForge の新規 `Uint8Array` に全量コピーし、そのバッファを転送した。固定 ORT Web `1.31.0-dev.20260914-8d85527a0`（パッケージ内のソースコミット `8d85527a010e294a26b274749f74294b2a32cec5`）では、`preferredOutputLocation: 'cpu'` かつ事前割り当てなしの数値出力で、各出力に新しい TypedArray を確保し、`HEAPU8.subarray` からその配列へコピーする。CPU の Tensor はその配列を参照し、ネイティブ Tensor は ORT の run 内で解放される。 [WASM の出力生成](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/wasm-core-impl.ts#L1041) · [Tensor への変換](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/session-handler-inference.ts#L32)
+- CPU／CPU-pinned の `getData(true)` は既存ビューを返す。GPU 等ではダウンロードを待ち、該当する場合にデバイス側の disposer を呼ぶ。CPU の `dispose()` は JS 側の参照を外す。新経路は確認済み CPU 出力にだけ `getData(true)` を使い、現行 WASM ヒープ、入力と全出力のバッファ同一性、ビュー範囲、共有・可変長を検査する。条件に合う固定長の全域 ArrayBuffer を Packet に渡し、Tensor・セッション・デバイスの解放処理後に既存の transfer list で転送する。 [getData と dispose](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/common/lib/tensor-impl.ts#L489)
+- ヒープ未観測、非 CPU 出力、入力／出力の別名参照、部分ビュー、共有、可変長、空ビューはビュー範囲をコピーする。非 CPU 経路のダウンロードと解放順は従来どおり。回収ログに出力数、総バイト数、コピー量、削減量、直接転送数、方式（`direct`、`copy`、`mixed`）を記録する。削減量は AxForge 側の追加コピーの計数。
+- Node.js 24.22.3 の新規テスト4件と既存 GPU Governor、three-stage-core、iframe-memory、iframe-deployment が合格。WASM ヒープ、入出力の別名参照、部分ビュー、SharedArrayBuffer、可変長、空ビュー、デタッチ済みデータ、読出失敗を含む。TypeScript、本番親子ビルド、成果物識別の照合も合格。
+- Chromium 156／SwiftShader で修正前と修正後の本番 Worker を比較。JSPI、Asyncify ともに小型 ONNX グラフの3出力（64 B）が型・形状・全バイトで一致。各実行で3出力を直接転送し、追加コピーは64 Bから0 B。ResourceScope の解放成功後に結果を受信した。
+- コード差分で Qwen3.5 4B q4f16、精度設定、既存 OPFS の扱い、1536 MiB の予算と256 MiBの安全余裕を照合。iPhone 実機での固定4B出力、実4Bキャッシュ再利用、ピーク RAM・実時間・予算内動作は未確認。実機では同じ OPFS キャッシュと入力でベースラインと比較する。80%方針により、所有権を証明できない出力の最適化は延期した。
+- バイト比較は `tests/cpu-output-transfer-browser.cjs`。修正後と `main` 起点を同じベースパスで別々にビルドし、`TEST_URL`／`TEST_STAGE_DIST` と `TEST_BASELINE_URL`／`TEST_BASELINE_STAGE_DIST` で各プレビュー URL と成果物ディレクトリを指定して実行した。
+- 既存 Chromium 回帰 `stage-worker.cjs`、`three-stage.cjs`、`cache-recovery.cjs` が合格。別サイト iframe の回帰も、第1工程側で予算と経路を明示したテストスクリプトを外部から使い、このブランチの本番成果物で合格。別サイトでの JSPI File 供給、出力・状態一致、一時リソースの解放、合成 OPFS ファイルの保持を確認した。第1工程側のテスト修正はこのブランチに含めていない。
+
+## 第2工程 · メモリ管理の最適化
+
+Draft PR #18 に提出済み。ベースは PR #17 の `fix/iframe-inference-monitoring`。第2工程のレビューと iPhone 16e Safari の実機検証が残る。第3工程は承認待ち。 [PR #18](https://github.com/AxsisAxsis0807/AxForge/pull/18)
+
+- 承認後、改めて Draft PR #14〜#17 と `main` を取得した。基点は PR #17 の `88aa10776705485f44715ac25c80ec32a7b91277`。第1工程のハートビート、Drain、停止処理を継承する。PR #14 のクラッシュ記録は引き続き独立。PR #16 の実装・テストと既存記録を `2ce42d0`、`f3bc28d` で取り込み、`PROGRESS.md` の競合は両方の記録を残して解消した。作業ブランチは `fix/stage-memory-optimization`。 [PR #14](https://github.com/AxsisAxsis0807/AxForge/pull/14) · [PR #15](https://github.com/AxsisAxsis0807/AxForge/pull/15) · [PR #16](https://github.com/AxsisAxsis0807/AxForge/pull/16) · [PR #17](https://github.com/AxsisAxsis0807/AxForge/pull/17)
+
+### A · Tensor の寿命と CPU 出力
+
+- 実装コミット `cadfe4efd6ea1be0510315add7434c9a032a9576`。以前は `stageWorkerJob.ts` の最終処理で Tensor を一括解放していた。現在は `session.run()` の数値出力を Packet に移し、形状・継続状態とバッファ所有権を検証した直後に、入力・出力をオブジェクト単位で重複排除して `ResourceScope.release()` する。継続状態は Packet が保持する。未解放リソースは既存スコープが処理し、Tensor 解放、セッション解放、Drain、デバイス破棄、Worker 終了の順を維持する。処理中の強制終了では Worker の所有範囲を破棄するが、終了した Worker 上の個別 `dispose()` や物理回収は確認できない。
+- 固定 ORT の CPU 出力生成と `getData(true)` の実装は上記の公式ソースとインストール済みコードを再照合した。直接転送の条件とコピーへのフォールバックは PR #16 を使用し、コピー回数と送信対象バイト数を追加記録した。検査用の `smallComparison.ts` と `ortRuntime.ts` の単一 Add 出力はすでに `finally` で入力・出力を解放し、セッションを解放する。
+
+### B · GPU キャッシュと累積診断
+
+- 実装コミット `21d7368a09838f41eeb0610a0f2d33e9b3578400` と `389593e`。固定 ORT の公開型、WASM の EP オプション変換、WebGPU EP の C++ パーサーで `storageBufferCacheMode` の `disabled`、`lazyRelease`、`simple`、`bucket` を確認した。既定のキャッシュ方式は ORT に委ねる。方式を変更すると、小型試験とキャッシュ確認が必要になる。 [ORT の WASM 実装](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/session-options.ts#L152) · [ORT WebGPU EP](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/providers/webgpu/webgpu_provider_factory.cc#L294)
+- 最初の Chromium 小型比較では AxForge の4 B 診断用バッファだけが観測でき、ORT のコマンド送信は観測できなかった。固定 ORT のネイティブ WebGPU EP は `executionProviders[].device` からカスタムデバイスを登録するため、予算ガード・Drain が監視するデバイスをこのオプションで明示した。 `disabled` は両 WASM ランタイムの小型試験で、破棄済みバッファをキューに送信したという WebGPU 検証エラーが出た。ORT の DisabledCacheManager は `wgpuBufferRelease` を即時に呼び、`WebGpuContext::Flush` は遅延したコマンドをエンコードして送信する。この組み合わせに対し実4B では `disabled` を拒否する。小型診断では再現比較できる。 [ORT のデバイス登録](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/session-options.ts#L106) · [バッファ解放](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/providers/webgpu/buffer_manager.cc#L29) · [コマンド送信](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/onnxruntime/core/providers/webgpu/webgpu_context.cc#L1005)
+- `gpuTrace.ts` は BindGroup、GPUBuffer の生成と明示破棄、CommandEncoder、CommandBuffer、キュー送信を計数する。実行・解放境界で観測したバッファの論理量とセッション作成・解放回数を Worker が報告し、生成側は分割 prefill を含むトークンごとに差分と累計を出す。API を経た生成数から、生存中の BindGroup 数、ORT の内部フリーリスト占有量、物理 RAM を推定しない。
+
+### A／B の検証と実機手順
+
+Node 24.22.3 の `three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` が合格した。Drain 模擬7件、出力所有権／フォールバック4件、生成2〜16トークンと分割 prefill の模擬試験で継続状態・生成 ID・トークンごとの累積を照合した。`npm run typecheck`、親子の `npm run build`、`tools/iframe/check-artifacts.mjs` は合格。親子の検証対象ビルド ID は `389593e4b8bdd1b1860dbdd0d0e8a3dc968f25a0`。Vite の既存チャンクサイズ警告あり。
+
+Chromium 156／SwiftShader の `iframe-inference.cjs` は同一サイト・別サイトとも合格。小型の分割出力、キャッシュ方式の親子間伝達、予算拒否、一時 OPFS の削除と既存ファイルの保持、停止と再接続、遅い ping と操作期限を確認した。並行実行中の初回同一サイト試験は末尾の Sequential 再実行が待機上限を超えたため、最終候補をそのまま再実行した。`stage-worker.cjs` と `three-stage.cjs` も合格。JSPI／Asyncify の Head 分離、Queue Drain と Worker 解放順、初期化失敗と再試行、生成停止と診断ロック解放を照合した。
+
+Chromium 156／SwiftShader で、1回の小型推論の GPU API 観測値を比較した。観測バイトは API で確保し明示破棄を観測した量で、ORT フリーリストの占有量や物理 RAM は測定していない。時間は比較を並行実行した単発観測で、方式の速度順位の根拠にしない。
+
+| 方式 | 確保合計／同時ピーク | Tensor 解放直後の未破棄観測量 | 推論時間 Asyncify／JSPI |
+| --- | --- | --- | --- |
+| ORT 既定 | 996 B／768 B | 736 B | 約4.20 s／2.04 s |
+| bucket | 996 B／768 B | 736 B | 約4.50 s／2.55 s |
+| simple | 692 B／464 B | 432 B | 約2.35 s／2.10 s |
+| lazyRelease | 692 B／464 B | 400 B | 約2.50 s／2.00 s |
+| disabled | 推論失敗、両ランタイムで GPU 検証エラー | 未計測 | 未計測 |
+
+成功した各実行で BindGroup 4、CommandEncoder 8、CommandBuffer 8、キュー送信8、セッション作成／解放各1。デバイス破棄要求後の未破棄観測量は0 B。成功した方式で初回の3出力（64 B）が PR #17 の Worker とバイト一致し、AxForge の追加コピーは3回・64 Bから0回・0 B、転送は64 B。強制GCと iframe 再読み込みによる対策は導入していない。第3工程は承認待ち。
+
+`152a974c8233f6226ff5254c6f405688cd7d2f35` の追加比較では、前ステップから KV と線形状態の両方を受け渡した。成功した4方式は JSPI・Asyncify の2ステップとも3出力すべてが PR #17 とバイト一致した。各ステップで64 Bを追加コピーなしで転送。2ステップ合計で既定／bucket は1,992 B、simple／lazyRelease は1,384 Bを確保し、全方式で観測上の破棄量と一致した。BindGroup は4→8、送信は8→16と累積し、トークン単位の件数は一定だった。小型の観測範囲では、段階をまたぐ未破棄バッファの増加を観測しなかった。
+
+5観点を個別に監査した。
+
+1. **所有権と寿命。** WASM ヒープ、入力／出力共有、部分ビュー、共有・可変長・デタッチ済みバッファの処理と、転送前の重複排除した Tensor 解放を照合した。
+2. **精度と状態。** バイト比較には logits・KV・線形状態を使い、2ステップ目の入力に1ステップ目の状態を戻す。固定レシピの模擬試験で分割 prefill と生成トークン ID を照合した。
+3. **予算と解放。** 固定 1536 MiB と256 MiB の余裕を差分で照合し、実際の ORT デバイスに既存の予算ガードを適用する。Tensor→セッション→Drain→デバイス破棄の順、ORT セッションの終了と未破棄バッファの計数を確認した。
+4. **停止と異常。** 無応答、起動例外、OPFS 転送の途中停止、旧 ping 応答、`disabled` 失敗時のセッション解放を照合した。強制終了境界では Worker 終了要求を確認する。
+5. **既存機能。** 固定モデルと ORT、LifecycleProfile、2子サイト、Output Head、予算、OPFS 保存先、PR #17 のハートビート・Drain・終了処理に対する差分と回帰試験を照合した。
+
+iPhone 16e Safari では固定キャッシュを維持したまま、PR #17 と候補の同一モデル・入力・経路 A／JSPI・Ultra Low Memory・1536 MiB／256 MiB を比較する。まず ORT 既定で Head 検証・環境診断・小型診断・キャッシュ検査を行い、通過後に実4Bの1トークンを試す。方式は一つずつ切り替え、小型診断と予算検査を通過した方式だけで同条件を再試行する。生成 ID と継続状態の形状、コピー回数／量・転送方式、`WebGPU ステージ計測` と `WebGPU トークン計測`、解放／Drain／Device Lost、OPFS 再利用、停止と再接続を保存する。実機の速度、キャッシュ再利用、物理 RAM／GPU 回収、連続推論は未検証。 [実機操作手順](docs/iphone-iframe-trial.md#iphone-16e-safari-の実機操作)
+
+## 第3工程 · 推論構造の拡張
+
+Draft PR #19 に提出済み。ベースは PR #18 の `fix/stage-memory-optimization`。レビュー、子Cの公開、iPhone 16e Safari での固定実4B検証が残る。第4工程は承認待ち。 [PR #19](https://github.com/AxsisAxsis0807/AxForge/pull/19)
+
+- 作業起点は Draft PR #18 の `b95150819569a5b132f660fc5538112c997bd85c`。main `1baf0a6` と Draft #14〜#18 の先端、差分と依存関係を照合。#14 は別の診断復旧案、#15→#17→#18 は Drain・異常終了処理・メモリ最適化の依存列。#16 の CPU 転送は #18 に引き継がれている。作業ブランチは `feat/stage-topology-retention`。 [PR #18](https://github.com/AxsisAxsis0807/AxForge/pull/18)
+
+### A · Stage 3 専用サイト
+
+- `0ad247d`。Stage 3 URL を省略すると子Aに接続し、明示した子Cは別の Stage 3 iframe として順次照合する。実4B のサイト判定は親とすべての子のサイトを比較。Stage 3 本体と target 4 の Output Head は同じ Stage 3 iframe で順に実行し、Stage 3 本体の Tensor→セッション→Drain→GPUDevice→Worker 解放後に Head を開始する。
+- 配備では `AXFORGE_IFRAME_STAGE_C_URL` に別の GitHub Pages 所有者の `iframe-stage.html` を設定できる。親の候補が記録した配備 URL 一覧とワークフロー変数を照合し、構成済みの各子で build、protocol、revision、グラフ識別、HTML のハッシュ付きスクリプト入口、JS と WASM を確認する。子Cには同じ候補の可搬子成果物を先に配備し、その後に親の手動 Pages ワークフローを実行する。公開用の子C URL と所有者は今回指定されていないため、公開操作は未実施。別サイトの物理メモリ分離は未計測。
+
+### B · 部分常駐と合算予算
+
+- `c9e2202`。既存3プロファイルは逐次解放を継続し、`Retained Stages` は選択式。保持数は最大1。比較用小型モデルでは Stage 1、実4B では埋め込みを候補とし、Stage 1〜3 のデコーダーと Output Head は逐次解放する。初回だけグラフ・外部重みを供給し、次回は同じ Worker に入力と継続状態を送る。各呼び出しで出力を転送可能な形にした後すぐ Tensor を解放する。保持中も新しい要求 ID を割り当て、同一 Worker の並列呼び出しを拒否する。
+- 実4B では固定 1536 MiB と256 MiB を用いる。全ステージの事前見積もりのうち埋め込み以外の最大値を1280 MiBから引き、その残りが固定埋め込みの論理重み量＋初期 WASM 以上の場合だけ常駐枠を得る。既知の埋め込み参照量367,513,600 Bを用いると下限は384,290,816 B。Stage 1・2は参照量だけで合計1,549,218,816 Bとなり、実効予算1,342,177,280 Bを超える。全重みの同時常駐は候補外。段階ごとの処理予算に常駐枠を加算し、過大な保持や次の割り当てを検出したら逐次解放に切り替える。WASM と WebGPU 両方の観測が得られた場合だけ常駐を続け、保持 Tensor は0として記録する。物理 RAM、ORT 内部の未観測の使用量は計測していない。
+- 完了時は保持セッションを閉じてからデコードへ進む。停止・通信喪失では Worker 終了要求を残し、応答可能な待機 Worker は期限内に解放する。強制終了やページ離脱では個別の GPU 解放完了は未確認。各子の固定キャッシュは削除せず、従来の一時領域の解放を継続する。
+
+### C · JSPI と検証のチェックポイント
+
+- 実4B の JSPI はすでに `configureStageOrt` から厳格な JSPI 構成に入り、事前の小型モデル用セッション生成を省いている。環境診断では JSPI と Asyncify の互換性を別々に確認する。固定 ORT の初期 WASM は両方式16 MiB。iPhone 上の実4B比較がないため、既定の互換経路と固定 ORT 版を維持する。
+- `435db53` と `2871aa6` で2ステップ比較、予算フォールバック、保持中の途中停止、前のビルドの子Cの拒否を検証した。Chromium 156／SwiftShader の経路 B／Asyncify と、Pages に見立てた別サイト HTTPS オリジンの経路 A／JSPI（ネットワークを使わずローカル成果物を応答）で A/B/C/D の全構成を実行。出力は `[8,11,14,17]`、`[11,17,23,29]`、次回入力に使う状態は `[2,3,4,5]`、`[3,5,7,9]` で一致した。
+
+| 構成 | セッション・重みロード・Worker 生成／終了（比較用一体型を含む） | 分割ステージ GPU 確保合計 | 分割ステージ BindGroup | 分割推論時間の合計 Asyncify／JSPI |
+| --- | --- | --- | --- | --- |
+| A 2子・逐次 | 各8 | 1,944 B | 10 | 約1.93 s／1.52 s |
+| B 3子・逐次 | 各8 | 1,944 B | 10 | 約1.76 s／1.54 s |
+| C 2子・部分常駐 | 各7 | 1,620 B | 10 | 約1.67 s／1.89 s |
+| D 3子・部分常駐 | 各7 | 1,620 B | 10 | 約1.58 s／2.37 s |
+
+各 Worker の観測 WASM 容量は16 MiB、追加 CPU 出力コピーは0 B。Stage 1 の第2ステップの GPU 確保は388 Bから64 Bへ減り、分割全体では第1→第2ステップの確保量が逐次の972 B→972 Bに対して部分常駐では972 B→648 Bだった。BindGroup の生成は各ステップ5件。時間は小型の単発観測で、JSPI と Asyncify はデータ供給経路も異なるため、速度や物理メモリ分離の結論には使わない。小型試験は64 MiBの実効枠で保持、32 MiBで逐次に戻り、停止時には子Aの保持 Worker の停止要求応答と全 iframe の解放を確認した。
+
+ローカル検証は `npm run typecheck`、親子の `npm run build`、`tools/iframe/check-artifacts.mjs`、`three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` が合格。最終コードの成果物 ID は `b0ef86a9be51db2696710340d8580b8173092d84`。4サイト候補の URL 一覧、親と3つの子成果物を照合し、古い子Cの識別子は模擬試験で拒否した。Chromium の同一／別サイト `iframe-inference.cjs` は `6ae42f9` のブラウザービルドで合格した。並行実行中に先行候補で Sequential 再実行のテスト待機上限を超えたため、待機上限を90秒にして再検査した。
+
+最終の `d0b30d3`、`b0ef86a` では、待機中に失われたデバイス由来の終了エラーを、次の要求が始まった直後でも受け取れるようにした。模擬 Worker で旧成功応答の無視、並列要求の拒否、次の要求が待機中の GPU デバイス喪失、終了要求が1回であることを確認した。4構成の再現コマンドは、ローカル候補を配信して `TEST_RETENTION=1 node tests/iframe-inference.cjs`（経路 B／Asyncify）と、`TEST_RETENTION=1 TEST_FOUR_SITES=1 node tests/iframe-inference.cjs`（経路 A／JSPI、別サイトの子をローカル応答）を使う。
+
+5観点を個別に監査した。
+
+1. 接続は厳密な親／子オリジンと MessagePort を使用し、全ステージで同一ビルド・プロトコル・モデルリビジョンを照合する。子C未指定の子Aフォールバック、子Cの旧ビルド拒否、配備変数と候補の照合を確認した。
+2. 保持 Worker は1要求ずつ処理し、独立した ID と予算を使う。出力を移譲した後は、不要な CPU Tensor やグラフ・重みの参照を残さない。デバイス喪失時は待機処理も終了する。
+3. 逐次ステージの最大見積もりと保持枠を合わせて判定し、持ち越す WASM／GPU の観測が不足する場合は保持しない。実行時に次の工程の予算が足りない場合は先に保持 Worker を解放する。
+4. 2ステップの状態・出力、予算フォールバック、停止、Worker 異常、期限超過を照合した。強制停止後に個々の物理解放が完了したかは未確認。
+5. 固定モデル、ORT、OPFS 保存先、既存プロファイル、Output Head、第1工程の監視・Drainと第2工程の出力転送・GPU ガードをコード差分と回帰で照合した。
+
+iPhone 16e Safari での再開は、固定キャッシュを保った状態で2子／ORT既定／Ultra Low Memory／1536 MiB・256 MiBを基準とし、子Cと Retained Stages を別々に有効化する。Head 検証、環境診断、小型2ステップ、予算・既存キャッシュ検査を通したうえで、固定入力の1トークンから段階試験を実施する。生成 ID、出力形状、実際に選択された常駐数と切り替え理由、タイムアウト、セッションと Worker の解放、WASM・GPU と CPU コピー量、既存 OPFS 再利用を保存する。実4B、端末の物理メモリ、性能比較、公開子Cの照合を未検証として第5工程へ引き継ぐ。
+
+## 第4工程 · 初期化負荷の削減
+
+Draft PR #20。ベースは PR #19 の `feat/stage-topology-retention`。レビューおよび固定実4Bの Tokenizer と端末での確認が残る。 [PR #20](https://github.com/AxsisAxsis0807/AxForge/pull/20)
+
+- 起点は Draft PR #19 の `8e85af48f69aa03d5ad458960d48d7413abcf934`。main と PR #14〜#19、既存ブランチの先端・差分を照合した。作業ブランチは `feat/initialization-efficiency`。第1〜第3工程の既存コードを起点とし、重複実装を避けた。 [PR #19](https://github.com/AxsisAxsis0807/AxForge/pull/19)
+
+### A · 固定 Tokenizer の互換診断
+
+- 独立 Worker は既存の `@huggingface/tokenizers` 0.2.0 と `@huggingface/jinja` 0.5.10 を使用。Vite が閉包から Transformers.js／ORT／WASM を排除する。従来 Worker は Transformers.js 4.3.2 と固定 ORT 1.31.0-dev.20260914-8d85527a0 の JS 構成を使用。従来コードの Tokenizer 専用処理で ONNX セッション、WASM 実体化、GPUDevice は発生していなかった。独立 Worker は既存の File サイズ・公式ダイジェスト照合と、最大1 MiBずつのハッシュ読込の後に JSON を解析する。管理対象はファイル容量、文字列見積もり、一時ハッシュ用領域。
+- `a483f9e` で既存比較を15ケースに拡張した。単一／複数ターン、system、日英・多言語、絵文字、空入力、長文、コード、特殊トークンを含む。テンプレート、入力 ID、特殊トークンあり／なしのデコード、BOS／EOSと登録済み特殊 ID、逐次デコードの各プレフィックスを照合する。公式ハッシュで読める生成設定がある場合は、固定版 SDK の設定優先順に沿って EOS を取得し、EOS・長さ・中断の試験条件を比較する。比較はデコード入力と停止判定の診断で、実モデル生成中のストリーマーのコールバック時刻や GPU 停止完了は別途実機で測定する。
+- 固定リビジョン `bb072268d0912bdc5cf4f41c8c6f53a03fd68624` の公式 URL から `tokenizer.json`、`tokenizer_config.json`、`chat_template.jinja`、`generation_config.json`、`config.json` を再確認した。すべて HTTP 403 でローカルに保存できなかった。Cloud の作業ツリーに固定キャッシュは見つからなかった。独立版の本番統合は保留。利用者の既存 OPFS を変更せず、「Tokenizer の互換性を比較」から固定版の読み取り診断が可能。ファイルの来歴を確認できない合成結果から本番採用を判断しない。 [固定モデル配布元](https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/tree/bb072268d0912bdc5cf4f41c8c6f53a03fd68624)
+
+### B · 読み込みと初期化の再監査
+
+- `engine.ts` は、Tokenizer ロード直前に存在確認で取得した2ファイルの `File` スナップショットを、その1回の SDK 呼び出し内で再利用する。revision を照合し、呼出し終了かエラーで参照を外す。SDK のレスポンス解析とテンプレート選択は既存のまま。キャッシュファイルの書き換え、全文保管、検証省略はない。
+- `stageWorkerJob.ts` の既存 Transformers.js を使う段階試験の入力変換だけ、`return_tensor: false` で ID を受け取る。従来の Tensor 版との ID 比較を診断に組み込み、チャット本体のテンプレート・入力 Tensor・ストリーマー・停止条件は変更しない。固定グラフの検証では、同一 Worker 内で読み取ったマニフェストをデコーダー／埋め込みの読込に渡して再取得を省いた。単独での実行 Worker も同じリビジョン内のグラフと重みにマニフェストを共用する。既存のグラフサイズ・内容・重み範囲・公式ハッシュ検証は維持する。
+- 実モデル Worker の JSPI は厳格な遅延初期化を維持する。逐次解放の Worker、ORT／WASM、GPUAdapter／GPUDevice はステージごとの生存期間に必要。部分常駐の対象と上限は第3工程のまま。比較用 JSPI／Asyncify プローブと、接続ごとの親子ビルド検証はそれぞれの能力を確認する。別のデバイスや停止済み Worker の再利用は導入しない。固定キャッシュの繰り返し診断はファイル改変・破損検出を保つためスキップしない。GPU 初期化の監視対象は段階 Worker で ORT に明示したデバイス。旧計画で除去した実モデル Worker 内の小型診断セッションは復活させない。
+- `efae38f` で既存のモデル読込にも管理対象 GPUDevice を明示した。固定 Transformers.js は指定がない場合に `['webgpu']` を渡し、固定 ORT のネイティブ EP は明示したセッションのデバイスを登録する。従来は環境だけに設定していたため、モデルと AxForge が別のデバイスを使いうる。既存モデルの1回の読み込み・解放の範囲で所有するデバイスを渡し、別の読み込みへの持ち越しは行わない。Adapter／Device 取得と、セッションに実際に渡した設定を計測する。 [Transformers.js セッション設定](https://github.com/huggingface/transformers.js/blob/4.3.2/packages/transformers/src/models/session.js) · [固定 ORT のデバイス登録](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/session-options.ts#L106)
+
+### 変更前後の計測
+
+比較前 `8e85af4`、診断と読み込み修正 `a483f9e`、最終コード `efae38f`。Chromium 156 の同じ合成ファイルと固定の入力で、段階 Worker の入力 ID、デコード結果、入力上限を超えたときのエラーが修正前後で一致した。候補の15ケースはすべて一致し、同サイズで内容だけ変えたファイルは診断で拒否され、既存ファイルとマニフェストの内容を保持した。
+
+| 項目 | 修正前 | 修正後 |
+| --- | --- | --- |
+| Tokenizer JS 依存閉包（独立 Worker） | 3チャンク 99,911 B | 3チャンク 101,648 B。追加は診断コード。 |
+| 独立 Worker の ORT／WASM／セッション／GPUDevice | 各0 | 各0。 |
+| 従来の段階 Tokenizer Worker | ORT JS 読込1、WASM 実体化0、セッション0 | 同じ。 |
+| 従来 Tokenizer の OPFS スナップショット | 存在確認2件＋SDK参照3件を個別に取得するコード | 存在確認2件のスナップショットをSDKの3要求で再利用。 |
+| 段階試験で入力とマスクを作る Tensor | 合成ケースで2（モデルによっては型IDを含む3） | 0。 |
+| 検証 Worker 内のマニフェスト読込 | 検証開始、デコーダー、埋め込みの計3回 | 検証開始の1回。 |
+
+Browser Worker の開始から合成入力 ID の受信までの単発観測は約1,203→1,031 ms、デコードは約951→897 ms、従来 Tokenizer のライブラリ import 後の初期化は約186→103 ms。並行回帰実行中の値で、恒常的な高速化の判定に用いない。削減の根拠は同一出力での File 参照と Tensor 個数。実4B の初回推論までの時間、WASM/GPU 初期化時間、重みロード、物理メモリは未確認。
+
+### 5観点の監査
+
+1. **互換性と精度。** パース・テンプレート・制御 ID・段階デコードと停止条件を照合し、従来 SDK 内で Tensor／配列の経路も比較する。固定実ファイルが取得できないため互換性ゲートは本番未適用。
+2. **初期化と依存関係。** 独立 Worker の import 閉包、従来ライブラリが ORT のエクスポートを参照する時点、小型プローブの役割、各 Worker の初期化範囲を照合。独立 Worker の既存の 0 セッションを維持し、段階入力の Tensor、OPFS の重複 File 参照、固定グラフ検証内の重複マニフェスト取得を削減した。
+3. **予算とキャッシュ保護。** 1536 MiB／256 MiB、OPFS 保存先、固定グラフのサイズ・整合性・範囲検証と、Token ファイルの読み取り専用照合が継続する。合成キャッシュで同サイズ破損を拒否した。
+4. **異常・停止・解放。** GPUDevice は既存モデルのロード／解放間でのみ使用する。モデル初期化失敗後の `destroy()`、終了時のモデル解放、段階 Worker の Tensor→セッション→Drain→GPUDevice 順、常駐と逐次の切り替え、キャンセル後の同一 OPFS 保持を個別に照合した。
+5. **既存回帰。** 2子既定／別子C、Output Head、部分常駐、JSPI／Asyncify、GPU ガード、CPU 出力直接転送とそのフォールバック、ハートビート／Drain を差分で確認し、対応するテストを実行した。
+
+### 回帰検査
+
+- 型検査、親子の本番ビルド、`tools/iframe/check-artifacts.mjs`、`three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` が合格。合成 Tokenizer の本番成果物テストでは15ケースが一致し、同サイズの破損ファイルを拒否した。
+- Chromium の `iframe-inference.cjs` で同一・別サイトの通信、ハートビート、停止、異常終了と再接続、OPFS 保護を確認。同一サイトの経路 B／Asyncify と、別サイト模擬の経路 A／JSPI の両方で、A〜D の2ステップの出力と継続状態は一致。逐次のセッション／重みロード／Worker生成・終了は各8回、部分常駐では各7回。観測された WASM は Worker 当たり16 MiB、CPU 出力追加コピーは0 B。両経路とも分割ステージの2ステップの GPU 確保量は逐次1,944 B、部分常駐1,620 Bで、BindGroup の生成は各10件。予算不足で逐次解放に切り替わり、停止時に保持 Worker の応答と全 iframe の解放を確認した。先行実行では D の表示待機上限を超えたため、回帰テストの待機上限とエラー表示を調整した。
+
+- Chromium／SwiftShader の `TEST_SOFTWARE_WEBGPU=1 TEST_GPU_LOAD_ONLY=1 node tests/inference-initialization.cjs` が合格。既存 UI の4モードで小型モデルを読み込み、解放した。自動診断の5モードでは各64トークンを生成し、読み込み当たり Adapter と GPUDevice の取得が各1回、ORT へ管理対象 GPUDevice が渡ること、セッション解放とロック終了を確認した。
+
+### 第5工程への引き継ぎ
+
+- マージの依存順は #15 → #17 → #18 → #19 → 第4工程 PR。各親のレビュー後に次の PR のベースと差分を確認する。#16 の CPU 転送は #18 に取り込まれており、同じ変更の単独マージは不要。#14 はクラッシュ診断の別案で、iframe と進捗記録に接点がある。レビュー時に診断保存の変更を現在の処理と照合し、500 ms のステージ間待機は実機の効果を確認するまで採用判断を保留する。
+- 配備は同一 main 候補の可搬成果物を子A・子Bに配備し、子Cを採用する場合は別 Pages 所有者の公開 URL を `AXFORGE_IFRAME_STAGE_C_URL` に設定した候補を作り、子Cにも同じ成果物を配備する。親の公開前に全子の一致と直前アセットの引き継ぎを確認する。子C 公開先はまだ未指定。 [Pages 配備手順](docs/iphone-iframe-trial.md#既存3サイトの更新順序)
+- 実機は iPhone 16e Safari、親と子ビルド一致、Ultra Low Memory、2子、ORT既定、1536 MiB／256 MiB、経路 A／JSPI を基準とし、互換性が必要なら各 iframe の OPFS 可否を確認してから Asyncify／経路 B を試す。親の既存 OPFS を保持して固定 revision、公式ハッシュ、Head、環境、小型試験を順に照合し、キャッシュの新規取得は利用者が許可した場合だけ行う。影響を切り分けるため子C・部分常駐は個別に切り替える。
+- 固定入力で1トークン10回、2、4（8の前段階条件）、8、16の順で前段階と接頭出力を照合する。32／64は現在の検証済み診断範囲が最大16であるため、承認後にメモリ見積もり、コンテキスト上限、継続段階のガードを評価してから検証する。異常時はビルド・モデル revision・実行経路・入力/生成数、Tokenizer 比較、GPU Device Lost、Drain、ハートビート、Worker 終了、直前の予算・WASM/GPU/CPU コピー計測、OPFS 確認結果と Safari の診断を保存する。マージ、公開、実機試験、通常チャット統合は第5工程承認待ち。
+
+## 第5工程 A · 最終統合準備
+
+第5工程Aのみ承認済み。統合候補は `integration/phase-five`。main の統合前基点は `1baf0a69ba28f337a8aff289ec1be6e3ee463654`。候補の実装は `afb2f872effbc71eb576103ec289fcef452ec5eb`、試験追加とクリーンな親子ビルド ID は `b4f9aa9cc9b218fc570efa8d98336761aa7ce9de`。第5工程B（main 反映・公開）とC・Dの実行は別途承認待ち。
+
+### PRの統合判断
+
+| PR | GitHub上のベース | 最新先端 | 統合判断 |
+| --- | --- | --- | --- |
+| #14 | main | `26e6075` | 分岐。中断した診断の保存、コピー、生成完了時のチェックポイントを現行の診断に移植。 |
+| #15 | main | `71b58f7` | #20の祖先。Queue Drain、期限・失敗処理を維持。 |
+| #16 | main | `fa6a4f8` | 別SHA。CPU転送の実装は #18 の `2ce42d0` と計測の追補に含まれる。 |
+| #17 | `fix/gpu-queue-drain` | `88aa107` | #20の祖先。操作中の監視、タイムアウト、異常終了時の処理を維持。 |
+| #18 | `fix/iframe-inference-monitoring` | `b951508` | #20の祖先。Tensor、CPU転送、GPU計測と予算ガードを維持。 |
+| #19 | `fix/stage-memory-optimization` | `8e85af4` | #20の祖先。任意の子C、Head分離、部分常駐、JSPI／Asyncifyを維持。 |
+| #20 | `feat/stage-topology-retention` | `0a3aae0` | 承認時の報告と GitHub の先端が完全一致。初期化と独立Tokenizer診断を維持。 |
+
+7件とも Open／Draft、各ベースに対して GitHub は `MERGEABLE`。各 PR の `statusCheckRollup` は空で、PR先端の CI 合格・失敗・未完了は登録されていない。成果物ワークフローは対象ブランチ以外で手動起動、公開は main の手動起動を要求する。main と候補の `git merge-tree --write-tree` は競合なしで候補と同じツリーを生成した。
+
+承認後は候補を main 向けの統合 PR 1件として作り、レビューした先端と main 基点を再照合して、祖先を保持する merge commit で統合する。統合前後でツリーが一致することを確認し、新しい main SHA から親子成果物を一度ビルドする。main が進んだ場合は新しい差分と競合を監査し、統合候補を再検証する。#15→#17→#18→#19→#20 はこの履歴に含まれ、#16 は機能が重複する。既存PRの操作をまとめて行う工程は設けない。
+
+### #14から統合した修正
+
+- `iframeJournal.ts` は既存キーを維持し、後続診断が開始される時点で、前の実行が中断中または失敗なら別のキーへ直前の1件を保存する。以前は同じキーへの上書きで失敗の手掛かりが失われた。書き込み失敗は既存の診断保存失敗と同様に処理する。
+- `IframeDiagnostics.tsx` はコピー結果に現在と直前の中断を含め、実4Bのトークン完了時に番号、ID、コンテキスト、間隔を同期保存する。次の重い工程で終了しても完了済み範囲を再確認できる。GPU／常駐／CPU転送の既存項目を維持。診断の保存先は小さな localStorage メタデータで、モデルファイルは OPFS のまま。類似のブラウザー処理では保存容量とプライバシーに配慮し、件数・項目を制限できる場合に適用できる。
+- #14 の500 ms固定待機は、正確な Drain／終了順序のある現行処理への追加効果が未確認で、1トークン当たり複数回の遅延が加わるため保留。実機ログで解放後の残留が再現した場合に、待機の位置、キャンセル、安全性、待機あり／なしの効果を比較する。
+
+### 親子 Pages と復元の準備
+
+- 親は Actions 配備、子A・子Bは既存の branch-based Pages（APIでは `legacy`）で、直近の子ビルドは両方 `0f92bc7ced88b087f592d532a55a425cb1202abe`。対象リポジトリ3件の API 上の操作権限を確認した。親 Pages 環境には `main` と旧試験ブランチのブランチポリシーがあり、現行公開ワークフローのビルドは `main` に限定。ワークフローの権限はビルド側が `contents: read` と `actions: read`、配備側が `pages: write` と `id-token: write`。実際の Actions リポジトリ権限一覧と Actions 変数値の読み取りは HTTP 403。Cloud の公開URLへの HTTP 接続も CONNECT 403 で、現在の HTML／JS／WASM は未照合。 [親](https://axsisaxsis0807.github.io/AxForge/) · [子A](https://axforge-prep.github.io/axforge-stage/iframe-stage.html) · [子B](https://axforge-runtime.github.io/axforge-stage/iframe-stage.html)
+- 公開前のブロッカー。最後の親配備 `51013777238` とその前の `51011947352` には Actions API で成果物が0件。現行ワークフローは配備済み親の `github-pages` アーカイブの取得、公開 build JSON と一致、旧ハッシュ付き資産の引継ぎが必須。候補生成 `51013077989` の親子アーティファクト名は取得できたが、配布先へのダウンロードは Cloud で403。以前の親候補だけでは、その後に引き継いだ旧資産も含む配備済み親の完全なコピーを保証できない。Bでは公開中の識別子と旧ハッシュ付き資産を照合できる保存済みアーカイブを確保し、必要なら復元済みアーカイブを検証して取り込める公開手順をレビューする。これを完了してから子の公開更新を始める。 [最後の親配備](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013777238) · [親子の旧候補](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013077989)
+- 子Cは親・子A・子Bと異なる **管理権限のある GitHub Pages 所有者** とリポジトリが必要。承認後に公開先の Pages を有効化し、別オリジン・HTTPS と親の許可設定を確認して、親リポジトリの `AXFORGE_IFRAME_STAGE_C_URL` に実在する `iframe-stage.html` を登録する。親子は同一 Actions 実行の成果物を使い、子の入口と build ID／protocol／revision／グラフ、JS／WASM を確認してから親を更新する。Pages が `_headers` を配信するとは仮定せず、アプリ側の exact origin・source・MessagePort 検証を維持する。子Cの公開先は未指定。既存の2子での試験は子Cなしの設定で進められる。
+- 経路 A／JSPI は固定リビジョン・ハッシュ・範囲を検証した親 OPFS の File を必要なステージに渡す。別オリジンから親 OPFS への直接アクセスや全モデルの複製は不要。経路 B の子 OPFS は一時領域として実行前に容量を評価し、対象工程の最大値を使う。子Cへの変更時はそのストレージ境界の空き容量を別に確認する。固定ファイル約2.63 GiBは既存の親オリジンに保持し、移行、削除、再取得は行っていない。端末上の再利用と容量は未測定。
+
+### 独立した10観点の監査
+
+1. **PRと欠落** — main と全PRの祖先・差分を比較。#16 の所有権検査、コピー・共有バッファのフォールバックとテストが入っている。#14 の差分で引き継いだ機能と保留を上記に明記。
+2. **精度と継続状態** — 同じ境界の Tensor の形状と型、次のステップに渡す状態、生成 ID の前段階照合を確認。固定 q4f16 のモデルファイルと版は固定。
+3. **予算** — 実4Bの1536 MiB／256 MiB、合算した1280 MiB、最大1常駐と予算不足時の逐次切替を確認。測定された実効メモリと端末の物理メモリは別項目。
+4. **寿命** — CPU転送可能性の判定と Tensor 即時解放、保持時の要求ID、失敗時のセッションと Worker 解放を照合。保持を Stage 3 と Head に広げる差分はない。
+5. **GPU と WASM** — ORTに明示したデバイス、Tensor→セッション→Queue Drain→Device→Worker、Drainの期限と元エラー保護、既定キャッシュと計測を照合。JSPIの厳格経路とAsyncifyの互換経路を維持。
+6. **OPFS** — `storage.ts` と固定キャッシュキーは main との差分なし。親の File 供給と子の一時領域を分け、改変ファイルの拒否とキャッシュ回復時の原本保護を検査。
+7. **通信・公開** — Stage 3 の子Aフォールバック、子C、Head の実行先、子の不一致拒否、親子成果物 ID、旧資産引継ぎの前提を確認。模擬4サイトと本番URLの結果は別扱い。
+8. **停止と異常** — 操作中の遅延 heartbeat、古い応答、期限、停止と再接続、GPU Device Lost、診断メタデータの再読み込みを点検。強制終了した端末の物理解放は未確認。
+9. **Tokenizer** — SDK Tensor／配列経路、独立版の読み取り専用比較、制御 ID、テンプレート、生成停止条件の確認経路を照合。本番Tokenizerの置換条件は実モデル互換性の確認。
+10. **チャットと既存機能** — 既存チャット UI・履歴は差分なし。モデル初期化の GPUDevice 明示設定を既存UI・自動診断の小型モデルで検証。段階推論のチャット接続は後工程。
+
+### 統合回帰の結果
+
+- `npm run typecheck`、クリーンな親子の `npm run build`、`tools/iframe/check-artifacts.mjs` 合格。親子とも protocol 3、固定 revision `bb072268d0912bdc5cf4f41c8c6f53a03fd68624`。初回のローカル親子ビルドは同一 SHA を指定せず識別子の差を検知した。共通の `GITHUB_SHA` を指定し、クリーンな出力先で再検査した。
+- Node は `three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` の6件合格。中断前トークン記録の保持、同じ実行の更新、ストレージ書き込み失敗も検証した。
+- Chromium の `iframe-inference.cjs` の同一／別サイトが合格。操作中 heartbeat の遅延・古い応答、期限切れ、停止、Worker 起動例外、再接続を検査し、リロード後に直近の失敗と以前の中断を export できた。`stage-worker.cjs` は両ランタイム、Head の分離と一致、セッション解放、キャッシュ欠落／不正グラフの拒否に合格。`three-stage.cjs` は破損 JSPI から独立した Asyncify で回復し、Worker の版不一致とキャンセルも確認した。初回の Asyncify 再試行はテスト待機30秒を超えたため、同じ成功条件のまま最大120秒に調整して再検査した。
+- `tokenizer-comparison.cjs` は合成15ケース一致と同サイズの改変拒否に合格。`cache-recovery.cjs` と `cache-recovery-ui.cjs` は既存キャッシュ保護、範囲再開、容量不足、切断後の回復に合格。初回の Node 一括実行ではブラウザー前提の `cache-recovery.cjs` を実行環境なしで呼び出したため、開発サーバーと Chromium で再実行。初期ビルド先に残っていた旧 Worker に起因する Tokenizer／Worker の再試験も、クリーンな成果物で合格した。
+- `cpu-output-transfer-browser.cjs` は成功した設定で2ステップの出力バイト列が旧 Worker と一致し、候補の各64 Bパケットを追加コピー0 Bで転送。`inference-initialization.cjs`（`TEST_SOFTWARE_WEBGPU=1 TEST_GPU_LOAD_ONLY=1`）はモードごとの管理対象 GPUDevice とセッション解放に合格。
+
+小型 A〜D の比較では、2ステップの出力が `[8,11,14,17]`／`[11,17,23,29]`、継続状態が `[2,3,4,5]`／`[3,5,7,9]` と一致した。同一サイトの経路 B／Asyncify（`TEST_RETENTION=1`）と、3つの子を別 HTTPS サイトに見立てた経路 A／JSPI（`TEST_RETENTION=1 TEST_FOUR_SITES=1`）の両方で検証した。下表は小型試験の論理計測。GPUとBindGroupは分割ステージ分、セッション／ロード／Worker は比較用一体型も含む。
+
+| 構成 | セッション／重みロード／Worker生成・終了 | GPU確保合計 | BindGroup生成 |
+| --- | --- | --- | --- |
+| A 2子・逐次 | 各8 | 1,944 B | 10 |
+| B 3子・逐次 | 各8 | 1,944 B | 10 |
+| C 2子・部分常駐 | 各7 | 1,620 B | 10 |
+| D 3子・部分常駐 | 各7 | 1,620 B | 10 |
+
+全構成の追加CPUコピーは0 B、観測WASMは各Workerで16 MiB。小型の実効枠を64 MiBから32 MiBに下げると逐次経路に切り替わり、保持中に停止するとWorker応答と全iframeの解放を確認できた。固定4Bにおける削減量・速度・物理メモリの推定には使わない。
+
+### 実機と再開位置
+
+iPhone 16e での固定4B生成、物理 RAM／GPU、最大安定トークン数は未検証。Bの承認後、main 統合、配備済み資産の確保、同一の親子成果物の公開と公開URLでの小型スモークが次の作業。Cで実OSとSafariの版を記録し、既存キャッシュのまま事前環境→接続→再利用→Output Headと予算→1トークン→1トークン10回→2→4（8の前提）→8→16の順に検証する。現行の入力上限128・生成上限16・総コンテキスト上限143を維持している。32／64の実機試行に先立ち、固定入力のコンテキストと全トークンの見積もり、診断ログ上限を再評価する。通常チャット経路は成功した実機経路の確認後にDで評価する。 [実機操作](docs/iphone-iframe-trial.md#iphone-16e-safari-の実機操作)

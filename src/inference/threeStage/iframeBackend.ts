@@ -2,21 +2,22 @@ import { checkRuntimeDiagnostic, type RuntimeDiagnostic } from './runtimeDiagnos
 import { cachedFile } from '../storage'
 import { plan } from './recipe'
 import { PipelineCache } from './pipelineCache'
-import { maxGraphBytes } from './realStage'
-import { lifecyclePolicy, type LifecycleProfile } from './lifecycle'
+import { graphSpec, maxGraphBytes } from './realStage'
+import { lifecyclePolicy, retentionAllowance, type LifecycleProfile } from './lifecycle'
 import type { PrefillSize } from './prefill'
 import { buildIdentity, checkBuildIdentity } from './buildIdentity'
-import { checkTrialPrefix, checkTrialStart, deploymentSites } from './trial'
-import { preflightModel } from './partitionLoad'
+import { checkTrialPrefix, checkTrialStart, deploymentSites, stageEndpoints } from './trial'
+import { modelEstimates, modelSequence, preflightModel, tensorBytes } from './partitionLoad'
 import type { TokenCount } from './protocol'
 import { generateDiagnostic, runFixture, verifyIframeCache, withDiagnosticLock } from './controller'
 import type { SplitGraph } from './outputHead'
-import { MemoryBudgetExceeded, MemoryBudget, modelBudgetBytes, modelReserveBytes } from './memoryBudget'
+import { bufferBytes, initialWasmBytes, memoryBytes, MemoryBudgetExceeded, MemoryBudget, modelBudgetBytes, modelReserveBytes } from './memoryBudget'
 import { checkedPackets, iframeVersion, isEnvelope, stageIds, stageUrl, type ReplyKind, type RequestKind, type StageId } from './iframeProtocol'
 import { runStagedJob, type StageCommand, type WeightReferences, type WeightRoute } from './stagedInference'
-import type { Backend, Reporter } from './protocol'
+import type { Backend, Reporter, Result } from './protocol'
 import type { Step } from './sequential'
 import type { Packets } from './tensors'
+import { checkStorageBufferCacheMode, type StorageBufferCacheMode } from './storageCache'
 
 type StageState = '接続中' | '初期化中' | '待機中' | '実行中' | '解放済み' | '異常終了・解放済み'
 export type StageStatus = {
@@ -38,6 +39,7 @@ type Pending = {
   reject: (error: Error) => void
 }
 const stopped = () => new DOMException('iframe を停止・解放しました。', 'AbortError')
+class StageDeadlineExceeded extends Error {}
 
 class IframeStage {
   private frame: HTMLIFrameElement | undefined
@@ -45,6 +47,8 @@ class IframeStage {
   private requestId = 0
   private pending = new Map<number, Pending>()
   private heartbeat: number | undefined
+  private heartbeatRequest: number | undefined
+  private heartbeatPaused = false
   private status: StageStatus
 
   private options: {
@@ -73,7 +77,12 @@ class IframeStage {
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`Stage ${this.options.stage} · ${kind} がタイムアウトしました。`))
+        const action = (fields as { action?: string } | undefined)?.action
+        const error = new StageDeadlineExceeded(`Stage ${this.options.stage} · ${action ?? kind} がタイムアウトしました。`)
+        reject(error)
+        if (kind !== 'ping') (report ?? this.options.report)('iframe 処理期限超過', {
+          stage: this.options.stage, context: this.origin, kind, action, runId, requestId: id, error: String(error),
+        })
       }, timeout ?? this.options.timeout)
       this.pending.set(id, {
         runId, expected, report,
@@ -177,18 +186,46 @@ class IframeStage {
   }
 
   private scheduleHeartbeat() {
-    if (!this.port) return
+    if (!this.port || this.heartbeatPaused || this.heartbeat !== undefined || this.heartbeatRequest !== undefined) return
     this.heartbeat = window.setTimeout(async () => {
+      this.heartbeat = undefined
+      const id = this.heartbeatRequest = this.requestId + 1
       const started = performance.now()
       try {
         await this.exchange('ping', 'pong', 0)
-        if (!this.port) return
+        if (!this.port || this.heartbeatRequest !== id) return
         this.update({ heartbeatMs: performance.now() - started })
-        this.scheduleHeartbeat()
       } catch (error) {
-        if (this.port) this.options.onFailure(this.options.stage, error)
+        if (this.port && this.heartbeatRequest === id) {
+          this.options.report('iframe 待機中のハートビート失敗', { stage: this.options.stage, context: this.origin, error: String(error) })
+          this.options.onFailure(this.options.stage, error)
+        }
+      } finally {
+        if (this.heartbeatRequest === id) {
+          this.heartbeatRequest = undefined
+          this.scheduleHeartbeat()
+        }
       }
     }, 3000)
+  }
+
+  pauseHeartbeat() {
+    this.heartbeatPaused = true
+    window.clearTimeout(this.heartbeat)
+    this.heartbeat = undefined
+    const id = this.heartbeatRequest
+    this.heartbeatRequest = undefined
+    if (id !== undefined) {
+      const ping = this.pending.get(id)
+      this.pending.delete(id)
+      ping?.reject(new DOMException('ステージ処理の開始により ping を取り消しました。', 'AbortError'))
+      this.options.report('iframe 処理開始に伴うハートビート延期', { stage: this.options.stage, context: this.origin, requestId: id })
+    }
+  }
+
+  resumeHeartbeat() {
+    this.heartbeatPaused = false
+    this.scheduleHeartbeat()
   }
 
   async run(step: Step, runId: number, packets: Packets, transfer: ArrayBuffer[]) {
@@ -202,12 +239,18 @@ class IframeStage {
   }
 
   async command(runId: number, fields: StageCommand, transfer: ArrayBuffer[], report: Reporter) {
-    const timed = fields.action === 'prepare' || fields.action === 'infer' || fields.action === 'certify-head'
+    const timed = fields.action === 'prepare' || fields.action === 'infer' || fields.action === 'resume' || fields.action === 'certify-head'
     const started = performance.now()
     if (timed || fields.action === 'begin') this.update({ state: '実行中' })
     try {
       return await this.exchange('real', 'real-result', runId, undefined, transfer, undefined, fields, report,
-        fields.action === 'infer' ? 30 * 60_000 : fields.action === 'cancel' ? 5000 : undefined)
+        fields.action === 'infer' || fields.action === 'resume' ? 30 * 60_000 :
+          fields.action === 'cancel' ? 5000 : fields.action === 'release-retained' ? 15_000 : undefined)
+    } catch (error) {
+      if (error instanceof StageDeadlineExceeded && ['probe', 'blob-probe', 'prepare', 'certify-head'].includes(fields.action)) {
+        this.options.onFailure(this.options.stage, error)
+      }
+      throw error
     } finally {
       if (this.port && (timed || fields.action === 'cancel')) {
         this.update({ state: '待機中', timing: '実行往復', milliseconds: performance.now() - started })
@@ -219,6 +262,8 @@ class IframeStage {
 
   dispose(reason: Error, error?: unknown) {
     window.clearTimeout(this.heartbeat)
+    this.heartbeat = undefined
+    this.heartbeatRequest = undefined
     for (const pending of this.pending.values()) pending.reject(reason)
     this.pending.clear()
     if (this.port) {
@@ -242,6 +287,12 @@ class IframeStage {
     }
     this.update(error === undefined ? { state: '解放済み' } : { state: '異常終了・解放済み', error: String(error) })
   }
+}
+
+// The stages can share a WebKit process, including stages hosted on the same child site.
+function pauseHeartbeats(clients: IframeStage[]) {
+  clients.forEach(client => client.pauseHeartbeat())
+  return () => clients.forEach(client => client.resumeHeartbeat())
 }
 
 export class CrossSiteIframeBackend {
@@ -270,10 +321,12 @@ export class CrossSiteIframeBackend {
   }
 
   async connect(values: string[], report: Reporter = () => {}) {
-    if (this.state !== 'idle') throw new Error('先に既存の接続を停止してください。')
-    if (values.length !== stageIds.length) throw new Error('3 ステージの URL を指定してください。')
-    const urls = values.map(stageUrl)
+    if (this.state !== 'idle' || this.stopping) throw new Error('先に既存の接続を停止してください。')
+    const urls = stageEndpoints(values).map(stageUrl)
     if (urls.some(url => url.origin === location.origin)) throw new Error('親画面と異なる origin を指定してください。')
+    if (urls[2].origin === urls[1].origin && urls[2].origin !== urls[0].origin) {
+      throw new Error('Stage 3 は子Aまたは子Bと異なる専用の子Cを指定してください。')
+    }
     const operation = this.operation = new AbortController()
     this.state = 'connecting'
     window.addEventListener('pagehide', this.pageHide, { once: true })
@@ -284,6 +337,7 @@ export class CrossSiteIframeBackend {
           if (this.stages === clients) this.release(stage, error)
         },
       }))
+    const resumeHeartbeats = pauseHeartbeats(clients)
     try {
       for (const [index, client] of clients.entries()) {
         operation.signal.throwIfAborted()
@@ -297,6 +351,7 @@ export class CrossSiteIframeBackend {
       operation.signal.throwIfAborted()
       this.state = 'ready'
     } finally {
+      resumeHeartbeats()
       if (this.operation === operation) this.operation = undefined
     }
   }
@@ -307,6 +362,7 @@ export class CrossSiteIframeBackend {
     const operation = this.operation = new AbortController()
     const runId = ++this.runId
     this.state = 'running'
+    const resumeHeartbeats = pauseHeartbeats(clients)
     try {
       return await runFixture('Asyncify', operation.signal, report, async (step, inputs, transfer) => {
         operation.signal.throwIfAborted()
@@ -320,6 +376,7 @@ export class CrossSiteIframeBackend {
         }
       })
     } finally {
+      resumeHeartbeats()
       if (this.operation === operation) {
         this.operation = undefined
         this.state = 'ready'
@@ -336,6 +393,7 @@ export class CrossSiteIframeBackend {
     this.wholePrefill = undefined
     const operation = this.operation = new AbortController()
     this.state = 'running'
+    const resumeHeartbeats = pauseHeartbeats(this.stages)
     try {
       return await withDiagnosticLock(false, async () => {
         const environments: Record<string, unknown>[] = []
@@ -365,6 +423,7 @@ export class CrossSiteIframeBackend {
         return environments
       })
     } finally {
+      resumeHeartbeats()
       if (this.operation === operation) {
         this.operation = undefined
         this.state = 'ready'
@@ -400,12 +459,13 @@ export class CrossSiteIframeBackend {
     }
   }
 
-  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize, profile: LifecycleProfile = 'Ultra Low Memory', requireCheckpoint?: () => void) {
+  async runStaged(report: Reporter, limit: number, runtime: Backend, prompt?: string, count: TokenCount = 1, route: WeightRoute = 'B', reserve = 0, sitesConfirmed = false, chunkSize?: PrefillSize, profile: LifecycleProfile = 'Ultra Low Memory', requireCheckpoint?: () => void, storageBufferCacheMode?: StorageBufferCacheMode, fixtureSteps: 1 | 2 = 1) {
     if (this.state !== 'ready' || this.stopping) throw new Error('3 ステージの接続を確認してください。')
+    checkStorageBufferCacheMode(storageBufferCacheMode, prompt !== undefined)
     const clients = this.stages
     if (new Set(clients.map(client => client.origin)).size < 2) throw new Error('グラフ準備と実行に異なるステージ origin を設定してください。')
-    const settings = JSON.stringify([route, runtime, limit, reserve])
     const policy = lifecyclePolicy(profile, route)
+    const settings = JSON.stringify([route, runtime, limit, reserve, storageBufferCacheMode, policy.maxRetainedStages])
     const baselineKey = JSON.stringify([settings, prompt, profile])
     const baseline = this.wholePrefill?.key === baselineKey ? this.wholePrefill.ids : undefined
     const trialKey = JSON.stringify([baselineKey, chunkSize])
@@ -440,15 +500,26 @@ export class CrossSiteIframeBackend {
       new MemoryBudget(Math.min(limit, modelBudgetBytes), reportBudget, Math.max(reserve, modelReserveBytes))
     let executionBudget = budget
     let pipeline: PipelineCache | undefined
+    let allowance = 0
+    let resident = false
+    let failed = false
     const operation = this.operation = new AbortController()
     this.state = 'running'
     this.staged = true
     this.activeRoute = route
-    report('iframe 実行経路', { route, runtime, profile, ...policy, completed: true })
+    const resumeHeartbeats = pauseHeartbeats(clients)
     const command = async (stage: number, id: number, fields: StageCommand, transfer: ArrayBuffer[] = []) => {
+      if (fields.action === 'cancel' && this.stopping && this.stages === clients) {
+        const failure = await this.stopping
+        if (failure !== undefined) throw failure
+        return {}
+      }
+      if (this.stages !== clients) throw operation.signal.reason ?? stopped()
       if (fields.action !== 'cancel') operation.signal.throwIfAborted()
       try {
-        return await clients[stage - 1].command(id, fields, transfer, report)
+        const reply = await clients[stage - 1].command(id, fields, transfer, report)
+        if (fields.action !== 'cancel') operation.signal.throwIfAborted()
+        return reply
       } catch (error) {
         if (fields.action === 'cancel' && this.stages === clients && !this.stopping) {
           this.release(stageIds[stage - 1], error)
@@ -458,9 +529,22 @@ export class CrossSiteIframeBackend {
       }
     }
     const references: WeightReferences | undefined = prompt !== undefined && policy.reuseWeightReferences ? { files: new Map() } : undefined
+    const closeResident = async () => {
+      if (!resident) return
+      resident = false
+      if (operation.signal.aborted) return
+      try {
+        await command(1, ++this.runId, { action: 'release-retained' })
+      } catch (error) {
+        if (this.stages === clients) this.release(1, error)
+        report('常駐解放失敗', { error: String(error) })
+        throw error
+      }
+    }
     const certifyHead = async (split?: SplitGraph[]) => {
       if (!split) throw new Error('Output Head の分離検証が未完了です。')
       const retained = split.reduce((bytes, value) => bytes + value.graph.byteLength, 0)
+      report('Stage 3・Output Head 実行先', { stage: 3, context: clients[2].origin, outputHeadTarget: 4, completed: true })
       await executionBudget.phase('実行側 Output Head 構造照合', clients[2].origin, retained + 8 * maxGraphBytes, async () => {
         const file = await cachedFile(plan.revision, plan.source_graph)
         if (!file || file.size <= 0 || file.size > maxGraphBytes) throw new Error('固定デコーダーグラフがありません。')
@@ -471,18 +555,66 @@ export class CrossSiteIframeBackend {
     }
     const dispatch = async (job: Parameters<typeof runStagedJob>[0], transfer: ArrayBuffer[], retained: number) => {
       const retainGraph = job.kind === 'decoder' || (job.kind === 'embedding' && profile === 'Performance')
+      const target = job.kind === 'embedding' ? 0 : job.kind === 'fixture' ? -job.stage : job.stage
+      const retainTarget = allowance > 0 && (target === 0 || target === -1)
       try {
-        return await runStagedJob(job, transfer, retained, ++this.runId, command, clients.map(client => client.origin),
-          executionBudget, operation.signal, report, route, references, retainGraph ? pipeline : undefined)
+        let result: Result
+        if (retainTarget && resident) {
+          const spec = graphSpec(target)
+          const sequence = target === 0 ? modelSequence(target, job.inputs) : 1
+          const hostBytes = retained + 2 * bufferBytes(Object.values(job.inputs).map(packet => packet.buffer)) +
+            2 * tensorBytes(spec.outputs, sequence, sequence)
+          if (budget.available(hostBytes + allowance) < 0) {
+            await closeResident()
+            allowance = 0
+            report('常駐解除・逐次解放へ切り替え', { reason: '次の入力と常駐予算の合計', completed: true })
+            return dispatch(job, transfer, retained)
+          }
+          const reply = await budget.phase('常駐セッション推論', clients[0].origin, hostBytes + allowance,
+            () => command(1, ++this.runId, { action: 'resume', target, packets: job.inputs,
+              governor: { limit: budget.limit, reserve: budget.reserve, hostBytes } }, transfer), 1)
+          result = { packets: checkedPackets(reply.packets, spec.outputs), retained: reply.retained === true,
+            gpuCounts: reply.gpuCounts as Result['gpuCounts'] }
+        } else {
+          const activeBudget = resident ? new MemoryBudget(budget.limit, reportBudget, budget.reserve + allowance) : executionBudget
+          result = await runStagedJob({ ...job, storageBufferCacheMode }, transfer, retained, ++this.runId, command, clients.map(client => client.origin),
+            activeBudget, operation.signal, report, route, references, retainGraph ? pipeline : undefined, retainTarget ? allowance : undefined)
+        }
+        if (retainTarget) {
+          resident = result.retained === true
+          if (!resident) {
+            allowance = 0
+            report('常駐解除・逐次解放へ切り替え', { reason: '常駐メモリを確認できないか予約量を超過', completed: true })
+          }
+        }
+        return result
       } catch (error) {
+        if (!retainTarget && resident && error instanceof MemoryBudgetExceeded && !operation.signal.aborted) {
+          try { await closeResident() } catch { throw error }
+          if (operation.signal.aborted) throw error
+          allowance = 0
+          report('常駐解除・逐次解放へ切り替え', { reason: '新規ステージの合算予算不足', completed: true })
+          return dispatch(job, transfer, retained)
+        }
         if (pipeline && !operation.signal.aborted) this.failedReuseSettings = settings
         throw error
       }
     }
     try {
+      const childOrigins = new Set(clients.map(client => client.origin)).size
+      report('iframe 実行経路', { route, runtime, profile, ...policy, childOrigins,
+        configuration: childOrigins === 3 ? policy.maxRetainedStages ? 'D' : 'B' : policy.maxRetainedStages ? 'C' : 'A',
+        storageBufferCacheMode: storageBufferCacheMode ?? 'default', completed: true })
       if (prompt === undefined) {
+        if (policy.maxRetainedStages && fixtureSteps > 1) {
+          const candidate = 24 * 1024 * 1024
+          allowance = retentionAllowance(budget.available(0), candidate, candidate) ? candidate : 0
+          report('小型常駐予算評価', { reservedBytes: allowance, reason: allowance ? 'Stage 1 のみ' : '逐次解放へ切り替え', completed: true })
+        }
+        const fixtureBudget = allowance ? new MemoryBudget(budget.limit, reportBudget, budget.reserve + allowance) : budget
         const result = await runFixture(runtime, operation.signal, report, (step, inputs, transfer, retained) =>
-            dispatch({ kind: 'fixture', stage: step.stage, inputs, backend: runtime }, transfer, retained).then(result => result.packets!), budget)
+            dispatch({ kind: 'fixture', stage: step.stage, inputs, backend: runtime }, transfer, retained).then(result => result.packets!), fixtureBudget, undefined, fixtureSteps)
+        await closeResident()
         this.smallCheck = settings
         return result
       }
@@ -505,9 +637,18 @@ export class CrossSiteIframeBackend {
           }
           if (capacity) report('Pipeline Cache 保留', { profile, reason: this.failedReuseSettings === settings ? '前回の実行失敗' : '予算不足' })
           preflightModel(budget, inputTokens, requested, runtime, size, split, embeddingLoad)
+          if (policy.maxRetainedStages && requested > 1 && embeddingLoad) {
+            const estimates = [...modelEstimates(inputTokens, requested, runtime, size, split, embeddingLoad)]
+            const largestOtherStage = Math.max(...estimates.filter(estimate => estimate.target !== 0).map(estimate => memoryBytes(estimate.memory)))
+            const minimumResidentBytes = embeddingLoad.logicalBytes + initialWasmBytes
+            allowance = retentionAllowance(budget.available(0), largestOtherStage, minimumResidentBytes)
+            report('実4B 常駐予算評価', { maxRetainedStages: allowance ? 1 : 0, target: 0, largestOtherStage, minimumResidentBytes,
+              reservedBytes: allowance, reason: allowance ? '埋め込みのみ' : '合算予算不足・逐次解放', completed: true })
+          }
           return certifyHead(split)
         },
         run: dispatch,
+        finish: closeResident,
       }, budget, comparison, chunkSize)
       checkTrialPrefix(result.ids, prefix)
       if (chunkSize === undefined && (!baseline || result.ids.length > baseline.length)) {
@@ -521,15 +662,25 @@ export class CrossSiteIframeBackend {
       this.initialPassed = true
       report('実4B段階のトークン照合完了', { completed: true, count, comparedTokens: Math.min(count, prefix?.length ?? 0) })
       return result
+    } catch (error) {
+      failed = true
+      throw error
     } finally {
-      pipeline?.clear()
-      references?.files.clear()
-      if (this.stopping) await this.stopping
-      this.staged = false
-      this.activeRoute = undefined
-      if (this.operation === operation) {
-        this.operation = undefined
-        this.state = 'ready'
+      try {
+        await closeResident()
+      } catch (error) {
+        if (!failed) throw error
+      } finally {
+        pipeline?.clear()
+        references?.files.clear()
+        if (this.stages === clients && this.stopping) await this.stopping
+        resumeHeartbeats()
+        if (this.operation === operation) {
+          this.staged = false
+          this.activeRoute = undefined
+          this.operation = undefined
+          this.state = 'ready'
+        }
       }
     }
   }
@@ -539,16 +690,17 @@ export class CrossSiteIframeBackend {
     if (!this.staged) { this.release(); return Promise.resolve() }
     this.operation?.abort(stopped())
     const route = this.activeRoute
-    this.stopping = Promise.allSettled(this.stages.map(async (client, index) => {
+    const clients = this.stages
+    this.stopping = Promise.allSettled(clients.map(async (client, index) => {
       const started = performance.now()
-      await client.command(++this.runId, { action: 'cancel' }, [], report ?? (() => {}))
+      const reply = await client.command(++this.runId, { action: 'cancel' }, [], report ?? (() => {}))
       report?.('ステージ停止・解放要求の応答確認', { route, stage: index + 1, context: client.origin,
-        milliseconds: performance.now() - started, completed: true })
+        retainedWorkerPresent: reply.retainedWorkerPresent === true, milliseconds: performance.now() - started, completed: true })
     })).then(results => {
       const failed = results.findIndex(result => result.status === 'rejected')
       const failure = results[failed]
       const error = failure?.status === 'rejected' ? failure.reason : undefined
-      this.release(stageIds[failed], error)
+      if (this.stages === clients) this.release(stageIds[failed], error)
       return error
     }).finally(() => { this.stopping = undefined })
     return this.stopping
@@ -566,6 +718,8 @@ export class CrossSiteIframeBackend {
     const reason = error instanceof Error ? error : stopped()
     this.operation?.abort(reason)
     this.operation = undefined
+    this.staged = false
+    this.activeRoute = undefined
     const clients = this.stages
     this.stages = []
     this.state = 'idle'

@@ -1,15 +1,17 @@
 import { lifecycleProfiles, type LifecycleProfile } from './lifecycle'
+import { checkStorageBufferCacheMode, storageBufferCacheModes, type StorageBufferCacheMode } from './storageCache'
 import MemoryDiagnostics from './MemoryDiagnostics'
 import { useEffect, useRef, useState } from 'react'
 import { buildId } from '../protocol'
 import { CrossSiteIframeBackend, type StageStatus } from './iframeBackend'
-import { deploymentSites, fixedTrialPrompt } from './trial'
+import { deploymentSites, fixedTrialPrompt, stageEndpoints } from './trial'
 import { stageIds } from './iframeProtocol'
-import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
+import { readIframeCheckpoint, readInterruptedIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
 import type { WeightRoute } from './stagedInference'
-import type { Backend, JournalEvent, TokenCount } from './protocol'
+import { diagnosticTokenCounts, type Backend, type JournalEvent, type TokenCount } from './protocol'
 
 const settingsKey = 'axforge-iframe-settings-v1'
+const gpuTokenLogLimit = Math.max(...diagnosticTokenCounts)
 function savedSettings(): Record<string, unknown> {
   try { const value = JSON.parse(localStorage.getItem(settingsKey) ?? '{}'); return value && typeof value === 'object' ? value : {} } catch { return {} }
 }
@@ -25,7 +27,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const [urls, setUrls] = useState(() => {
     const first = import.meta.env.VITE_IFRAME_STAGE_A_URL
     const second = import.meta.env.VITE_IFRAME_STAGE_B_URL
-    if (first && second) return [first, second, first]
+    if (first && second) return [first, second, import.meta.env.VITE_IFRAME_STAGE_C_URL ?? '']
     return stageIds.map(stage => (import.meta.env['VITE_IFRAME_STAGE_' + stage + '_URL'] as string | undefined) ?? '')
   })
   const [stages, setStages] = useState<StageStatus[]>([])
@@ -39,6 +41,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const [route, setRoute] = useState<WeightRoute>(() => savedSettings().route === 'B' ? 'B' : 'A')
   const [runtime, setRuntime] = useState<Backend>(() => savedSettings().runtime === 'Asyncify' ? 'Asyncify' : 'JSPI')
   const [profile, setProfile] = useState<LifecycleProfile>('Ultra Low Memory')
+  const [fixtureSteps, setFixtureSteps] = useState<1 | 2>(1)
+  const [storageBufferCacheMode, setStorageBufferCacheMode] = useState<StorageBufferCacheMode>()
   const [chunkedPrefill, setChunkedPrefill] = useState(false)
   const [prompt, setPrompt] = useState(fixedTrialPrompt)
   const [sitesConfirmed, setSitesConfirmed] = useState(false)
@@ -51,6 +55,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const [previous] = useState(readIframeCheckpoint)
   const [persistence, setPersistence] = useState(true)
   const checkpoint = useRef<IframeCheckpoint | undefined>(undefined)
+  const [savedInterrupted] = useState(readInterruptedIframeCheckpoint)
   const saveTimer = useRef<number | undefined>(undefined)
   const [lastCompleted, setLastCompleted] = useState('未実行')
   const [error, setError] = useState('')
@@ -131,17 +136,31 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       return [...events.slice(-299), entry]
     })
     const active = checkpoint.current
+    if (active?.operation === 'supply' && /(?:小型トークン開始|小型トークン照合完了|iframe 実行経路|小型常駐予算評価|セッション作成完了|セッション解放完了|外部重み参照準備完了|Worker 生成|Worker 終了要求完了|CPU 出力回収完了|WebGPU ステージ計測|常駐ステージ計測|ORT 使用終了)$/.test(phase)) {
+      active.fixtureObservations = [...(active.fixtureObservations ?? []).slice(-139), entry]
+    }
     if (active && (completed || phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.includes('エラー') || phase === '失敗' || phase.startsWith('メモリ予算') || phase.endsWith('解放処理結果') ||
         /(?:ORT 使用終了|ランタイム診断計測|Tokenizer ORT 構成計測|初期化失敗工程)$/.test(phase))) {
       // Persist bounded metadata only. Detailed runtime events stay in the current session.
       const keys = ['stage', 'context', 'route', 'offset', 'length', 'completed', 'milliseconds', 'readBytes', 'transferBytes', 'managedBytes', 'budgetBytes', 'reserveBytes', 'remainingBytes', 'releasedCount', 'failureCount', 'failedPhase', 'parentVisibility', 'childVisibility', 'childMilliseconds', 'frameWidth', 'frameHeight', 'observedGPUBytesAtDestroy', 'observedWasmBytesAtDestroy', 'error', 'status', 'physicalRelease', 'observedWasmBytes',
         'moduleLoads', 'wasmInstantiationAttemptsObserved', 'wasmInstancesObserved', 'smallProbeSessionCreates',
         'fixtureSessionCreates', 'modelSessionCreates', 'moduleLoadMilliseconds', 'wasmInstantiationMillisecondsObserved',
-        'workersCreated', 'workersTerminated']
+        'workersCreated', 'workersTerminated', 'count', 'bytes', 'copyCount', 'copiedBytes', 'avoidedCopyBytes', 'directOutputs', 'transferMode',
+        'storageBufferCacheMode', 'token', 'measuredStages', 'bindGroupsCreated', 'commandEncodersCreated', 'commandBuffersFinished',
+        'queueSubmissions', 'bufferBytesCreated', 'bufferBytesDestroyed', 'observedBytesAfterRun', 'observedBytesBeforeSessionRelease', 'peakBytesWithoutObservedDestroy',
+        'bytesWithoutObservedDestroy', 'cumulativeBindGroupsCreated', 'cumulativeBufferBytesCreated', 'cumulativeBufferBytesDestroyed',
+        'inferenceMilliseconds', 'sessionsCreated', 'sessionsReleased', 'backend', 'configuration', 'childOrigins',
+        'id', 'contextTokens', 'stateBytes', 'stateTensors', 'logitsBytes', 'workerId', 'target', 'intervalMilliseconds',
+        'residentBytes', 'wasmBytes', 'gpuBytes', 'retainedCpuTensorBytes', 'reservedBytes', 'retained', 'maxRetainedStages', 'reason']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
-      active.checkpoints = [...active.checkpoints.slice(-31), { ...entry, values: detail }]
-      if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算')) flush()
+      const checkpointEntry = { ...entry, values: detail }
+      active.checkpoints = [...active.checkpoints.slice(-31), checkpointEntry]
+      if (phase === 'WebGPU トークン計測') {
+        active.gpuTokens = [...(active.gpuTokens ?? []).slice(1 - gpuTokenLogLimit), checkpointEntry]
+        flush()
+      }
+      if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算') || phase === '実 4B トークン計算完了') flush()
       else if (saveTimer.current === undefined) saveTimer.current = window.setTimeout(flush, 1000)
     }
   }
@@ -168,7 +187,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
 
   async function start(kind: 'prepare-device' | 'connect' | 'run' | 'environment' | 'supply' | 'cache' | TokenCount) {
     if (operation.current) return
-    const record: IframeCheckpoint = { build: buildId, operation: String(kind), started: Date.now(), outcome: 'running', checkpoints: [] }
+    const record: IframeCheckpoint = { build: buildId, operation: String(kind), started: Date.now(), outcome: 'running', checkpoints: [],
+      storageBufferCacheMode: storageBufferCacheMode ?? 'default' }
     if (typeof kind === 'number' && !saveIframeCheckpoint(record)) {
       setPersistence(false)
       setPhase('安全条件による保留')
@@ -224,7 +244,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
           report('実機準備・小型推論 開始')
           requireCheckpoint()
           const usedRuntime = route === 'A' ? 'JSPI' : runtime
-          const result = await backend.runStaged(report, budgetBytes, usedRuntime, undefined, 1, route, reserveBytes)
+          const result = await backend.runStaged(report, budgetBytes, usedRuntime, undefined, 1, route, reserveBytes,
+            false, undefined, 'Ultra Low Memory', undefined, storageBufferCacheMode, fixtureSteps)
           if (stopping.current) throw new Error('実機準備を停止しました。')
           setOutput(result)
           setSmallPass(true)
@@ -248,7 +269,8 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         setPhase('小型比較合格')
       } else {
         const result = await backend.runStaged(report, budgetBytes, route === 'A' ? 'JSPI' : runtime,
-          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined, profile, typeof kind === 'number' ? requireCheckpoint : undefined)
+          kind === 'supply' ? undefined : prompt, kind === 'supply' ? 1 : kind, route, reserveBytes, sitesConfirmed, chunkedPrefill ? 64 : undefined, profile,
+          typeof kind === 'number' ? requireCheckpoint : undefined, storageBufferCacheMode, fixtureSteps)
         setOutput(result)
         if (kind === 'supply') setSmallPass(true)
         else { setPassed(kind); setFirstTrial(true) }
@@ -296,7 +318,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   }
 
   async function copy() {
-    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, reserveBytes, timings: timings.current, ram: '未計測', processIsolation: '未確認', lastCompleted, log }, null, 2)
+    const text = JSON.stringify({ previous, checkpoint: checkpoint.current ?? readIframeCheckpoint(), interrupted: readInterruptedIframeCheckpoint(), build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, reserveBytes, timings: timings.current, ram: '未計測', processIsolation: '未確認', lastCompleted, log }, null, 2)
     try {
       await navigator.clipboard.writeText(text)
       setCopyStatus('iframe 診断ログをコピーしました。')
@@ -309,9 +331,9 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   useEffect(() => {
     if (!presetRequest || handledPreset.current === presetRequest || disabled || busy || live || !headBudgetPassed) return
     handledPreset.current = presetRequest
-    setUrls(['https://axforge-prep.github.io/axforge-stage/iframe-stage.html', 'https://axforge-runtime.github.io/axforge-stage/iframe-stage.html', 'https://axforge-prep.github.io/axforge-stage/iframe-stage.html'])
+    setUrls(['https://axforge-prep.github.io/axforge-stage/iframe-stage.html', 'https://axforge-runtime.github.io/axforge-stage/iframe-stage.html', ''])
     setBudgetMiB('1536'); setReserveMiB('256'); setRoute('A'); setRuntime('JSPI')
-    setProfile('Ultra Low Memory'); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
+    setProfile('Ultra Low Memory'); setFixtureSteps(1); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
     setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
     setPendingPreset(true)
   }, [presetRequest, disabled, busy, live, headBudgetPassed])
@@ -326,8 +348,10 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const availability = (supported: boolean) => environments.length === 0
     ? (phase === '実行環境確認中' ? '検証中' : '未検証') : supported ? '利用可能' : '利用不可'
   const siteStatus = connected ? deploymentSites(new URL(location.href), stages.map(stage => new URL(stage.origin))) : 'unknown'
+  const missingStageUrl = stageEndpoints(urls).some(url => !url)
   const sitesReady = siteStatus === 'distinct' || (siteStatus === 'unknown' && sitesConfirmed)
-  const canGenerate = headBudgetPassed && sitesReady && routeReady && connected && smallPass && cachePass && confirmed && budgetSet && !!prompt.trim() && !disabled && !busy
+  const canGenerate = headBudgetPassed && sitesReady && routeReady && connected && smallPass && cachePass && confirmed && budgetSet &&
+    !!prompt.trim() && storageBufferCacheMode !== 'disabled' && !disabled && !busy
   return <section className="grid gap-2" aria-label="別サイト iframe 診断">
     <p>各ステージの iframe URL を設定し、小型モデルで出力を比較します。ブラウザーのプロセス分離や物理 RAM の解放時刻はこの診断では計測できません。</p>
     {stageIds.map(stage => {
@@ -335,6 +359,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       return <div key={stage} className="grid gap-1">
         <label className="grid gap-1">Stage {stage} URL
           <input type="url" value={urls[stage - 1]} disabled={disabled || busy || live}
+            placeholder={stage === 3 ? '子C（空欄は Stage 1 と同じ子A）' : undefined}
             onChange={event => setUrls(current => current.map((value, index) => index === stage - 1 ? event.target.value : value))} />
         </label>
         <p className="break-all">Stage {stage} · {status?.state ?? '未接続'} · {status?.origin ?? 'origin 未確定'}
@@ -347,18 +372,18 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
     })}
     <div className="diagnostic-actions">
       <button disabled={disabled || busy || live} onClick={() => {
-        setUrls(["https://axforge-prep.github.io/axforge-stage/iframe-stage.html", "https://axforge-runtime.github.io/axforge-stage/iframe-stage.html", "https://axforge-prep.github.io/axforge-stage/iframe-stage.html"])
+        setUrls(["https://axforge-prep.github.io/axforge-stage/iframe-stage.html", "https://axforge-runtime.github.io/axforge-stage/iframe-stage.html", ""])
         setBudgetMiB("1536"); setReserveMiB("256"); setRoute("A"); setRuntime("JSPI")
-        setProfile("Ultra Low Memory"); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
+        setProfile("Ultra Low Memory"); setFixtureSteps(1); setStorageBufferCacheMode(undefined); setChunkedPrefill(false); setPrompt(fixedTrialPrompt)
         setConfirmed(false); setSmallPass(false); setCachePass(false); setPassed(0); setFirstTrial(false)
       }}>iPhone 16e 安定動作優先プリセットを適用</button>
-      <button disabled={disabled || busy || live || !budgetSet || urls.some(url => !url.trim())}
+      <button disabled={disabled || busy || live || !budgetSet || missingStageUrl}
         onClick={() => void start('prepare-device')}>実機検証の事前準備をまとめて実行</button>
-      <button disabled={disabled || busy || live || urls.some(url => !url.trim())} onClick={() => void start('connect')}>9. 3 ステージ接続・再接続</button>
+      <button disabled={disabled || busy || live || missingStageUrl} onClick={() => void start('connect')}>9. 3 ステージ接続・再接続</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('environment')}>9a. iframe 実行環境を確認</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('run')}>10. iframe 小型三分割テスト</button>
       <button disabled={!live && !busy} onClick={stop}>11. iframe 停止・解放</button>
-      <button disabled={!log.length && !previous} onClick={() => void copy()}>12. iframe 診断ログをコピー</button>
+      <button disabled={!log.length && !previous && !savedInterrupted} onClick={() => void copy()}>12. iframe 診断ログをコピー</button>
     </div>
     <label>13. 管理対象メモリ予算 (MiB)
       <input type="number" min="0.001" step="any" value={budgetMiB} disabled={busy || disabled}
@@ -383,16 +408,35 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         <option>Asyncify</option><option>JSPI</option>
       </select>
     </label>
+    <label>WebGPU ストレージバッファのキャッシュ方式
+      <select value={storageBufferCacheMode ?? ''} disabled={busy || disabled} onChange={event => {
+        setStorageBufferCacheMode(checkStorageBufferCacheMode(event.target.value || undefined))
+        setSmallPass(false); setCachePass(false); setPassed(0); setConfirmed(false)
+      }}>
+        <option value="">ORT 既定</option>
+        {storageBufferCacheModes.map(mode => <option key={mode} value={mode}>{mode === 'disabled' ? 'disabled（小型診断のみ）' : mode}</option>)}
+      </select>
+    </label>
     <p>実 RAM は未計測です。予算は管理対象バッファと既知の処理量の見積もりに適用します。経路 A は JSPI で必要範囲を読み込みます。経路 B は一時 OPFS に書き込み、終了時に削除します。</p>
     <label>
       <input type="checkbox" checked={chunkedPrefill} disabled={busy || disabled || !firstTrial}
         onChange={event => { setChunkedPrefill(event.target.checked); setPassed(0) }} /> 実験用の64トークン分割 prefill
     </label>
     <label>実験用のリソース再利用
-      <select value={profile} disabled={busy || disabled || !firstTrial} onChange={event => {
-        setProfile(event.target.value as LifecycleProfile); setPassed(0)
+      <select value={profile} disabled={busy || disabled} onChange={event => {
+        const next = event.target.value as LifecycleProfile
+        if (next === 'Retained Stages' || profile === 'Retained Stages') {
+          setSmallPass(false); setCachePass(false); setConfirmed(false)
+        }
+        if (next === 'Retained Stages') setFixtureSteps(2)
+        setProfile(next); setPassed(0)
       }}>
-        {lifecycleProfiles.map(value => <option key={value}>{value}</option>)}
+        {lifecycleProfiles.map(value => <option key={value} disabled={!firstTrial && (value === 'Balanced' || value === 'Performance')}>{value}</option>)}
+      </select>
+    </label>
+    <label>小型試験のステップ数
+      <select value={fixtureSteps} disabled={busy || disabled} onChange={event => setFixtureSteps(event.target.value === '2' ? 2 : 1)}>
+        <option value="1">1</option><option value="2">2</option>
       </select>
     </label>
     <label>実4B の入力

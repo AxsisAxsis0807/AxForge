@@ -10,8 +10,8 @@ import { checkDiagnosticContext, inferenceWindows, type PrefillSize } from './pr
 import type { SplitGraph } from './outputHead'
 import { plan } from './recipe'
 import { sequential, halfToNumber, type StageRun } from './sequential'
-import { getPacket, type Backend, type Job, type Reporter, type Result } from './protocol'
-import { int64, transferList, validatePacket, zero, type Packets } from './tensors'
+import { getPacket, type Backend, type Job, type Reporter, type Result, type StageGpuCounts } from './protocol'
+import { float32, int64, transferList, validatePacket, zero, type Packets } from './tensors'
 
 export async function withDiagnosticLock<T>(real: boolean, task: () => Promise<T>) {
   if (!navigator.locks) throw new Error('Web Locks に対応していません。')
@@ -25,7 +25,7 @@ export async function withDiagnosticLock<T>(real: boolean, task: () => Promise<T
     : task())
 }
 
-export async function runFixture(backend: Backend, signal: AbortSignal, report: Reporter, runStage?: StageRun, budget?: MemoryBudget, onDiagnostic?: (value: RuntimeDiagnostic) => void) {
+export async function runFixture(backend: Backend, signal: AbortSignal, report: Reporter, runStage?: StageRun, budget?: MemoryBudget, onDiagnostic?: (value: RuntimeDiagnostic) => void, steps: 1 | 2 = 1) {
   return withDiagnosticLock(false, async () => {
     const run = workerRunner(signal, report)
     const runSmall = (graph: string, inputs: Packets, transfer: ArrayBuffer[], retained: number, label: string) => {
@@ -37,15 +37,27 @@ export async function runFixture(backend: Backend, signal: AbortSignal, report: 
         governor: budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: estimate.hostBytes } }, transfer, label)
       return budget ? budget.phase('小型 Worker', label, estimate.parts, task) : task()
     }
-    const inputs = fixtureInputs()
-    const reference = (await runSmall(fixture.full, inputs, transferList(inputs), 0, '小型・分割前')).packets!
-    const referenceBytes = bufferBytes(transferList(reference))
-    const output = await sequential(fixture.stages, fixtureInputs(), async (step, feeds, transfer, retained) => {
-      if (runStage) return runStage(step, feeds, transfer, retained + referenceBytes)
-      const stage = fixture.stages.find(s => s.stage === step.stage)!
-      return (await runSmall(stage.graph, feeds, transfer, retained + referenceBytes, '小型 Stage ' + step.stage)).packets!
-    })
-    const values = compareFixture(reference, output, report)
+    let state: Float32Array | undefined
+    let values: number[] = []
+    for (let token = 1; token <= steps; token++) {
+      signal.throwIfAborted()
+      if (steps > 1) report('小型トークン開始', { token })
+      const makeInputs = () => ({ ...fixtureInputs(), ...(state ? { state: float32([...state], [4]) } : {}) })
+      const inputs = makeInputs()
+      const reference = (await runSmall(fixture.full, inputs, transferList(inputs), state?.byteLength ?? 0, '小型・分割前')).packets!
+      const referenceBytes = bufferBytes(transferList(reference)) + (state?.byteLength ?? 0)
+      const output = await sequential(fixture.stages, makeInputs(), async (step, feeds, transfer, retained) => {
+        if (runStage) return runStage(step, feeds, transfer, retained + referenceBytes)
+        const stage = fixture.stages.find(s => s.stage === step.stage)!
+        return (await runSmall(stage.graph, feeds, transfer, retained + referenceBytes, '小型 Stage ' + step.stage)).packets!
+      })
+      const compared = compareFixture(reference, output, report, token === 1)
+      if (token === 1) values = compared
+      if (steps > 1) {
+        state = new Float32Array(output.s1.buffer)
+        report('小型トークン照合完了', { completed: true, token, output: compared, state: [...state] })
+      }
+    }
     if (onDiagnostic) {
       const { runtimeDiagnostic } = await run({ kind: 'runtime-probe', backend }, [], '小型ランタイム診断')
       checkRuntimeDiagnostic(runtimeDiagnostic, backend, location.origin)
@@ -115,10 +127,12 @@ export async function diagnoseTokenizer(signal: AbortSignal, report: Reporter) {
     if (!candidate?.length || candidate.length !== reference?.length) throw new Error('Tokenizer 比較結果が不足しています。')
     return candidate.map((entry, index) => {
       const old = reference[index]
-      const equal = entry.formatted === old.formatted && entry.decoded === old.decoded && entry.accepted === old.accepted &&
-        entry.ids.length === old.ids.length && entry.ids.every((id, i) => id === old.ids[i])
+      const { encodeMs: _candidateEncode, decodeMs: _candidateDecode, ...candidateOutput } = entry
+      const { encodeMs: _referenceEncode, decodeMs: _referenceDecode, ...referenceOutput } = old
+      const equal = JSON.stringify(candidateOutput) === JSON.stringify(referenceOutput)
       if (!equal) throw new Error(`Tokenizer 互換性不一致: ケース ${index + 1}`)
-      return { case: index + 1, tokens: entry.ids.length, accepted: entry.accepted,
+      return { case: index + 1, tokens: entry.ids.length, accepted: entry.accepted, streamPrefixes: entry.streamPrefixes.length,
+        eosVerified: entry.stops !== undefined,
         referenceEncodeMs: old.encodeMs, referenceDecodeMs: old.decodeMs,
         candidateEncodeMs: entry.encodeMs, candidateDecodeMs: entry.decodeMs }
     })
@@ -160,6 +174,7 @@ function nextState(outputs: Packets, total: number) {
 type ModelJob = Extract<Job, { kind: 'embedding' | 'decoder' }>
 export type ModelExecution = {
   run: (job: ModelJob, transfer: ArrayBuffer[], retainedBytes: number) => Promise<Result>
+  finish?: () => Promise<void>
   preflight: (inputTokens: number, count: TokenCount, chunkSize?: PrefillSize, split?: SplitGraph[], embeddingLoad?: Result['embeddingLoad']) => void | Promise<void>
 }
 
@@ -221,6 +236,7 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
       }
       report(phase, values)
     }, runModel, expectedPrefix, chunkSize, checked.split)
+    await execution?.finish?.()
     const decoded = await run({ kind: 'decode', ids: generated, governor }, [], 'デコード')
     return { ids: generated, text: decoded.text ?? '', milliseconds: performance.now() - started }
   })
@@ -240,6 +256,17 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
   const started = performance.now()
   let firstTokenAt = started
   let previousTokenAt = started
+  const gpuCounts: StageGpuCounts = { bindGroupsCreated: 0, commandEncodersCreated: 0, commandBuffersFinished: 0,
+    queueSubmissions: 0, bufferBytesCreated: 0, bufferBytesDestroyed: 0, sessionsCreated: 0, sessionsReleased: 0 }
+  const gpuKeys = Object.keys(gpuCounts) as (keyof StageGpuCounts)[]
+  let previousGpuCounts = { ...gpuCounts }
+  let measuredStages = 0
+  function accumulateGpu(result: Result) {
+    const counts = result.gpuCounts
+    if (!counts || !gpuKeys.every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0)) return
+    for (const key of gpuKeys) gpuCounts[key] += counts[key]
+    measuredStages++
+  }
   for (const window of inferenceWindows(initialIds.length, count, chunkSize)) {
     signal.throwIfAborted()
     const { past, sequence: length, total, token } = window
@@ -249,6 +276,7 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     const label = window.prefill && chunkSize ? `Prefill ${past}–${total}` : `Token ${token}`
     const input = { input_ids: int64(ids.map(BigInt), [1, length]) }
     const result = await runModel({ kind: 'embedding', inputs: input, backend }, transferList(input), `${label} · 埋め込み`, bufferBytes(transferList(state.packets)))
+    accumulateGpu(result)
     signal.throwIfAborted()
     checkedModelTensors(result.packets!, graphSpec(0).outputs, length, total, true)
     const positions = Array.from({ length: 3 * length }, (_, i) => BigInt(past + i % length))
@@ -266,6 +294,7 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
       const result = await runModel({ kind: 'decoder', stage: part.stage, inputs, backend, discardFinalState: final,
         contextTokens: past + length, sequenceTokens: length, split: split?.find(value => value.part.stage === part.stage) },
         transfer, `${label} · ${part.stage === 4 ? 'Output Head' : 'Stage ' + part.stage}`, retainedBytes)
+      accumulateGpu(result)
       const outputs = part.outputs.filter(spec => !final || !spec.name.startsWith('present'))
       checkedModelTensors(result.packets!, outputs, length, total, true)
       report('推論境界 Tensor 照合完了', { completed: true, token: step + 1, stage: part.stage,
@@ -301,6 +330,14 @@ export async function generateTokens(initialIds: number[], count: TokenCount, ba
     })
     generated.push(id)
     const generatedAt = performance.now()
+    if (measuredStages) {
+      const delta = Object.fromEntries(gpuKeys.map(key => [key, gpuCounts[key] - previousGpuCounts[key]]))
+      report('WebGPU トークン計測', { completed: true, token, measuredStages, ...delta, milliseconds: generatedAt - previousTokenAt,
+        cumulativeBindGroupsCreated: gpuCounts.bindGroupsCreated, cumulativeBufferBytesCreated: gpuCounts.bufferBytesCreated,
+        cumulativeBufferBytesDestroyed: gpuCounts.bufferBytesDestroyed, physicalRelease: '未確認' })
+      previousGpuCounts = { ...gpuCounts }
+      measuredStages = 0
+    }
     if (step === 0) firstTokenAt = generatedAt
     report('実 4B トークン計算完了', { completed: true, token: step + 1, id, contextTokens: total, milliseconds: generatedAt - started, intervalMilliseconds: generatedAt - previousTokenAt })
     previousTokenAt = generatedAt

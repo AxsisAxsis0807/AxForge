@@ -23,12 +23,45 @@ registerHooks({
   },
 })
 
+async function checkInterruptedCheckpoint() {
+  const { readIframeCheckpoint, readInterruptedIframeCheckpoint, saveIframeCheckpoint } =
+    await import('../src/inference/threeStage/iframeJournal.ts')
+  const entries = new Map()
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+  } })
+  try {
+    const previous = { build: 'old', operation: '2', started: 1, outcome: 'running', checkpoints: [
+      { phase: '実 4B トークン計算完了', values: { token: 1, id: 8, contextTokens: 14 } },
+    ] }
+    const next = { build: 'new', operation: 'connect', started: 2, outcome: 'running', checkpoints: [] }
+    assert.equal(saveIframeCheckpoint(previous), true)
+    assert.equal(saveIframeCheckpoint(previous), true)
+    assert.equal(readInterruptedIframeCheckpoint(), undefined)
+    assert.equal(saveIframeCheckpoint(next), true)
+    assert.deepEqual(readIframeCheckpoint(), next)
+    assert.deepEqual(readInterruptedIframeCheckpoint(), previous)
+    assert.equal(saveIframeCheckpoint({ ...next, outcome: 'passed' }), true)
+    assert.equal(saveIframeCheckpoint({ ...next, started: 3 }), true)
+    assert.deepEqual(readInterruptedIframeCheckpoint(), previous)
+    globalThis.localStorage.setItem = () => { throw new Error('quota') }
+    assert.equal(saveIframeCheckpoint({ ...next, started: 4 }), false)
+    assert.equal(readIframeCheckpoint().started, 3)
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original)
+    else delete globalThis.localStorage
+  }
+}
+
 async function main() {
+  await checkInterruptedCheckpoint()
   const { MemoryBudget, bufferBytes, streamWeights } = await import('../src/inference/threeStage/memoryBudget.ts')
   const { packedPosition, weightPlan } = await import('../src/inference/threeStage/weightRanges.ts')
   const { default: fixture } = await import('../src/inference/threeStage/fixture.json')
   const { graphIntegrity, checkedModelTensors } = await import('../src/inference/threeStage/integrity.ts')
-  const { checkTrialPrefix, checkTrialStart, deploymentSites, fixedTrialPrompt } = await import('../src/inference/threeStage/trial.ts')
+  const { checkTrialPrefix, checkTrialStart, deploymentSites, fixedTrialPrompt, stageEndpoints } = await import('../src/inference/threeStage/trial.ts')
   const full = Buffer.from(fixture.full, 'base64')
   const outputNames = fixture.stages.flatMap(stage => stage.outputs.filter(spec => spec.original_output).map(spec => spec.name))
   const inspect = graphIntegrity(full, fixture.stages, outputNames)
@@ -63,6 +96,20 @@ async function main() {
   assert.equal(deploymentSites(parent, ['https://a.github.io/', 'https://b.github.io/'].map(url => new URL(url))), 'distinct')
   assert.equal(deploymentSites(parent, [new URL('https://owner.github.io/other'), new URL('https://b.github.io/')]), 'same')
   assert.equal(deploymentSites(parent, [new URL('https://a.example.org'), new URL('https://b.example.org')]), 'unknown')
+  assert.deepEqual(stageEndpoints(['a', 'b', '  ']), ['a', 'b', 'a'])
+  assert.deepEqual(stageEndpoints(['a', 'b', 'c']), ['a', 'b', 'c'])
+  assert.equal(deploymentSites(parent, ['a', 'b', 'c'].map(name => new URL('https://' + name + '.github.io'))), 'distinct')
+  assert.equal(deploymentSites(parent, ['https://localhost:8', 'https://b.github.io', 'https://localhost:9'].map(url => new URL(url))), 'same')
+  const { lifecyclePolicy, retentionAllowance } = await import('../src/inference/threeStage/lifecycle.ts')
+  const MiB = 1024 * 1024
+  for (const profile of ['Ultra Low Memory', 'Balanced', 'Performance']) {
+    assert.equal(lifecyclePolicy(profile, 'A').maxRetainedStages, 0)
+    assert.equal(lifecyclePolicy(profile, 'B').releaseWorkerAfterStage, true)
+  }
+  assert.equal(lifecyclePolicy('Retained Stages', 'A').maxRetainedStages, 1)
+  assert.equal(retentionAllowance(1280 * MiB, 900 * MiB, 384290816), 380 * MiB)
+  assert.equal(retentionAllowance(1280 * MiB, 970 * MiB, 384290816), 0)
+  assert.equal(retentionAllowance(1280 * MiB, 774609408, 774609408), 0)
   console.log('PASS: graph operations/initializers/boundaries, corrupt node rejection, symbolic shape, sites and staged token prerequisites')
   const { PipelineCache, pipelineKey } = await import('../src/inference/threeStage/pipelineCache.ts')
   const pipeline = new PipelineCache(4)
@@ -202,9 +249,13 @@ async function main() {
       initialIds.slice(window.past, window.total)), initialIds)
     const calls = []
     const timings = []
+    const gpuTokens = []
+    const gpuCounts = { bindGroupsCreated: 2, commandEncodersCreated: 1, commandBuffersFinished: 1, queueSubmissions: 1,
+      bufferBytesCreated: 128, bufferBytesDestroyed: 128, sessionsCreated: 1, sessionsReleased: 1 }
     let pass = -1
     const result = await generateTokens(initialIds, count, 'Asyncify', new AbortController().signal, (phase, values) => {
       if (phase === '連続生成速度') timings.push(values)
+      if (phase === 'WebGPU トークン計測') gpuTokens.push(values)
     }, async (job, transfers) => {
       if (job.kind === 'embedding') {
         pass++
@@ -212,7 +263,7 @@ async function main() {
         const sequence = input.dims[1]
         calls.push(['embedding', Array.from(view(input), Number)])
         structuredClone(null, { transfer: transfers })
-        return { packets: { inputs_embeds: zero({ name: 'inputs_embeds', elem_type: 1, shape: [1, sequence, 2560] }, [1, sequence, 2560]) } }
+        return { gpuCounts, packets: { inputs_embeds: zero({ name: 'inputs_embeds', elem_type: 1, shape: [1, sequence, 2560] }, [1, sequence, 2560]) } }
       }
       const window = windows[pass]
       const continued = window.past > 0
@@ -244,10 +295,23 @@ async function main() {
         if (spec.name === 'logits') new Uint16Array(packet.buffer)[job.contextTokens % 100 + 5] = 0x3c00
         packets[spec.name] = packet
       }
-      return { packets }
+      return { packets, gpuCounts }
     }, undefined, size)
     const expected = windows.filter(window => window.emitsToken).map(window => window.total % 100 + 5)
     assert.deepEqual(result.generated, expected)
+    assert.equal(gpuTokens.length, count)
+    let cumulativeStages = 0
+    gpuTokens.forEach((entry, index) => {
+      const stages = windows.filter(window => window.token === index + 1).length * 4
+      cumulativeStages += stages
+      assert.equal(entry.token, index + 1)
+      assert.equal(entry.sessionsCreated, stages)
+      assert.equal(entry.sessionsReleased, stages)
+      assert.equal(entry.bindGroupsCreated, stages * 2)
+      assert.equal(entry.cumulativeBindGroupsCreated, cumulativeStages * 2)
+      assert.equal(entry.cumulativeBufferBytesCreated, cumulativeStages * 128)
+      assert.equal(entry.cumulativeBufferBytesDestroyed, cumulativeStages * 128)
+    })
     if (initialIds === longInput) {
       reference ??= result.generated
       assert.deepEqual(result.generated, reference)
@@ -273,6 +337,41 @@ async function main() {
       return {}
     }), { name: 'AbortError' })
   assert.equal(startedJobs, 1, 'a cancelled embedding must not start a decoder')
+  const { retainedWorker } = await import('../src/inference/threeStage/workerRunner.ts')
+  const { buildIdentity } = await import('../src/inference/threeStage/buildIdentity.ts')
+  const browserGlobals = { Worker: globalThis.Worker, window: globalThis.window }
+  let instance
+  let terminations = 0
+  globalThis.window = globalThis
+  globalThis.Worker = class {
+    constructor() {
+      instance = this
+      queueMicrotask(() => this.onmessage({ data: { identity: buildIdentity } }))
+    }
+    postMessage(data) {
+      if (data.job) {
+        this.firstId = data.id
+        queueMicrotask(() => this.onmessage({ data: { id: data.id, result: { retained: true } } }))
+      }
+    }
+    terminate() { terminations++ }
+  }
+  try {
+    const worker = retainedWorker(new AbortController().signal, () => {}, 'mock retained Worker')
+    await worker.start({ kind: 'fixture' }, 24 * MiB, [])
+    const next = { inputs: {}, governor: { limit: 64 * MiB, reserve: 0, hostBytes: 0 } }
+    const active = worker.run(next, [])
+    await assert.rejects(worker.run(next, []), /処理中/)
+    instance.onmessage({ data: { id: instance.firstId, result: { retained: true } } })
+    assert.equal(terminations, 0)
+    instance.onmessage({ data: { id: instance.firstId, error: 'WebGPU Device Lost during idle teardown' } })
+    await assert.rejects(active, /WebGPU Device Lost/)
+    await assert.rejects(worker.close(), /WebGPU Device Lost/)
+    assert.equal(terminations, 1)
+  } finally {
+    Object.assign(globalThis, browserGlobals)
+  }
+  console.log('PASS: retained Worker rejects parallel runs, ignores stale successes and propagates terminal GPU loss')
   console.log('PASS: mocked 2/4/8/16 token paths preserve KV and linear state, extend positions, prune final state and measure continuation')
   console.log('PASS: ONNX range validation, packed range boundaries, preflight and exclusion, chunk shrink, ACK backpressure, detach and cancellation')
 }

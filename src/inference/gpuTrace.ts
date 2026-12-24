@@ -15,7 +15,10 @@ export function observeGpu(device: GPUDevice, trace: InitializationTrace, policy
   const stats: NonNullable<InitializationSnapshot['gpu']> = {
     createRequests: 0, maxRequestedBytes: 0, maxStagingBytes: 0, buffersWithoutObservedDestroy: 0,
     bytesWithoutObservedDestroy: 0, peakBytesWithoutObservedDestroy: 0, submittedStagingCopyBytes: 0, queueWriteBytes: 0,
+    buffersCreated: 0, buffersDestroyed: 0, bufferBytesCreated: 0, bufferBytesDestroyed: 0,
+    bindGroupsCreated: 0, commandEncodersCreated: 0, commandBuffersFinished: 0, queueSubmissions: 0,
   }
+  trace.sampleGpu(stats)
 
   function hook<T extends object, K extends keyof T>(object: T, key: K, replacement: (original: T[K]) => T[K], restore = true) {
     const own = Object.getOwnPropertyDescriptor(object, key)
@@ -58,6 +61,8 @@ export function observeGpu(device: GPUDevice, trace: InitializationTrace, policy
       throw error
     }
     end({ returnedSize: buffer.size })
+    stats.buffersCreated++
+    stats.bufferBytesCreated += size
     countDelta(size, 1)
     if (isStaging) {
       staging.add(buffer)
@@ -72,14 +77,24 @@ export function observeGpu(device: GPUDevice, trace: InitializationTrace, policy
       destroy.call(this)
       if (active && !destroyed) {
         destroyed = true
+        stats.buffersDestroyed++
+        stats.bufferBytesDestroyed += size
         countDelta(-size, -1)
         trace.mark('gpu-release', 'api', { bytes: size })
       }
     }, false)
     return buffer
   })
+  hook(device, 'createBindGroup', (original) => function (this: GPUDevice, descriptor) {
+    const group = original.call(this, descriptor)
+    stats.bindGroupsCreated++
+    trace.sampleGpu(stats)
+    return group
+  })
   hook(device, 'createCommandEncoder', (original) => function (this: GPUDevice, descriptor) {
     const encoder = original.call(this, descriptor)
+    stats.commandEncodersCreated++
+    trace.sampleGpu(stats)
     let encodedBytes = 0
     hook(encoder, 'copyBufferToBuffer', (copy) => function (this: GPUCommandEncoder, ...args: unknown[]) {
       Reflect.apply(copy, this, args)
@@ -91,7 +106,11 @@ export function observeGpu(device: GPUDevice, trace: InitializationTrace, policy
     } as GPUCommandEncoder['copyBufferToBuffer'], false)
     hook(encoder, 'finish', (finish) => function (this: GPUCommandEncoder, descriptor) {
       const commands = finish.call(this, descriptor)
-      if (active && encodedBytes) submitted.set(commands, encodedBytes)
+      if (active) {
+        if (encodedBytes) submitted.set(commands, encodedBytes)
+        stats.commandBuffersFinished++
+        trace.sampleGpu(stats)
+      }
       return commands
     }, false)
     return encoder
@@ -101,11 +120,12 @@ export function observeGpu(device: GPUDevice, trace: InitializationTrace, policy
     let bytes = 0
     if (Array.isArray(commands)) for (const command of commands) bytes += submitted.get(command) ?? 0
     original.call(this, commands)
+    stats.queueSubmissions++
     if (bytes) {
       stats.submittedStagingCopyBytes += bytes
       trace.mark('gpu-submit', 'api', { bytes })
-      trace.sampleGpu(stats)
     }
+    trace.sampleGpu(stats)
   })
   hook(device.queue, 'writeBuffer', (original) => function (this: GPUQueue, buffer, offset, data, dataOffset = 0, size) {
     const view = ArrayBuffer.isView(data) ? data as ArrayBufferView & { BYTES_PER_ELEMENT?: number } : undefined
