@@ -1463,7 +1463,9 @@ Browser Worker の開始から合成入力 ID の受信までの単発観測は�
 ### 回帰検査
 
 - 型検査、親子の本番ビルド、`tools/iframe/check-artifacts.mjs`、`three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` が合格。合成 Tokenizer の本番成果物テストでは15ケースが一致し、同サイズの破損ファイルを拒否した。
-- Chromium の `iframe-inference.cjs` で同一・別サイトの通信、ハートビート、停止、異常終了と再接続、OPFS 保護を確認。同一サイトの A〜D で、2ステップの出力と継続状態は一致。逐次のセッション／重みロード／Worker生成・終了は各8回、部分常駐では各7回。観測された WASM は Worker 当たり16 MiB、CPU 出力追加コピーは0 B。先行実行では D の表示待機上限を超えたため、回帰テストの待機上限とエラー表示を調整した。
+- Chromium の `iframe-inference.cjs` で同一・別サイトの通信、ハートビート、停止、異常終了と再接続、OPFS 保護を確認。同一サイトの A〜D で、2ステップの出力と継続状態は一致。逐次のセッション／重みロード／Worker生成・終了は各8回、部分常駐では各7回。観測された WASM は Worker 当たり16 MiB、CPU 出力追加コピーは0 B。予算不足で逐次解放に切り替わり、停止時に保持 Worker の応答と全 iframe の解放を確認した。先行実行では D の表示待機上限を超えたため、回帰テストの待機上限とエラー表示を調整した。
+
+- Chromium／SwiftShader の `TEST_SOFTWARE_WEBGPU=1 TEST_GPU_LOAD_ONLY=1 node tests/inference-initialization.cjs` が合格。既存UIの4モードで小型モデルを読み込み、解放した。自動診断の5モードでは各64トークンを生成し、読み込み当たり Adapter と GPUDevice の取得が各1回、ORT へ管理対象 GPUDevice が渡ること、セッション解放とロック終了を確認した。
 
 ### 第5工程への引き継ぎ
 
