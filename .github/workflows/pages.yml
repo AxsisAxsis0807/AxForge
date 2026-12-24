@@ -5,6 +5,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      rollback_mode:
+        type: choice
+        options: ["off", preflight, restore]
+        default: "off"
       deploy_trial:
         description: Deploy the draft trial after both child Pages pass checks
         type: boolean
@@ -25,7 +29,7 @@ jobs:
   build:
     if: >-
       github.ref == 'refs/heads/main' ||
-      (github.event_name == 'workflow_dispatch' && inputs.deploy_trial &&
+      (github.event_name == 'workflow_dispatch' && inputs.deploy_trial && inputs.rollback_mode == 'off' &&
        github.ref == 'refs/heads/feat/cross-site-iframe-inference')
     runs-on: ubuntu-latest
     permissions:
@@ -109,3 +113,48 @@ jobs:
           npm install --no-save --package-lock=false playwright
           npx playwright install --with-deps chromium
           node tests/iframe-pages-smoke.cjs
+
+  rollback-preflight:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/cross-site-iframe-inference' && inputs.rollback_mode != 'off'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: archive
+          run-id: 51553712090
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: axforge-parent-pages
+          path: parent
+          run-id: 51568804907
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: axforge-iframe-stage
+          path: child
+          run-id: 51568804907
+          github-token: ${{ github.token }}
+      - run: python3 tools/iframe/recovery/check-rollback.py
+      - uses: actions/upload-pages-artifact@v4
+        if: inputs.rollback_mode == 'restore'
+        with:
+          path: restored
+  rollback-deploy:
+    if: inputs.rollback_mode == 'restore'
+    needs: rollback-preflight
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/deploy-pages@v4
