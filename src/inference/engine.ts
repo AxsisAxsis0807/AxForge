@@ -131,10 +131,11 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
   const tokenizer = await loadTokenizer(revision)
   const webgpu = env.backends.onnx.webgpu
   stage('adapter')
-  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
+  const requestAdapter = async () => navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
+  const adapter = await (trace ? trace.measure('gpu-adapter', requestAdapter) : requestAdapter())
   if (!webgpu || !adapter?.features.has('shader-f16')) throw new Error('shader-f16 のアダプターを取得できません。')
   stage('device')
-  const gpuDevice = await adapter.requestDevice({
+  const requestDevice = () => adapter.requestDevice({
     requiredFeatures: ['shader-f16'],
     requiredLimits: {
       maxBufferSize: adapter.limits.maxBufferSize,
@@ -142,6 +143,7 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
       maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
     },
   })
+  const gpuDevice = await (trace ? trace.measure('gpu-device', requestDevice) : requestDevice())
   webgpu.device = gpuDevice
   void gpuDevice.lost.then((info) => {
     if (info.reason !== 'destroyed') {
@@ -182,9 +184,12 @@ export async function loadModel(manifest: Manifest, mode: LoadMode, backend: Was
       const model = await AutoModelForCausalLM.from_pretrained(modelId, {
         ...options, config, dtype, device,
         ...(weights && { use_external_data_format: false }),
-        ...((weights || extra) && {
-          session_options: { externalData: weights?.externalData, extra },
-        }),
+        session_options: {
+          // The native EP reads the device from the per-session provider options.
+          executionProviders: [{ name: device, device: gpuDevice }],
+          ...(weights && { externalData: weights.externalData }),
+          ...(extra && { extra }),
+        },
       })
       return { tokenizer, model, gpuDevice }
     } finally {

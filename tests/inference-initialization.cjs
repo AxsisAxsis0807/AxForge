@@ -484,6 +484,9 @@ async function smallSessionsThroughAxForge(browser) {
       const trace = entry.samples.find((sample) => sample.values?.trace).values.trace
       assert.equal(trace.stages['session-create'].count, index === 3 ? 3 : 2)
       assert.equal(trace.stages['graph-read'].count, 2)
+      assert.equal(trace.stages['gpu-adapter'].count, 1)
+      assert.equal(trace.stages['gpu-device'].count, 1)
+      assert.equal(trace.stages['session-create'].lastFinish.fields.webGpuDeviceProvided, true)
       if ([1, 3, 4].includes(index)) assert.equal(trace.stages['tensor-range'].maxBytes, 8)
       else assert.equal(trace.stages['external-read'].count, 2)
       const generation = entry.samples.find((sample) => sample.stage === '生成の計測値').values

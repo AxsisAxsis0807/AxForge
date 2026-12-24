@@ -31,6 +31,8 @@ function observeRuntime(runtime: Runtime, paths: { wasm: string; mjs: string }, 
       return await trace.measure('session-create', () => Reflect.apply(original, factory, args), {
         ...(graph instanceof Uint8Array ? { graphInputBytes: graph.byteLength } : { graphInput: typeof graph }),
         externalFiles: options?.externalData?.length ?? 0,
+        webGpuDeviceProvided: options?.executionProviders?.some(provider =>
+          typeof provider !== 'string' && provider.name === 'webgpu' && 'device' in provider && !!provider.device) ?? false,
         graphOptimizationLevel: options?.graphOptimizationLevel ?? 'all (ORT default)',
         disabledOptimizers: options?.extra?.['optimization.disable_specified_optimizers']?.toString() ?? '',
       })
