@@ -1520,6 +1520,25 @@ Browser Worker の開始から合成入力 ID の受信までの単発観測は�
 9. **Tokenizer** — SDK Tensor／配列経路、独立版の読み取り専用比較、制御 ID、テンプレート、生成停止条件の確認経路を照合。本番Tokenizerの置換条件は実モデル互換性の確認。
 10. **チャットと既存機能** — 既存チャット UI・履歴は差分なし。モデル初期化の GPUDevice 明示設定を既存UI・自動診断の小型モデルで検証。段階推論のチャット接続は後工程。
 
+### 統合回帰の結果
+
+- `npm run typecheck`、クリーンな親子の `npm run build`、`tools/iframe/check-artifacts.mjs` 合格。親子とも protocol 3、固定 revision `bb072268d0912bdc5cf4f41c8c6f53a03fd68624`。初回のローカル親子ビルドは同一 SHA を指定せず識別子の差を検知した。共通の `GITHUB_SHA` を指定し、クリーンな出力先で再検査した。
+- Node は `three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` の6件合格。中断前トークン記録の保持、同じ実行の更新、ストレージ書き込み失敗も検証した。
+- Chromium の `iframe-inference.cjs` の同一／別サイトが合格。操作中 heartbeat の遅延・古い応答、期限切れ、停止、Worker 起動例外、再接続を検査し、リロード後に直近の失敗と以前の中断を export できた。`stage-worker.cjs` は両ランタイム、Head の分離と一致、セッション解放、キャッシュ欠落／不正グラフの拒否に合格。`three-stage.cjs` は破損 JSPI から独立した Asyncify で回復し、Worker の版不一致とキャンセルも確認した。初回の Asyncify 再試行はテスト待機30秒を超えたため、同じ成功条件のまま最大120秒に調整して再検査した。
+- `tokenizer-comparison.cjs` は合成15ケース一致と同サイズの改変拒否に合格。`cache-recovery.cjs` と `cache-recovery-ui.cjs` は既存キャッシュ保護、範囲再開、容量不足、切断後の回復に合格。初回の Node 一括実行ではブラウザー前提の `cache-recovery.cjs` を実行環境なしで呼び出したため、開発サーバーと Chromium で再実行。初期ビルド先に残っていた旧 Worker に起因する Tokenizer／Worker の再試験も、クリーンな成果物で合格した。
+- `cpu-output-transfer-browser.cjs` は成功した設定で2ステップの出力バイト列が旧 Worker と一致し、候補の各64 Bパケットを追加コピー0 Bで転送。`inference-initialization.cjs`（`TEST_SOFTWARE_WEBGPU=1 TEST_GPU_LOAD_ONLY=1`）はモードごとの管理対象 GPUDevice とセッション解放に合格。
+
+小型 A〜D の比較では、2ステップの出力が `[8,11,14,17]`／`[11,17,23,29]`、継続状態が `[2,3,4,5]`／`[3,5,7,9]` と一致した。同一サイトの経路 B／Asyncify（`TEST_RETENTION=1`）と、3つの子を別 HTTPS サイトに見立てた経路 A／JSPI（`TEST_RETENTION=1 TEST_FOUR_SITES=1`）の両方で検証した。下表は小型試験の論理計測。GPUとBindGroupは分割ステージ分、セッション／ロード／Worker は比較用一体型も含む。
+
+| 構成 | セッション／重みロード／Worker生成・終了 | GPU確保合計 | BindGroup生成 |
+| --- | --- | --- | --- |
+| A 2子・逐次 | 各8 | 1,944 B | 10 |
+| B 3子・逐次 | 各8 | 1,944 B | 10 |
+| C 2子・部分常駐 | 各7 | 1,620 B | 10 |
+| D 3子・部分常駐 | 各7 | 1,620 B | 10 |
+
+全構成の追加CPUコピーは0 B、観測WASMは各Workerで16 MiB。小型の実効枠を64 MiBから32 MiBに下げると逐次経路に切り替わり、保持中に停止するとWorker応答と全iframeの解放を確認できた。固定4Bにおける削減量・速度・物理メモリの推定には使わない。
+
 ### 実機と再開位置
 
 iPhone 16e での固定4B生成、物理 RAM／GPU、最大安定トークン数は未検証。Bの承認後、main 統合、配備済み資産の確保、同一の親子成果物の公開と公開URLでの小型スモークが次の作業。Cで実OSとSafariの版を記録し、既存キャッシュのまま事前環境→接続→再利用→Output Headと予算→1トークン→1トークン10回→2→4（8の前提）→8→16の順に検証する。現行の入力上限128・生成上限16・総コンテキスト上限143を維持している。32／64の実機試行に先立ち、固定入力のコンテキストと全トークンの見積もり、診断ログ上限を再評価する。通常チャット経路は成功した実機経路の確認後にDで評価する。 [実機操作](docs/iphone-iframe-trial.md#iphone-16e-safari-の実機操作)
