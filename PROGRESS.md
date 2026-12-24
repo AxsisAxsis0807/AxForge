@@ -1542,3 +1542,28 @@ Browser Worker の開始から合成入力 ID の受信までの単発観測は�
 ### 実機と再開位置
 
 iPhone 16e での固定4B生成、物理 RAM／GPU、最大安定トークン数は未検証。Bの承認後、main 統合、配備済み資産の確保、同一の親子成果物の公開と公開URLでの小型スモークが次の作業。Cで実OSとSafariの版を記録し、既存キャッシュのまま事前環境→接続→再利用→Output Headと予算→1トークン→1トークン10回→2→4（8の前提）→8→16の順に検証する。現行の入力上限128・生成上限16・総コンテキスト上限143を維持している。32／64の実機試行に先立ち、固定入力のコンテキストと全トークンの見積もり、診断ログ上限を再評価する。通常チャット経路は成功した実機経路の確認後にDで評価する。 [実機操作](docs/iphone-iframe-trial.md#iphone-16e-safari-の実機操作)
+
+## 第5工程 B · 最終統合と4サイト公開
+
+### B-1 · 復元と子Cの公開条件
+
+- 統合前 main は `1baf0a69ba28f337a8aff289ec1be6e3ee463654`。統合候補 `integration/phase-five` の先端は `f8b6a8645b3098744f5a9d958320f81e941fd4b8`、PR #20 は `0a3aae0ddce3b974566118d0917a9de2fe37afcc`。PR #15・#17〜#20、#16 の採用コミット `2ce42d0`、#14 の診断保存 `afb2f87` が祖先にある。main に対するマージ試算は候補と同じツリー。並行中の推論改善計画と500 ms固定待機は今回の差分に含めていない。
+- 親の直前配備ではソース `38869ca6d01bd7068466541b626e227ad037cf57`、通信プロトコル3。Actions 実行 `51013777238` と `51011947352` の配備アーカイブは0件。候補生成 `51013077989` には親候補 ZIP が残り、GitHub 記録の SHA-256 は `12f32a8d0bb272bd9309fdcdbd0a43b6c9bffd35996d565b2b70ad49120da904`。コネクタは取得できたが、Cloud 作業領域への転送は HTTP 403。候補ZIPが取れても、直前の親配備が追加した旧資産の全体はそのZIPから確定できない。 [直前の親配備](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013777238) · [旧候補生成](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51013077989)
+- 旧コミットの作業ツリーを分離し、同一のロックファイルと Node 24 で既知の2設定を再ビルドした。旧 Actions の2つのビルドログは各48資産で、親の許可オリジン設定による iframe JS が1件だけ異なっていた。各再ビルドのファイル名が対応するログと完全一致し、共通47資産は再ビルド間の SHA-256 も一致した。子Aの確定配備との共通17資産も SHA-256 が一致した。
+- Cloud の直接HTTPは CONNECT 403 のため、復元専用ブランチ `recovery/phase-five-pages` で公開中の親から取得した実バイトを照合した。対象は両ビルドの和集合49資産と公開入口・ビルド識別子。復元処理には配備権限を与えず、`actions/upload-pages-artifact` でアーカイブだけを保存した。最終復元ランは `51553712090`（ブランチ先端 `2512729`）。52ファイル（49資産、親とiframeのHTML、build JSON）の SHA-256 を照合し、`github-pages` アーティファクト `17754184801` を保存した。ZIP の SHA-256 は `3d1cb2c29caab70643a0f1bc7d939597a31f89aa30ed9ecff1a4aa45230e30b7`、期限は2027-01-23 09:17 UTC。新候補と同名の11資産も内容が一致。公開識別子の応答を固定したローカルの引き継ぎドライランで、49資産の全ハッシュと新しい親の入口・識別子・サイト設定が保持された。 [復元アーカイブ](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51553712090)
+- 公開再開時は、同一 main SHA の親子候補をビルドし、復元済みのラン ID を `previous_pages_run` に指定する。子サイトの旧入口と旧ハッシュ付き資産を削除せず、新しいバージョン用のディレクトリを別パスで先に配備すると親の切り替えまで旧接続を維持できる。公開親と同じ識別子からの旧資産引き継ぎを確認し、子A/Bの復元コミット `0f92bc7` を保持する。候補の子すべてと親を実URLで照合して小型スモークを実行する。
+- GitHub の管理可能な Pages の一覧を確認した。既存の親と同一所有者の別リポジトリは同一オリジンで、既存の子A・子Bにも別のカスタムドメイン設定はなかった。現行成果物照合の対象は別所有者の HTTPS `github.io`。ユーザーが管理する別の個人アカウントまたは Organization の下に Pages 用リポジトリを用意し、Settings → Pages でブランチのルートから HTTPS 配備を有効にする。管理者からリポジトリの配備権限と親の Actions 変数更新権限を付与し、実際の HTTPS の `iframe-stage.html` URL を確認して `AXFORGE_IFRAME_STAGE_C_URL` に設定する。子CのURLは未確定。
+- 経路 A／JSPI では既存親オリジンの固定 OPFS から必要な File と範囲を MessagePort で子へ渡すので、子Cに追加モデルダウンロードや恒久的なモデル複製は不要。B／Asyncify では子Cの一時 OPFS に Stage 3 または Output Head の範囲を配置し、連続同時保持ではなく大きい方の容量を検査する。対象の固定グラフは `onnx/decoder_model_merged_q4f16.onnx`。Stage 3 と Head の範囲は同グラフに対応する `onnx/decoder_model_merged_q4f16.onnx_data` と `onnx/decoder_model_merged_q4f16.onnx_data_1` を親が参照する。分離前の Stage 3 の論理外部参照量は883,930,112 B。子Cに実際に必要な一時書込量は固定グラフ分離後に手順14aで照合する。対象リビジョン `bb072268d0912bdc5cf4f41c8c6f53a03fd68624`。既存の2子方式と親キャッシュは維持し、移行・削除・再ダウンロードは実施していない。
+
+### B-2 · 統合PRと回帰
+
+[統合PR #21](https://github.com/AxsisAxsis0807/AxForge/pull/21)。候補のSHAで親・子の両方を再ビルドし、ローカルで照合した。main に必須チェックの追加設定はなく、候補 SHA で手動実行した GitHub Actions の親子ビルドと成果物照合は合格した。履歴を保持するマージコミット `1b936f968e6eef323c2a310a493bd8f15a5fdbb2` で main に反映済み。両親は当初 main と検証済み候補、マージ後のツリー `ff08cd8846dc375d4f590d316ac406898ef5df66` は候補と完全に一致。統合PRには本番復元専用ワークフローや推論コードの追加変更を含めていない。 [成果物CI](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51553007774)
+
+- `npm run typecheck`、親と子の `npm run build`、`check-artifacts.mjs`、Node のコア／予算／配備／Queue Drain／CPU転送を含む6スイートに合格。ブラウザーで親子の同一／別サイト、ハートビートの誤爆防止、停止・再接続、破損JSPIからのAsyncify再試行、Tensor解放とCPU出力の旧Workerとのバイト一致、TokenizerとOPFS復旧UIを再確認した。
+- 構成 A〜D で2ステップの出力 `[8,11,14,17]`／`[11,17,23,29]` と状態 `[2,3,4,5]`／`[3,5,7,9]` は一致した。経路 B／Asyncify と模擬別サイト A／JSPI の両方で、逐次のセッション／重みロード／Worker生成・終了は各8回、部分常駐は各7回、CPU追加コピーは0 B。予算不足時に逐次解放へ切り替わり、停止後に保持Workerと全iframeが解放された。公開環境とiPhoneの結果は未取得。
+
+### B-3 · 公開と iPhone の引き継ぎ
+
+親 `https://axsisaxsis0807.github.io/AxForge/`、子A `https://axforge-prep.github.io/axforge-stage/iframe-stage.html`、子B `https://axforge-runtime.github.io/axforge-stage/iframe-stage.html` は既存配備先。復元アーカイブは確保済み。4サイト公開の継続条件は子Cの公開先と配備権限。既存2子先行公開は別途承認待ち。現行の親 build ID `38869ca6d01bd7068466541b626e227ad037cf57` は復元ジョブで公開URLから確認済み。新しい本番 build ID、公開後の資産照合、公開小型スモークは未実施。
+
+公開確認後の実機操作は [iPhone 16e Safari 手順](docs/iphone-iframe-trial.md#iphone-16e-safari-の実機操作) を使用する。通常タブで同一の親URLを開き、既存のサイトデータを保持する。13を1536 MiB、13bを256 MiB、13aを経路 A／JSPI、リソース再利用を Ultra Low Memory とする。合成比較と公開スモークを確認してから、事前準備で接続・WebGPU／JSPI／OPFS・小型モデル・固定キャッシュ、Output Head と実効1280 MiB を確認し、すべて通過した場合は手順15で固定1トークンを実行する。最初は子C欄を空にした A から開始。B は子Cを設定、C は子C空欄で Retained Stages、D は子Cを設定して Retained Stages。構成は一つずつ、同一入力で比較する。停止・異常は手順11で解放し、手順12のログに iOS／Safari のバージョン、入力、構成、build ID を添える。ページ終了時は同じURLを開いて直前の中断記録をコピーする。固定実4Bの単発・連続、端末メモリと実機の OPFS 再利用は未検証。第5工程Cは承認と実機ログを待つ。
