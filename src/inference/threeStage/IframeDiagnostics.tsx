@@ -6,7 +6,7 @@ import { buildId } from '../protocol'
 import { CrossSiteIframeBackend, type StageStatus } from './iframeBackend'
 import { deploymentSites, fixedTrialPrompt, stageEndpoints } from './trial'
 import { stageIds } from './iframeProtocol'
-import { readIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
+import { readIframeCheckpoint, readInterruptedIframeCheckpoint, saveIframeCheckpoint, type IframeCheckpoint } from './iframeJournal'
 import type { WeightRoute } from './stagedInference'
 import { diagnosticTokenCounts, type Backend, type JournalEvent, type TokenCount } from './protocol'
 
@@ -55,6 +55,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   const [previous] = useState(readIframeCheckpoint)
   const [persistence, setPersistence] = useState(true)
   const checkpoint = useRef<IframeCheckpoint | undefined>(undefined)
+  const [savedInterrupted] = useState(readInterruptedIframeCheckpoint)
   const saveTimer = useRef<number | undefined>(undefined)
   const [lastCompleted, setLastCompleted] = useState('未実行')
   const [error, setError] = useState('')
@@ -149,6 +150,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         'queueSubmissions', 'bufferBytesCreated', 'bufferBytesDestroyed', 'observedBytesAfterRun', 'observedBytesBeforeSessionRelease', 'peakBytesWithoutObservedDestroy',
         'bytesWithoutObservedDestroy', 'cumulativeBindGroupsCreated', 'cumulativeBufferBytesCreated', 'cumulativeBufferBytesDestroyed',
         'inferenceMilliseconds', 'sessionsCreated', 'sessionsReleased', 'backend', 'configuration', 'childOrigins',
+        'id', 'contextTokens', 'stateBytes', 'stateTensors', 'logitsBytes', 'workerId', 'target', 'intervalMilliseconds',
         'residentBytes', 'wasmBytes', 'gpuBytes', 'retainedCpuTensorBytes', 'reservedBytes', 'retained', 'maxRetainedStages', 'reason']
       const detail = Object.fromEntries(keys.filter(key => ['number', 'string', 'boolean'].includes(typeof values?.[key]))
         .map(key => [key, values?.[key]]))
@@ -158,7 +160,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
         active.gpuTokens = [...(active.gpuTokens ?? []).slice(1 - gpuTokenLogLimit), checkpointEntry]
         flush()
       }
-      if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算')) flush()
+      if (phase.endsWith('開始') || phase.endsWith('Worker 起動要求') || phase.startsWith('メモリ予算') || phase === '実 4B トークン計算完了') flush()
       else if (saveTimer.current === undefined) saveTimer.current = window.setTimeout(flush, 1000)
     }
   }
@@ -316,7 +318,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
   }
 
   async function copy() {
-    const text = JSON.stringify({ previous, checkpoint: checkpoint.current, build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, reserveBytes, timings: timings.current, ram: '未計測', processIsolation: '未確認', lastCompleted, log }, null, 2)
+    const text = JSON.stringify({ previous, checkpoint: checkpoint.current ?? readIframeCheckpoint(), interrupted: readInterruptedIframeCheckpoint(), build: buildId, userAgent: navigator.userAgent, phase, stages, output, error, budgetBytes, reserveBytes, timings: timings.current, ram: '未計測', processIsolation: '未確認', lastCompleted, log }, null, 2)
     try {
       await navigator.clipboard.writeText(text)
       setCopyStatus('iframe 診断ログをコピーしました。')
@@ -381,7 +383,7 @@ export default function IframeDiagnostics({ disabled, headBudgetPassed, onRunnin
       <button disabled={disabled || busy || !connected} onClick={() => void start('environment')}>9a. iframe 実行環境を確認</button>
       <button disabled={disabled || busy || !connected} onClick={() => void start('run')}>10. iframe 小型三分割テスト</button>
       <button disabled={!live && !busy} onClick={stop}>11. iframe 停止・解放</button>
-      <button disabled={!log.length && !previous} onClick={() => void copy()}>12. iframe 診断ログをコピー</button>
+      <button disabled={!log.length && !previous && !savedInterrupted} onClick={() => void copy()}>12. iframe 診断ログをコピー</button>
     </div>
     <label>13. 管理対象メモリ予算 (MiB)
       <input type="number" min="0.001" step="any" value={budgetMiB} disabled={busy || disabled}

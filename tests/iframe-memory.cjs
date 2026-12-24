@@ -23,7 +23,40 @@ registerHooks({
   },
 })
 
+async function checkInterruptedCheckpoint() {
+  const { readIframeCheckpoint, readInterruptedIframeCheckpoint, saveIframeCheckpoint } =
+    await import('../src/inference/threeStage/iframeJournal.ts')
+  const entries = new Map()
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+  } })
+  try {
+    const previous = { build: 'old', operation: '2', started: 1, outcome: 'running', checkpoints: [
+      { phase: '実 4B トークン計算完了', values: { token: 1, id: 8, contextTokens: 14 } },
+    ] }
+    const next = { build: 'new', operation: 'connect', started: 2, outcome: 'running', checkpoints: [] }
+    assert.equal(saveIframeCheckpoint(previous), true)
+    assert.equal(saveIframeCheckpoint(previous), true)
+    assert.equal(readInterruptedIframeCheckpoint(), undefined)
+    assert.equal(saveIframeCheckpoint(next), true)
+    assert.deepEqual(readIframeCheckpoint(), next)
+    assert.deepEqual(readInterruptedIframeCheckpoint(), previous)
+    assert.equal(saveIframeCheckpoint({ ...next, outcome: 'passed' }), true)
+    assert.equal(saveIframeCheckpoint({ ...next, started: 3 }), true)
+    assert.deepEqual(readInterruptedIframeCheckpoint(), previous)
+    globalThis.localStorage.setItem = () => { throw new Error('quota') }
+    assert.equal(saveIframeCheckpoint({ ...next, started: 4 }), false)
+    assert.equal(readIframeCheckpoint().started, 3)
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original)
+    else delete globalThis.localStorage
+  }
+}
+
 async function main() {
+  await checkInterruptedCheckpoint()
   const { MemoryBudget, bufferBytes, streamWeights } = await import('../src/inference/threeStage/memoryBudget.ts')
   const { packedPosition, weightPlan } = await import('../src/inference/threeStage/weightRanges.ts')
   const { default: fixture } = await import('../src/inference/threeStage/fixture.json')
