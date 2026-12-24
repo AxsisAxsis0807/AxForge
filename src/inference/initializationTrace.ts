@@ -1,7 +1,7 @@
 export type TraceStage = 'runtime-js' | 'wasm-acquire' | 'wasm-instantiate' | 'wasm-capacity' |
   'graph-reference' | 'graph-read' | 'external-reference' | 'external-read' | 'tensor-range' |
   'probe-session-create' | 'model-session-create' | 'fixture-session-create' |
-  'scratch-allocation' | 'session-create' | 'initialization-release' | 'gpu-buffer' | 'gpu-staging' | 'gpu-map' | 'gpu-copy' |
+  'scratch-allocation' | 'session-create' | 'initialization-release' | 'gpu-adapter' | 'gpu-device' | 'gpu-buffer' | 'gpu-staging' | 'gpu-map' | 'gpu-copy' |
   'gpu-write' | 'gpu-submit' | 'gpu-release' | 'gpu-error' | 'gpu-lost'
 type Source = 'measured' | 'api' | 'estimate'
 type Value = string | number | boolean

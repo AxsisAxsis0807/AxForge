@@ -58,7 +58,7 @@ async function withPage(browser, task, { fixture = '', seed = true, intercept, a
     }
     const page = await context.newPage()
     page.setDefaultTimeout(10_000)
-    await page.goto(base)
+    await page.goto(base, { timeout: 30_000 })
     if (seed) {
       await page.evaluate(async ({ assets, cacheName, revision }) => {
         const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle(cacheName, { create: true })
@@ -451,9 +451,13 @@ async function smallSessionsThroughAxForge(browser) {
     for (const path of ['standard', 'opfs', 'no-folding', 'ultra-low-memory']) {
       await mode.selectOption(path)
       await load(dialog).click()
-      await page.waitForFunction(() => Array.from(document.querySelectorAll('dialog button'))
-        .some((button) => button.textContent === 'モデルを解放' && !button.disabled) ||
-        document.querySelector('dialog .diagnostic-error'))
+      try {
+        await page.waitForFunction(() => Array.from(document.querySelectorAll('dialog button'))
+          .some((button) => button.textContent === 'モデルを解放' && !button.disabled) ||
+          document.querySelector('dialog .diagnostic-error'), undefined, { timeout: 60_000 })
+      } catch (error) {
+        throw new Error(`GPU モデル初期化 (${path}): ${await dialog.innerText()}`, { cause: error })
+      }
       assert.equal(await dialog.locator('.diagnostic-error').count(), 0, await dialog.locator('.diagnostic-error').allTextContents())
       await release.click()
     }
@@ -478,12 +482,15 @@ async function smallSessionsThroughAxForge(browser) {
       await page.waitForFunction(({ key, name }) => {
         const current = JSON.parse(localStorage.getItem(key))?.entries.at(-1)
         return current?.check === name && current.instrumentation === 3 && Boolean(current.outcome)
-      }, { key: autoJournalKey, name: check })
+      }, { key: autoJournalKey, name: check }, { timeout: 90_000 })
       const entry = (await journal(page)).entries.at(-1)
       assert.equal(entry.outcome, 'success', JSON.stringify(entry).slice(-1000))
       const trace = entry.samples.find((sample) => sample.values?.trace).values.trace
       assert.equal(trace.stages['session-create'].count, index === 3 ? 3 : 2)
       assert.equal(trace.stages['graph-read'].count, 2)
+      assert.equal(trace.stages['gpu-adapter'].count, 1)
+      assert.equal(trace.stages['gpu-device'].count, 1)
+      assert.equal(trace.stages['session-create'].lastFinish.fields.webGpuDeviceProvided, true)
       if ([1, 3, 4].includes(index)) assert.equal(trace.stages['tensor-range'].maxBytes, 8)
       else assert.equal(trace.stages['external-read'].count, 2)
       const generation = entry.samples.find((sample) => sample.stage === '生成の計測値').values
@@ -817,6 +824,8 @@ async function run(browser) {
 async function main() {
   const useWebKit = process.env.TEST_BROWSER === 'webkit'
   const softwareGpu = !useWebKit && process.env.TEST_SOFTWARE_WEBGPU
+  const gpuLoadOnly = process.env.TEST_GPU_LOAD_ONLY === '1'
+  if (gpuLoadOnly && !softwareGpu) throw new Error('TEST_GPU_LOAD_ONLY requires TEST_SOFTWARE_WEBGPU.')
   const launchChromium = (args = []) => chromium.launch({
     executablePath: process.env.CHROMIUM_PATH,
     args: ['--no-sandbox', ...args],
@@ -826,12 +835,14 @@ async function main() {
       '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--disable-vulkan-surface',
     ])
     try {
-      await automaticDiagnostics(gpuBrowser)
+      if (!gpuLoadOnly) await automaticDiagnostics(gpuBrowser)
       await smallSessionsThroughAxForge(gpuBrowser)
+      console.log('PASS: small model sessions use the owned GPUDevice across all initialization modes')
     } finally {
       await gpuBrowser.close()
     }
   }
+  if (gpuLoadOnly) return
   const browser = await (useWebKit ? webkit.launch() : launchChromium())
   try {
     if (!softwareGpu) await automaticDiagnostics(browser)

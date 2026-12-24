@@ -1417,3 +1417,59 @@ Draft PR #19 に提出済み。ベースは PR #18 の `fix/stage-memory-optimiz
 5. 固定モデル、ORT、OPFS 保存先、既存プロファイル、Output Head、第1工程の監視・Drainと第2工程の出力転送・GPU ガードをコード差分と回帰で照合した。
 
 iPhone 16e Safari での再開は、固定キャッシュを保った状態で2子／ORT既定／Ultra Low Memory／1536 MiB・256 MiBを基準とし、子Cと Retained Stages を別々に有効化する。Head 検証、環境診断、小型2ステップ、予算・既存キャッシュ検査を通したうえで、固定入力の1トークンから段階試験を実施する。生成 ID、出力形状、実際に選択された常駐数と切り替え理由、タイムアウト、セッションと Worker の解放、WASM・GPU と CPU コピー量、既存 OPFS 再利用を保存する。実4B、端末の物理メモリ、性能比較、公開子Cの照合を未検証として第5工程へ引き継ぐ。
+
+## 第4工程 · 初期化負荷の削減
+
+Draft PR #20。ベースは PR #19 の `feat/stage-topology-retention`。レビューおよび固定実4Bの Tokenizer と端末での確認が残る。 [PR #20](https://github.com/AxsisAxsis0807/AxForge/pull/20)
+
+- 起点は Draft PR #19 の `8e85af48f69aa03d5ad458960d48d7413abcf934`。main と PR #14〜#19、既存ブランチの先端・差分を照合した。作業ブランチは `feat/initialization-efficiency`。第1〜第3工程の既存コードを起点とし、重複実装を避けた。 [PR #19](https://github.com/AxsisAxsis0807/AxForge/pull/19)
+
+### A · 固定 Tokenizer の互換診断
+
+- 独立 Worker は既存の `@huggingface/tokenizers` 0.2.0 と `@huggingface/jinja` 0.5.10 を使用。Vite が閉包から Transformers.js／ORT／WASM を排除する。従来 Worker は Transformers.js 4.3.2 と固定 ORT 1.31.0-dev.20260914-8d85527a0 の JS 構成を使用。従来コードの Tokenizer 専用処理で ONNX セッション、WASM 実体化、GPUDevice は発生していなかった。独立 Worker は既存の File サイズ・公式ダイジェスト照合と、最大1 MiBずつのハッシュ読込の後に JSON を解析する。管理対象はファイル容量、文字列見積もり、一時ハッシュ用領域。
+- `a483f9e` で既存比較を15ケースに拡張した。単一／複数ターン、system、日英・多言語、絵文字、空入力、長文、コード、特殊トークンを含む。テンプレート、入力 ID、特殊トークンあり／なしのデコード、BOS／EOSと登録済み特殊 ID、逐次デコードの各プレフィックスを照合する。公式ハッシュで読める生成設定がある場合は、固定版 SDK の設定優先順に沿って EOS を取得し、EOS・長さ・中断の試験条件を比較する。比較はデコード入力と停止判定の診断で、実モデル生成中のストリーマーのコールバック時刻や GPU 停止完了は別途実機で測定する。
+- 固定リビジョン `bb072268d0912bdc5cf4f41c8c6f53a03fd68624` の公式 URL から `tokenizer.json`、`tokenizer_config.json`、`chat_template.jinja`、`generation_config.json`、`config.json` を再確認した。すべて HTTP 403 でローカルに保存できなかった。Cloud の作業ツリーに固定キャッシュは見つからなかった。独立版の本番統合は保留。利用者の既存 OPFS を変更せず、「Tokenizer の互換性を比較」から固定版の読み取り診断が可能。ファイルの来歴を確認できない合成結果から本番採用を判断しない。 [固定モデル配布元](https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/tree/bb072268d0912bdc5cf4f41c8c6f53a03fd68624)
+
+### B · 読み込みと初期化の再監査
+
+- `engine.ts` は、Tokenizer ロード直前に存在確認で取得した2ファイルの `File` スナップショットを、その1回の SDK 呼び出し内で再利用する。revision を照合し、呼出し終了かエラーで参照を外す。SDK のレスポンス解析とテンプレート選択は既存のまま。キャッシュファイルの書き換え、全文保管、検証省略はない。
+- `stageWorkerJob.ts` の既存 Transformers.js を使う段階試験の入力変換だけ、`return_tensor: false` で ID を受け取る。従来の Tensor 版との ID 比較を診断に組み込み、チャット本体のテンプレート・入力 Tensor・ストリーマー・停止条件は変更しない。固定グラフの検証では、同一 Worker 内で読み取ったマニフェストをデコーダー／埋め込みの読込に渡して再取得を省いた。単独での実行 Worker も同じリビジョン内のグラフと重みにマニフェストを共用する。既存のグラフサイズ・内容・重み範囲・公式ハッシュ検証は維持する。
+- 実モデル Worker の JSPI は厳格な遅延初期化を維持する。逐次解放の Worker、ORT／WASM、GPUAdapter／GPUDevice はステージごとの生存期間に必要。部分常駐の対象と上限は第3工程のまま。比較用 JSPI／Asyncify プローブと、接続ごとの親子ビルド検証はそれぞれの能力を確認する。別のデバイスや停止済み Worker の再利用は導入しない。固定キャッシュの繰り返し診断はファイル改変・破損検出を保つためスキップしない。GPU 初期化の監視対象は段階 Worker で ORT に明示したデバイス。旧計画で除去した実モデル Worker 内の小型診断セッションは復活させない。
+- `efae38f` で既存のモデル読込にも管理対象 GPUDevice を明示した。固定 Transformers.js は指定がない場合に `['webgpu']` を渡し、固定 ORT のネイティブ EP は明示したセッションのデバイスを登録する。従来は環境だけに設定していたため、モデルと AxForge が別のデバイスを使いうる。既存モデルの1回の読み込み・解放の範囲で所有するデバイスを渡し、別の読み込みへの持ち越しは行わない。Adapter／Device 取得と、セッションに実際に渡した設定を計測する。 [Transformers.js セッション設定](https://github.com/huggingface/transformers.js/blob/4.3.2/packages/transformers/src/models/session.js) · [固定 ORT のデバイス登録](https://github.com/microsoft/onnxruntime/blob/8d85527a010e294a26b274749f74294b2a32cec5/js/web/lib/wasm/session-options.ts#L106)
+
+### 変更前後の計測
+
+比較前 `8e85af4`、診断と読み込み修正 `a483f9e`、最終コード `efae38f`。Chromium 156 の同じ合成ファイルと固定の入力で、段階 Worker の入力 ID、デコード結果、入力上限を超えたときのエラーが修正前後で一致した。候補の15ケースはすべて一致し、同サイズで内容だけ変えたファイルは診断で拒否され、既存ファイルとマニフェストの内容を保持した。
+
+| 項目 | 修正前 | 修正後 |
+| --- | --- | --- |
+| Tokenizer JS 依存閉包（独立 Worker） | 3チャンク 99,911 B | 3チャンク 101,648 B。追加は診断コード。 |
+| 独立 Worker の ORT／WASM／セッション／GPUDevice | 各0 | 各0。 |
+| 従来の段階 Tokenizer Worker | ORT JS 読込1、WASM 実体化0、セッション0 | 同じ。 |
+| 従来 Tokenizer の OPFS スナップショット | 存在確認2件＋SDK参照3件を個別に取得するコード | 存在確認2件のスナップショットをSDKの3要求で再利用。 |
+| 段階試験で入力とマスクを作る Tensor | 合成ケースで2（モデルによっては型IDを含む3） | 0。 |
+| 検証 Worker 内のマニフェスト読込 | 検証開始、デコーダー、埋め込みの計3回 | 検証開始の1回。 |
+
+Browser Worker の開始から合成入力 ID の受信までの単発観測は約1,203→1,031 ms、デコードは約951→897 ms、従来 Tokenizer のライブラリ import 後の初期化は約186→103 ms。並行回帰実行中の値で、恒常的な高速化の判定に用いない。削減の根拠は同一出力での File 参照と Tensor 個数。実4B の初回推論までの時間、WASM/GPU 初期化時間、重みロード、物理メモリは未確認。
+
+### 5観点の監査
+
+1. **互換性と精度。** パース・テンプレート・制御 ID・段階デコードと停止条件を照合し、従来 SDK 内で Tensor／配列の経路も比較する。固定実ファイルが取得できないため互換性ゲートは本番未適用。
+2. **初期化と依存関係。** 独立 Worker の import 閉包、従来ライブラリが ORT のエクスポートを参照する時点、小型プローブの役割、各 Worker の初期化範囲を照合。独立 Worker の既存の 0 セッションを維持し、段階入力の Tensor、OPFS の重複 File 参照、固定グラフ検証内の重複マニフェスト取得を削減した。
+3. **予算とキャッシュ保護。** 1536 MiB／256 MiB、OPFS 保存先、固定グラフのサイズ・整合性・範囲検証と、Token ファイルの読み取り専用照合が継続する。合成キャッシュで同サイズ破損を拒否した。
+4. **異常・停止・解放。** GPUDevice は既存モデルのロード／解放間でのみ使用する。モデル初期化失敗後の `destroy()`、終了時のモデル解放、段階 Worker の Tensor→セッション→Drain→GPUDevice 順、常駐と逐次の切り替え、キャンセル後の同一 OPFS 保持を個別に照合した。
+5. **既存回帰。** 2子既定／別子C、Output Head、部分常駐、JSPI／Asyncify、GPU ガード、CPU 出力直接転送とそのフォールバック、ハートビート／Drain を差分で確認し、対応するテストを実行した。
+
+### 回帰検査
+
+- 型検査、親子の本番ビルド、`tools/iframe/check-artifacts.mjs`、`three-stage-core.cjs`、`iframe-memory.cjs`、`iframe-deployment.cjs`、`gpu-governor.cjs`、`gpu-queue-drain.cjs`、`cpu-output-transfer.cjs` が合格。合成 Tokenizer の本番成果物テストでは15ケースが一致し、同サイズの破損ファイルを拒否した。
+- Chromium の `iframe-inference.cjs` で同一・別サイトの通信、ハートビート、停止、異常終了と再接続、OPFS 保護を確認。同一サイトの経路 B／Asyncify と、別サイト模擬の経路 A／JSPI の両方で、A〜D の2ステップの出力と継続状態は一致。逐次のセッション／重みロード／Worker生成・終了は各8回、部分常駐では各7回。観測された WASM は Worker 当たり16 MiB、CPU 出力追加コピーは0 B。両経路とも分割ステージの2ステップの GPU 確保量は逐次1,944 B、部分常駐1,620 Bで、BindGroup の生成は各10件。予算不足で逐次解放に切り替わり、停止時に保持 Worker の応答と全 iframe の解放を確認した。先行実行では D の表示待機上限を超えたため、回帰テストの待機上限とエラー表示を調整した。
+
+- Chromium／SwiftShader の `TEST_SOFTWARE_WEBGPU=1 TEST_GPU_LOAD_ONLY=1 node tests/inference-initialization.cjs` が合格。既存 UI の4モードで小型モデルを読み込み、解放した。自動診断の5モードでは各64トークンを生成し、読み込み当たり Adapter と GPUDevice の取得が各1回、ORT へ管理対象 GPUDevice が渡ること、セッション解放とロック終了を確認した。
+
+### 第5工程への引き継ぎ
+
+- マージの依存順は #15 → #17 → #18 → #19 → 第4工程 PR。各親のレビュー後に次の PR のベースと差分を確認する。#16 の CPU 転送は #18 に取り込まれており、同じ変更の単独マージは不要。#14 はクラッシュ診断の別案で、iframe と進捗記録に接点がある。レビュー時に診断保存の変更を現在の処理と照合し、500 ms のステージ間待機は実機の効果を確認するまで採用判断を保留する。
+- 配備は同一 main 候補の可搬成果物を子A・子Bに配備し、子Cを採用する場合は別 Pages 所有者の公開 URL を `AXFORGE_IFRAME_STAGE_C_URL` に設定した候補を作り、子Cにも同じ成果物を配備する。親の公開前に全子の一致と直前アセットの引き継ぎを確認する。子C 公開先はまだ未指定。 [Pages 配備手順](docs/iphone-iframe-trial.md#既存3サイトの更新順序)
+- 実機は iPhone 16e Safari、親と子ビルド一致、Ultra Low Memory、2子、ORT既定、1536 MiB／256 MiB、経路 A／JSPI を基準とし、互換性が必要なら各 iframe の OPFS 可否を確認してから Asyncify／経路 B を試す。親の既存 OPFS を保持して固定 revision、公式ハッシュ、Head、環境、小型試験を順に照合し、キャッシュの新規取得は利用者が許可した場合だけ行う。影響を切り分けるため子C・部分常駐は個別に切り替える。
+- 固定入力で1トークン10回、2、4（8の前段階条件）、8、16の順で前段階と接頭出力を照合する。32／64は現在の検証済み診断範囲が最大16であるため、承認後にメモリ見積もり、コンテキスト上限、継続段階のガードを評価してから検証する。異常時はビルド・モデル revision・実行経路・入力/生成数、Tokenizer 比較、GPU Device Lost、Drain、ハートビート、Worker 終了、直前の予算・WASM/GPU/CPU コピー計測、OPFS 確認結果と Safari の診断を保存する。マージ、公開、実機試験、通常チャット統合は第5工程承認待ち。

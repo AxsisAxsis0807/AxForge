@@ -127,10 +127,12 @@ export async function diagnoseTokenizer(signal: AbortSignal, report: Reporter) {
     if (!candidate?.length || candidate.length !== reference?.length) throw new Error('Tokenizer 比較結果が不足しています。')
     return candidate.map((entry, index) => {
       const old = reference[index]
-      const equal = entry.formatted === old.formatted && entry.decoded === old.decoded && entry.accepted === old.accepted &&
-        entry.ids.length === old.ids.length && entry.ids.every((id, i) => id === old.ids[i])
+      const { encodeMs: _candidateEncode, decodeMs: _candidateDecode, ...candidateOutput } = entry
+      const { encodeMs: _referenceEncode, decodeMs: _referenceDecode, ...referenceOutput } = old
+      const equal = JSON.stringify(candidateOutput) === JSON.stringify(referenceOutput)
       if (!equal) throw new Error(`Tokenizer 互換性不一致: ケース ${index + 1}`)
-      return { case: index + 1, tokens: entry.ids.length, accepted: entry.accepted,
+      return { case: index + 1, tokens: entry.ids.length, accepted: entry.accepted, streamPrefixes: entry.streamPrefixes.length,
+        eosVerified: entry.stops !== undefined,
         referenceEncodeMs: old.encodeMs, referenceDecodeMs: old.decodeMs,
         candidateEncodeMs: entry.encodeMs, candidateDecodeMs: entry.decodeMs }
     })
