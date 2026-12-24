@@ -7,7 +7,7 @@ on:
     inputs:
       rollback_mode:
         type: choice
-        options: ["off", preflight, restore]
+        options: ["off", preflight, restore, child-c, verify-live]
         default: "off"
       deploy_trial:
         description: Deploy the draft trial after both child Pages pass checks
@@ -115,7 +115,7 @@ jobs:
           node tests/iframe-pages-smoke.cjs
 
   rollback-preflight:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/cross-site-iframe-inference' && inputs.rollback_mode != 'off'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/cross-site-iframe-inference' && (inputs.rollback_mode == 'preflight' || inputs.rollback_mode == 'restore')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -158,3 +158,34 @@ jobs:
       name: github-pages
     steps:
       - uses: actions/deploy-pages@v4
+
+  public-verification:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/cross-site-iframe-inference' && (inputs.rollback_mode == 'child-c' || inputs.rollback_mode == 'verify-live')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ROLLOUT_MODE: ${{ inputs.rollback_mode }}
+      VITE_IFRAME_STAGE_C_URL: https://axforge-output.github.io/axforge-stage/iframe-stage.html
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node tools/iframe/recovery/verify-live.mjs
+      - uses: actions/download-artifact@v4
+        if: inputs.rollback_mode == 'verify-live'
+        with:
+          name: axforge-parent-pages
+          path: dist
+          run-id: 51568804907
+          github-token: ${{ github.token }}
+      - if: inputs.rollback_mode == 'verify-live'
+        run: |
+          npm install --no-save --package-lock=false playwright
+          npx playwright install --with-deps chromium
+          node tests/iframe-pages-smoke.cjs
