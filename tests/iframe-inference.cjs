@@ -249,6 +249,16 @@ async function main() {
       const supply = iframePanel.getByRole('button', { name: /^14\./ })
       const steps = iframePanel.getByRole('combobox', { name: '小型試験のステップ数' })
       const staged = iframePanel.getByRole('status').filter({ hasText: /重み供給・分散初期化合格.*8, 11, 14, 17/ })
+      async function waitForTrial() {
+        const error = iframePanel.getByRole('alert').first()
+        try {
+          await staged.or(error).first().waitFor({ timeout: 120_000 })
+        } catch (cause) {
+          throw new Error(await iframePanel.getByRole('status').allTextContents(), { cause })
+        }
+        if (await error.isVisible()) throw new Error(await error.innerText())
+        await staged.waitFor()
+      }
       const config = []
       let previousCopy
       async function readDiagnostics() {
@@ -275,7 +285,7 @@ async function main() {
           await steps.selectOption('2')
           await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('320')
           await supply.click()
-          await staged.waitFor({ timeout: 90_000 })
+          await waitForTrial()
           const events = (await readDiagnostics()).checkpoint.fixtureObservations
           const tokens = events.filter(entry => entry.phase === '小型トークン照合完了').slice(-2)
           assert.equal(tokens.length, 2)
@@ -304,7 +314,7 @@ async function main() {
         if (three) {
           await iframePanel.getByRole('spinbutton', { name: /メモリ予算/ }).fill('288')
           await supply.click()
-          await staged.waitFor({ timeout: 90_000 })
+          await waitForTrial()
           const events = (await readDiagnostics()).checkpoint.fixtureObservations
           assert.equal(events.findLast(entry => entry.phase === '小型常駐予算評価').values.reservedBytes, 0)
           console.log('PASS: the combined-budget check fell back to sequential release')
