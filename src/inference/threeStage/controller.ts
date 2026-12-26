@@ -34,7 +34,7 @@ export async function runFixture(backend: Backend, signal: AbortSignal, report: 
         graph: atob(graph).length, weights: atob(fixture.weights).length, largest: atob(fixture.weights).length,
         outputs: tensorBytes(fixture.stages.at(-1)!.outputs, 1, 1) + 64 })
       const task = () => run({ kind: 'fixture', graph, weights: fixture.weights, inputs, backend,
-        governor: budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: estimate.hostBytes } }, transfer, label)
+        governor: budget && { limit: budget.limit, reserve: budget.reserve, baseHostBytes: estimate.baseHostBytes, maxInitializerBytes: estimate.maxInitializerBytes } }, transfer, label)
       return budget ? budget.phase('小型 Worker', label, estimate.parts, task) : task()
     }
     let state: Float32Array | undefined
@@ -121,7 +121,7 @@ export async function diagnoseOutputHead(signal: AbortSignal, report: Reporter, 
 export async function diagnoseTokenizer(signal: AbortSignal, report: Reporter) {
   return withDiagnosticLock(true, async () => {
     const run = workerRunner(signal, report)
-    const governor = { limit: modelBudgetBytes, reserve: modelReserveBytes, hostBytes: 0 }
+    const governor = { limit: modelBudgetBytes, reserve: modelReserveBytes, baseHostBytes: 0, maxInitializerBytes: 0 }
     const candidate = (await run({ kind: 'tokenizer-candidate', governor }, [], '独立 Tokenizer')).tokenizerCases
     const reference = (await run({ kind: 'tokenizer-reference', governor }, [], '従来 Tokenizer')).tokenizerCases
     if (!candidate?.length || candidate.length !== reference?.length) throw new Error('Tokenizer 比較結果が不足しています。')
@@ -197,7 +197,7 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
       preflightModel(fixedBudget, 128, 16, backend, window, checked.split, checked.embeddingLoad)
     }
     report('固定上限で全推論工程の事前見積もり完了', { completed: true, backend })
-    const governor: WorkerBudget | undefined = budget && { limit: budget.limit, reserve: budget.reserve, hostBytes: 0 }
+    const governor: WorkerBudget | undefined = budget && { limit: budget.limit, reserve: budget.reserve, baseHostBytes: 0, maxInitializerBytes: 0 }
     const tokenized = await run({ kind: 'tokenize', prompt, governor }, [], 'トークナイザー')
     if (!tokenized.ids?.length) throw new Error('入力トークンを生成できませんでした。')
     checkDiagnosticContext(tokenized.ids.length, count)
@@ -220,7 +220,7 @@ export async function generateDiagnostic(prompt: string, count: TokenCount, back
         graph: embedding?.graphBytes ?? split?.part.graph_bytes ?? maxGraphBytes, weights: embedding?.logicalBytes ?? spec.referenceBytes,
         largest: embedding?.largestRead ?? spec.part?.max_external_tensor_bytes ?? spec.referenceBytes,
         outputs: tensorBytes(spec.outputs, sequence, job.kind === 'decoder' ? job.contextTokens ?? sequence : sequence) })
-      const governor = { limit: budget.limit, reserve: budget.reserve, hostBytes: estimate.hostBytes }
+      const governor = { limit: budget.limit, reserve: budget.reserve, baseHostBytes: estimate.baseHostBytes, maxInitializerBytes: estimate.maxInitializerBytes }
       return budget.phase('Sequential セッション・GPU・推論', label, estimate.parts, () => {
         if (split && job.kind === 'decoder') {
           const graph = split.graph.slice(0)
