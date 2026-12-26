@@ -350,6 +350,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
   ort.setOrtTrace(trace)
   const resources = new ResourceScope()
   let gpuFailure: Error | undefined
+  let latestDeviceFailure: Error | undefined
   function checkCapacity(
     nextGpuBytes: number,
     outstandingGpuBytes: number,
@@ -412,9 +413,10 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
     let stopGpu: (() => void) | undefined
     resources.own(device, 'GPUDevice', async () => {
       try {
+        const failureBeforeDrain = latestDeviceFailure
         await drainAndDestroyGpu(device, trace, report, () => {
-          if (gpuFailure) throw gpuFailure
-        })
+          if (latestDeviceFailure && latestDeviceFailure !== failureBeforeDrain) throw latestDeviceFailure
+        }, gpuFailure?.message)
       } finally { stopGpu?.() }
     })
     ort.env.webgpu.device = device
@@ -425,7 +427,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
           throw error
         }
       },
-      onFailure(error) { gpuFailure ??= error; retention?.failed.abort(gpuFailure) },
+      onFailure(error) { latestDeviceFailure = error; gpuFailure ??= error; retention?.failed.abort(gpuFailure) },
     })
     if (isFixture) {
       // The tiny ONNX may be placed on CPU by ORT. Exercise the diagnostic
