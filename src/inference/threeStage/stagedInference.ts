@@ -108,7 +108,7 @@ export async function runStagedJob(
       route, stagedDiskBytes: route === 'B' ? weights.bytes : 0, estimatedWeightPayloadBytes: weightBytes })
     const estimate = stageMemory(job.backend, { retained, feeds, clones, outputs, graph: prepared.byteLength,
       weights: weightBytes, largest: Math.max(weights.largestRead, spec.part?.max_external_tensor_bytes ?? 0) })
-    const governor = { hostBytes: estimate.hostBytes, limit: budget.limit, reserve: budget.reserve }
+    const governor = { baseHostBytes: estimate.baseHostBytes, maxInitializerBytes: estimate.maxInitializerBytes, limit: budget.limit, reserve: budget.reserve }
     budget.check('セッション・GPU・推論', estimate.parts, origins[stage - 1], stage)
     let sample: File | undefined
     if (target < 0 && route === 'A') {
