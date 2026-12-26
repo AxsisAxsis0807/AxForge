@@ -13,7 +13,14 @@ import { graphIntegrity } from './integrity'
 import { collectOutputPackets } from './outputPackets'
 import { checkStorageBufferCacheMode } from './storageCache'
 import { ResourceScope } from './resourceScope'
-import { initialWasmBytes, MemoryBudget, type WorkerBudget } from './memoryBudget'
+import {
+  initialWasmBytes,
+  MemoryBudget,
+  nextInitializerScratchHighWater,
+  resetInitializerScratchHighWater,
+  runtimeGpuBudgetParts,
+  type WorkerBudget,
+} from './memoryBudget'
 import { uniqueWeightBytes, weightPlan, type WeightRange } from './weightRanges'
 import { openExternalWeights } from '../externalWeights'
 import { createInitializationTrace } from '../initializationTrace'
@@ -351,6 +358,8 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
   const resources = new ResourceScope()
   let gpuFailure: Error | undefined
   let latestDeviceFailure: Error | undefined
+  let initializerScratchHighWater = 0
+  let trackInitializerScratch = false
   function checkCapacity(
     nextGpuBytes: number,
     outstandingGpuBytes: number,
@@ -360,17 +369,23 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
     if (!governor || !guard) return
 
     const wasm = trace.currentWasmBytes() ?? initialWasmBytes
-    const cpuInitializerScratch = staging ? nextGpuBytes : 0
+    const cpuInitializerScratch = trackInitializerScratch
+      ? nextInitializerScratchHighWater(
+          initializerScratchHighWater,
+          nextGpuBytes,
+          staging,
+        )
+      : 0
 
     guard.check(
       'GPUBuffer 確保前',
-      {
-        persistentHost: governor.baseHostBytes,
+      runtimeGpuBudgetParts(
+        governor,
+        wasm,
+        outstandingGpuBytes,
+        nextGpuBytes,
         cpuInitializerScratch,
-        wasmCapacity: wasm,
-        outstandingGPUBufferRequests: outstandingGpuBytes,
-        nextGPUBufferRequest: nextGpuBytes,
-      },
+      ),
       '実行 Worker',
     )
   }
@@ -422,7 +437,18 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
     ort.env.webgpu.device = device
     stopGpu = observeGpu(device, trace, {
       beforeCreate(size, outstanding, staging) {
-        try { checkCapacity(size, outstanding, staging) } catch (error) {
+        try {
+          checkCapacity(size, outstanding, staging)
+
+          if (trackInitializerScratch) {
+            initializerScratchHighWater =
+              nextInitializerScratchHighWater(
+                initializerScratchHighWater,
+                size,
+                staging,
+              )
+          }
+        } catch (error) {
           gpuFailure ??= error instanceof Error ? error : new Error(String(error))
           throw error
         }
@@ -469,6 +495,14 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
       weights = await openExternalWeights(saved, source, paths, tracker.read, trace)
       externalData = weights.externalData
     }
+    trackInitializerScratch =
+      runtime.backend === 'JSPI' &&
+      externalData.some(
+        file =>
+          typeof file !== 'string' &&
+          file.data instanceof Blob,
+      )
+
     if (weights) {
       const opened = weights
       resources.own(opened, '外部重み参照', () => opened.close())
@@ -485,7 +519,10 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
       executionProviders: [{ name: 'webgpu', device, storageBufferCacheMode: cacheMode }],
       externalData, preferredOutputLocation: 'cpu',
       extra: { 'optimization.disable_specified_optimizers': 'ConstantFolding' },
-    }, isFixture ? 'fixture-session-create' : 'model-session-create', trace)
+    }, isFixture ? 'fixture-session-create' : 'model-session-create', trace).finally(() => {
+      initializerScratchHighWater =
+        resetInitializerScratchHighWater()
+    })
     initializationPhase = undefined
     sessionsCreated++
     resources.own(session, 'ORT セッション', async () => {
