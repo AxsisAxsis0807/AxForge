@@ -6,7 +6,7 @@ export const modelReserveBytes = 256 * 1024 * 1024
 // Both pinned single-threaded ORT builds declare 256 initial 64 KiB WASM pages.
 export const initialWasmBytes = 256 * 65536
 export type MemoryParts = Record<string, number>
-export type WorkerBudget = { limit: number; reserve: number; hostBytes: number }
+export type WorkerBudget = { limit: number; reserve: number; baseHostBytes: number; maxInitializerBytes: number }
 
 export function bufferBytes(buffers: Iterable<ArrayBuffer>) {
   return [...new Set(buffers)].reduce((sum, buffer) => sum + buffer.byteLength, 0)
