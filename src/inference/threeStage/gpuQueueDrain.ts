@@ -8,6 +8,7 @@ export async function drainAndDestroyGpu(
   trace: InitializationTrace,
   report: Reporter,
   checkGpuFailure: () => void,
+  priorGpuFailure?: string,
 ) {
   const started = performance.now()
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -32,7 +33,7 @@ export async function drainAndDestroyGpu(
     if (deviceLoss) throw deviceLoss
     checkGpuFailure()
     report('GPU Queue Drain 完了', {
-      completed: true, milliseconds: performance.now() - started, physicalRelease: '未確認',
+      completed: true, priorGpuFailure, milliseconds: performance.now() - started, physicalRelease: '未確認',
     })
   } catch (error) {
     report('GPU Queue Drain 失敗', { completed: false, error: String(error), milliseconds: performance.now() - started })
