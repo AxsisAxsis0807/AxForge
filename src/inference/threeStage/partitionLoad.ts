@@ -8,20 +8,40 @@ import type { SplitGraph } from './outputHead'
 import { chunkLimit } from './weightRanges'
 
 export function stageMemory(backend: Backend, size: {
-  retained: number; feeds: number; clones: number; outputs: number; graph: number; weights: number; largest: number
+  retained: number
+  feeds: number
+  clones: number
+  outputs: number
+  graph: number
+  weights: number
+  largest: number
 }) {
-  const host = {
+  const baseHost = {
     retainedTensorBuffers: size.retained,
     inputTensorBuffers: size.feeds,
     receiverTensorCopies: size.clones,
     outputTensorAndCopyEstimate: 2 * size.outputs,
     graphAndCopyEstimate: 2 * size.graph,
-    initializerScratchEstimate: 2 * size.largest,
     streamScratchEstimate: backend === 'JSPI' ? chunkLimit : 0,
   }
-  return { hostBytes: memoryBytes(host), parts: { ...host, wasmInitialCapacity: initialWasmBytes,
-    modelWeightPayloadEstimate: size.weights } }
+
+  const uploadPeak = {
+    initializerCpuScratchEstimate: size.largest,
+    initializerGpuStagingEstimate: size.largest,
+  }
+
+  return {
+    baseHostBytes: memoryBytes(baseHost),
+    parts: {
+      ...baseHost,
+      ...uploadPeak,
+      wasmInitialCapacity: initialWasmBytes,
+      modelWeightPayloadEstimate: size.weights,
+    },
+    maxInitializerBytes: size.largest,
+  }
 }
+
 
 export function tensorBytes(specs: TensorSpec[], sequence: number, total: number) {
   const symbols: Record<string, number> = { batch_size: 1, sequence_length: sequence, total_token_count: sequence,

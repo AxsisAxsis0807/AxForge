@@ -359,7 +359,7 @@ async function main() {
   try {
     const worker = retainedWorker(new AbortController().signal, () => {}, 'mock retained Worker')
     await worker.start({ kind: 'fixture' }, 24 * MiB, [])
-    const next = { inputs: {}, governor: { limit: 64 * MiB, reserve: 0, hostBytes: 0 } }
+    const next = { inputs: {}, governor: { limit: 64 * MiB, reserve: 0, baseHostBytes: 0, maxInitializerBytes: 0 } }
     const active = worker.run(next, [])
     await assert.rejects(worker.run(next, []), /処理中/)
     instance.onmessage({ data: { id: instance.firstId, result: { retained: true } } })

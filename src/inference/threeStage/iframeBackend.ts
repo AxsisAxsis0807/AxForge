@@ -572,7 +572,7 @@ export class CrossSiteIframeBackend {
           }
           const reply = await budget.phase('常駐セッション推論', clients[0].origin, hostBytes + allowance,
             () => command(1, ++this.runId, { action: 'resume', target, packets: job.inputs,
-              governor: { limit: budget.limit, reserve: budget.reserve, hostBytes } }, transfer), 1)
+              governor: { limit: budget.limit, reserve: budget.reserve, baseHostBytes: hostBytes, maxInitializerBytes: 0 } }, transfer), 1)
           result = { packets: checkedPackets(reply.packets, spec.outputs), retained: reply.retained === true,
             gpuCounts: reply.gpuCounts as Result['gpuCounts'] }
         } else {

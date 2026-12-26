@@ -320,7 +320,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
   report('Worker 起動確認', { completed: true })
   let governor = job.governor
   const guard = governor && new MemoryBudget(governor.limit, report, governor.reserve)
-  if (governor) guard?.check('WASM 初期容量', { estimatedHost: governor.hostBytes, wasmInitialCapacity: initialWasmBytes }, '実行 Worker')
+  if (governor) guard?.check('WASM 初期容量', { estimatedHost: governor.baseHostBytes, wasmInitialCapacity: initialWasmBytes }, '実行 Worker')
   report('グラフ準備')
   if (prepared) {
     graph = new Uint8Array(prepared.graph)
@@ -350,14 +350,29 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
   ort.setOrtTrace(trace)
   const resources = new ResourceScope()
   let gpuFailure: Error | undefined
-  function checkCapacity(next: number, outstanding: number) {
+  let latestDeviceFailure: Error | undefined
+  function checkCapacity(
+    nextGpuBytes: number,
+    outstandingGpuBytes: number,
+    staging: boolean,
+  ) {
     if (gpuFailure) throw gpuFailure
     if (!governor || !guard) return
+
     const wasm = trace.currentWasmBytes() ?? initialWasmBytes
-    if (guard.available(governor.hostBytes + wasm + outstanding + next) < 0) {
-      guard.check('GPUBuffer 確保前', { estimatedHost: governor.hostBytes, wasmCapacity: wasm,
-        outstandingGPUBufferRequests: outstanding, nextGPUBufferRequest: next }, '実行 Worker')
-    }
+    const cpuInitializerScratch = staging ? nextGpuBytes : 0
+
+    guard.check(
+      'GPUBuffer 確保前',
+      {
+        persistentHost: governor.baseHostBytes,
+        cpuInitializerScratch,
+        wasmCapacity: wasm,
+        outstandingGPUBufferRequests: outstandingGpuBytes,
+        nextGPUBufferRequest: nextGpuBytes,
+      },
+      '実行 Worker',
+    )
   }
   let weights: { externalData: NonNullable<Ort.InferenceSession.SessionOptions['externalData']>; close: () => void } | undefined
   let tracker: ReturnType<typeof trackWeights> | undefined
@@ -398,20 +413,21 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
     let stopGpu: (() => void) | undefined
     resources.own(device, 'GPUDevice', async () => {
       try {
+        const failureBeforeDrain = latestDeviceFailure
         await drainAndDestroyGpu(device, trace, report, () => {
-          if (gpuFailure) throw gpuFailure
-        })
+          if (latestDeviceFailure && latestDeviceFailure !== failureBeforeDrain) throw latestDeviceFailure
+        }, gpuFailure?.message)
       } finally { stopGpu?.() }
     })
     ort.env.webgpu.device = device
     stopGpu = observeGpu(device, trace, {
-      beforeCreate(size, outstanding) {
-        try { checkCapacity(size, outstanding) } catch (error) {
+      beforeCreate(size, outstanding, staging) {
+        try { checkCapacity(size, outstanding, staging) } catch (error) {
           gpuFailure ??= error instanceof Error ? error : new Error(String(error))
           throw error
         }
       },
-      onFailure(error) { gpuFailure ??= error; retention?.failed.abort(gpuFailure) },
+      onFailure(error) { latestDeviceFailure = error; gpuFailure ??= error; retention?.failed.abort(gpuFailure) },
     })
     if (isFixture) {
       // The tiny ONNX may be placed on CPU by ORT. Exercise the diagnostic
@@ -458,7 +474,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
       resources.own(opened, '外部重み参照', () => opened.close())
     }
     report('外部重み参照準備完了', { completed: true })
-    checkCapacity(0, 0)
+    checkCapacity(0, 0, false)
     report('セッション作成開始', { referenceBytes: stage?.external_reference_bytes, backend: runtime.backend,
       disabledOptimizers: 'ConstantFolding' })
     const start = performance.now()
@@ -478,7 +494,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
       sessionsReleased++
       report('セッション解放完了')
     })
-    checkCapacity(0, trace.currentGpuBytes())
+    checkCapacity(0, trace.currentGpuBytes(), false)
     report('セッション作成完了', { completed: true, milliseconds: performance.now() - start })
     tracker?.flush()
     if (weights) await resources.release(weights)
@@ -490,7 +506,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
     externalData = []
     if (prepared) prepared.files = undefined
     async function infer(inputs: Packets): Promise<Result> {
-      checkCapacity(0, trace.currentGpuBytes())
+      checkCapacity(0, trace.currentGpuBytes(), false)
       if (session.inputNames.length !== Object.keys(inputs).length ||
           session.inputNames.some(name => !Object.hasOwn(inputs, name))) throw new Error('セッション入力の名前が一致しません。')
       for (const name of session.inputNames) {
@@ -509,7 +525,7 @@ export async function run(job: Job, report: Reporter, retention?: RetainedStage)
       inferenceMilliseconds = performance.now() - inferenceStarted
       observedBytesAfterRun = trace.currentGpuBytes()
       for (const tensor of Object.values(outputs)) resources.own(tensor, '出力 Tensor', () => tensor.dispose())
-      checkCapacity(0, trace.currentGpuBytes())
+      checkCapacity(0, trace.currentGpuBytes(), false)
       report('推論完了・CPU 出力回収', { completed: true, milliseconds: inferenceMilliseconds, target: job.kind })
       for (const name of outputNames) {
         const tensor = outputs[name]
