@@ -57,7 +57,18 @@ async function checkInterruptedCheckpoint() {
 
 async function main() {
   await checkInterruptedCheckpoint()
-  const { MemoryBudget, bufferBytes, streamWeights } = await import('../src/inference/threeStage/memoryBudget.ts')
+  const {
+    MemoryBudget,
+    bufferBytes,
+    memoryBytes,
+    modelBudgetBytes,
+    modelReserveBytes,
+    nextInitializerScratchHighWater,
+    resetInitializerScratchHighWater,
+    runtimeGpuBudgetParts,
+    streamWeights,
+  } = await import('../src/inference/threeStage/memoryBudget.ts')
+  const { drainAndDestroyGpu } = await import('../src/inference/threeStage/gpuQueueDrain.ts')
   const { packedPosition, weightPlan } = await import('../src/inference/threeStage/weightRanges.ts')
   const { default: fixture } = await import('../src/inference/threeStage/fixture.json')
   const { graphIntegrity, checkedModelTensors } = await import('../src/inference/threeStage/integrity.ts')
@@ -102,6 +113,109 @@ async function main() {
   assert.equal(deploymentSites(parent, ['https://localhost:8', 'https://b.github.io', 'https://localhost:9'].map(url => new URL(url))), 'same')
   const { lifecyclePolicy, retentionAllowance } = await import('../src/inference/threeStage/lifecycle.ts')
   const MiB = 1024 * 1024
+
+  {
+    const governor = {
+      limit: modelBudgetBytes,
+      reserve: modelReserveBytes,
+      baseHostBytes: 28_137_514,
+      maxInitializerBytes: 317_849_600,
+    }
+    const parts = runtimeGpuBudgetParts(
+      governor, 16_777_216, 367_513_600, 317_849_600, 317_849_600,
+    )
+    const total = memoryBytes(parts)
+    const budget = new MemoryBudget(governor.limit, () => {}, governor.reserve)
+    assert.equal(total, 1_048_127_530)
+    assert.equal(budget.available(total), 294_049_750)
+
+    let scratch = 0
+    scratch = nextInitializerScratchHighWater(scratch, 50 * MiB, true)
+    assert.equal(scratch, 50 * MiB)
+    scratch = nextInitializerScratchHighWater(scratch, 300 * MiB, true)
+    assert.equal(scratch, 300 * MiB)
+    scratch = nextInitializerScratchHighWater(scratch, 100 * MiB, true)
+    assert.equal(scratch, 300 * MiB,
+      'smaller later initializer must not shrink reusable scratch accounting')
+    scratch = nextInitializerScratchHighWater(scratch, 0, false)
+    assert.equal(scratch, 300 * MiB,
+      'non-staging GPU activity must not clear reusable scratch accounting')
+    scratch = resetInitializerScratchHighWater()
+    assert.equal(scratch, 0,
+      'session creation completion must clear initializer scratch accounting')
+    console.log('PASS: Stage 1 runtime budget uses fixed model numbers and initializer scratch high-water')
+  }
+
+  {
+    const reports = []
+    const trace = {
+      currentGpuBytes: () => 0,
+      currentWasmBytes: () => 16 * MiB,
+    }
+    const report = (phase, values) => {
+      reports.push({ phase, values })
+    }
+    const pending = () => new Promise(() => {})
+    const makeDevice = ({
+      workDone = Promise.resolve(),
+      lost = pending(),
+    } = {}) => {
+      let destroyed = 0
+      return {
+        device: {
+          queue: { onSubmittedWorkDone: () => workDone },
+          lost,
+          destroy() { destroyed++ },
+        },
+        destroyed: () => destroyed,
+      }
+    }
+    {
+      const fake = makeDevice()
+      await assert.doesNotReject(
+        drainAndDestroyGpu(fake.device, trace, report, () => {}, 'prior budget rejection'),
+      )
+      assert.equal(fake.destroyed(), 1)
+      assert.ok(reports.some(entry =>
+        entry.phase === 'GPU Queue Drain 完了' &&
+        entry.values?.priorGpuFailure === 'prior budget rejection'))
+    }
+    {
+      const fake = makeDevice({
+        workDone: pending(),
+        lost: Promise.resolve({ message: 'device lost during drain' }),
+      })
+      await assert.rejects(
+        drainAndDestroyGpu(fake.device, trace, report, () => {}),
+        /WebGPU Device Lost: device lost during drain/,
+      )
+      assert.equal(fake.destroyed(), 1)
+    }
+    {
+      const originalSetTimeout = globalThis.setTimeout
+      const originalClearTimeout = globalThis.clearTimeout
+      let requestedTimeout
+      try {
+        globalThis.setTimeout = (callback, milliseconds, ...args) => {
+          requestedTimeout = milliseconds
+          queueMicrotask(() => callback(...args))
+          return 1
+        }
+        globalThis.clearTimeout = () => {}
+        const fake = makeDevice({ workDone: pending(), lost: pending() })
+        await assert.rejects(
+          drainAndDestroyGpu(fake.device, trace, report, () => {}),
+          /GPU Queue Drain timeout/,
+        )
+        assert.equal(requestedTimeout, 10_000)
+        assert.equal(fake.destroyed(), 1)
+      } finally {
+        globalThis.setTimeout = originalSetTimeout
+        globalThis.clearTimeout = originalClearTimeout
+      }
+    }
+    console.log('PASS: GPU Queue Drain preserves prior budget failures, detects new device loss and enforces the 10s timeout')
+  }
   for (const profile of ['Ultra Low Memory', 'Balanced', 'Performance']) {
     assert.equal(lifecyclePolicy(profile, 'A').maxRetainedStages, 0)
     assert.equal(lifecyclePolicy(profile, 'B').releaseWorkerAfterStage, true)
