@@ -19,7 +19,9 @@ export function stageMemory(backend: Backend, size: {
     initializerScratchEstimate: 2 * size.largest,
     streamScratchEstimate: backend === 'JSPI' ? chunkLimit : 0,
   }
-  return { hostBytes: memoryBytes(host), parts: { ...host, wasmInitialCapacity: initialWasmBytes,
+  // Runtime GPU allocations are counted separately by the Worker governor.
+  // Keep one full initializer CPU scratch allowance for its entire lifetime.
+  return { hostBytes: memoryBytes(host) - size.largest, parts: { ...host, wasmInitialCapacity: initialWasmBytes,
     modelWeightPayloadEstimate: size.weights } }
 }
 
