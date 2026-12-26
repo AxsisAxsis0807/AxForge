@@ -6,7 +6,40 @@ export const modelReserveBytes = 256 * 1024 * 1024
 // Both pinned single-threaded ORT builds declare 256 initial 64 KiB WASM pages.
 export const initialWasmBytes = 256 * 65536
 export type MemoryParts = Record<string, number>
-export type WorkerBudget = { limit: number; reserve: number; baseHostBytes: number; maxInitializerBytes: number }
+export type WorkerBudget = {
+  limit: number
+  reserve: number
+  baseHostBytes: number
+  maxInitializerBytes: number
+}
+
+export function runtimeGpuBudgetParts(
+  governor: WorkerBudget,
+  wasmBytes: number,
+  outstandingGpuBytes: number,
+  nextGpuBytes: number,
+  initializerScratchBytes: number,
+): MemoryParts {
+  return {
+    persistentHost: governor.baseHostBytes,
+    cpuInitializerScratch: initializerScratchBytes,
+    wasmCapacity: wasmBytes,
+    outstandingGPUBufferRequests: outstandingGpuBytes,
+    nextGPUBufferRequest: nextGpuBytes,
+  }
+}
+
+export function nextInitializerScratchHighWater(
+  currentBytes: number,
+  nextGpuBytes: number,
+  staging: boolean,
+) {
+  return staging ? Math.max(currentBytes, nextGpuBytes) : currentBytes
+}
+
+export function resetInitializerScratchHighWater() {
+  return 0
+}
 
 export function bufferBytes(buffers: Iterable<ArrayBuffer>) {
   return [...new Set(buffers)].reduce((sum, buffer) => sum + buffer.byteLength, 0)
