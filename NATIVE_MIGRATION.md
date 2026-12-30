@@ -17,3 +17,11 @@ UI owns chat/history/settings/PDF/GitHub. Inference owns model identity, availab
 
 ## Status
 14 source files reviewed across audit rounds, not an exhaustive repository inventory. User reported native install, launch, Metal recognition and restart persistence success; update persistence and actual inference pending. No source code removed or changed by this audit. Next: inspect model protocol, tokenizer, cache integrity and stage execution; establish backend compatibility and shared interface. This root-level document avoids triggering native build path filters.
+
+## Additional audit
+- src/inference/protocol.ts: preserve model ID and q4f16 identity, lifecycle states, cancellation, progress, metrics and terminal errors. Replace worker messaging, WebGPU and WASM-specific fields. Diagnostic prompt/generation limits are not production limits.
+- src/inference/cacheIntegrity.ts: preserve both Git blob SHA-1 (including blob size header and NUL) and LFS payload SHA-256; use streaming native hashing, cancellation and progress.
+- src/inference/threeStage/realStage.ts (first 11000 characters reviewed): exclude iframe transport, Worker writer, OPFS scratch and JSPI/Asyncify probes. Retain cancellation epoch, cleanup serialization and graph validation concepts. Remaining body not yet reviewed.
+- src/inference/threeStage/outputHead.ts: preserve as reference; only port graph splitting if native backend requires it, with graph equivalence checks.
+- tokenizer.ts at guessed threeStage path returned 404; locate actual implementation before deciding migration.
+18 source files inspected in total, some partially. No runtime source changes.
