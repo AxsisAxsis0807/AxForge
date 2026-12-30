@@ -58,3 +58,23 @@ llama.cpp v1.2.0 commit 7b923e60af99239b876f33c192b736623ab573cf、MLX Swift LM 
 出典 [Apple process headroom](https://developer.apple.com/documentation/os/os_proc_available_memory)、[MetricKit peak](https://developer.apple.com/documentation/metrickit/mxmemorymetric/peakmemoryusage)、[Metal working set](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize)、[ORT session options](https://github.com/microsoft/onnxruntime/blob/f2c39fe2f838cf35ce7da92824f5a5e3ee6e88a7/include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h)。
 
 再開地点: 工程4。候補順位、最小実機試験とロールバック。
+
+## 4. 順位と最小実験
+
+| 順位 | 選択肢 | 現在の判定 | 次に通すゲート |
+| --- | --- | --- | --- |
+| 1 | ORT 1.30.0、CPU、完全な固定ONNX | 技術検証Go、採用保留 | iOS arm64配布物または同版source build、完全グラフ初回/再実行、メモリ、パリティ、継続速度 |
+| 2 | 同固定ONNX、ORT CPU＋CoreML または検証済みの分割 | 条件付き実験 | CPU基準取得後、割当とコピー計測。分割はグラフdigest・精度・状態更新一致、ピーク改善を必須にする |
+| 3 | llama.cpp/GGUF または MLX Swift | 現条件で採用No-Go | 形式/量子化変更の承認後、検証ブランチで同一4B・パリティ・速度・ピークを比較 |
+| — | 精度低下、別モデル、Web構成の削除 | 対象外 | 現仕様を維持 |
+
+- CocoaPods CDNから取得した1.30.0 podspecは両方 MIT、iOS 15.1 min、static framework指定、C podに onnxruntime.xcframework。配布ZIP（https://download.onnxruntime.ai/pod-archive-onnxruntime-c-1.30.0.zip と objc版）は本環境からHTTP 503で未取得。Actions側でHEAD/GETとSHA-256・sliceを検査し、再現するなら同一commit source buildへ。runnerは最初に既存workflowのXcode/runnerに合わせ、version logとdependency lockを成果物に含める。標準runnerの公開repo無料枠または既存無料枠の範囲で実行。今回ビルドや課金操作は実行していない。[Actions runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。
+- 最小実機試験 A: IPA1をSideInstallerで上書き可能な状態で導入し、bundle ID・実署名identity/Team IDの確認範囲を記録。履歴、設定、検証済みmodel manifestを保存。再起動後、IPA2へ上書きして既存データとSHAを比較。導入機構が上書きできない場合は破壊的再導入を試験の代用にしない。バックアップ/エクスポート可否を設計し、実機の既存Web環境も保持。
+- B: 明示ダウンロード許可→pin manifest→容量確認→同世代staging→全digest一致→atomic publish。通信切断、容量不足、SHA違い、cancel、resumeを検証。一度取得済みの重みは再利用し、起動・推論を機内モードで確認。モデルURL以外への通信・実行時package取得を禁止。
+- C: iPhone 16e 実機で cold loadを3回。最初はbatch1、短い既知の英日入力→prefill→初token→greedy 16 token。固定model ID、ort/provider、optimizer settings、すべてのstate shapeとdtype、有限logits、TTFT、RSS情報を診断へ。各runの初回失敗理由を保持。単一グラフがOOMの場合だけ既存3ステージ参照を次の候補にし、CPU arena/prepackと合わせて最小要因から比較。
+- D: 同一sessionで連続3生成、stop→terminal→次生成を3回、release→reload→再生成を2回。prefill中とdecode中の停止、二重stop、release中generate、バックグラウンド復帰、memory warningを試す。late deltaなし、terminal1件、partial状態明示、永続履歴破損なし。停止はORT C APIのRunOptionsSetTerminateを評価し、最終的にはblocking Run終了と解放完了を待ってからreadyに戻す。
+- E: 既存15会話を使い、まず整形・token IDs・EOS完全一致。固定ONNXの参照runを取得し、同一inputs/greedyで最初の16 token、logits差（最大/平均、top-k、top-2 margin）、代表層のstate shape・有限性を比較。GPU/CPUやchunk化由来の差は測定値を採取し、差の閾値を結果に合わせて勝手に緩めない。差の原因が未解決なら採用保留。baselineがiPhone Safariで全トークンを生成できなければ、同一固定ファイルを十分なRAMの参照環境で動かす。Webの初回token記録は補助。
+- F: 128/512/1024/2048 tokenまで段階を上げ、各回生成64 token、実測headroomとピークを確認後に次段を許可。10分反復でTTFT p50/p95、prefill/decode tokens/s、peak、停止latency、熱、エラー率を測る。温度/余裕だけで限界まで攻めない。実用の速度/最小contextはユーザーと数値を決めるまで出荷合否未確定。128/64を製品上限に流用しない。
+- 失敗時は同一branchの診断buildへ戻し、固定アセットと履歴を保持。外部データ破損は明示的修復フロー。未対応カーネルは該当schema/型・providerを特定し、同一モデルを維持した同タグビルド、または承認された新しいORT版で比較。推論不能時は状態と理由をUIに出して既存Web fallbackに戻れるようにする。
+
+再開地点: 工程5。実装分割、受入と5レビュー。
