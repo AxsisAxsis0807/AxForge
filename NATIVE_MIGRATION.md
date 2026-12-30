@@ -25,3 +25,8 @@ UI owns chat/history/settings/PDF/GitHub. Inference owns model identity, availab
 - src/inference/threeStage/outputHead.ts: preserve as reference; only port graph splitting if native backend requires it, with graph equivalence checks.
 - tokenizer.ts at guessed threeStage path returned 404; locate actual implementation before deciding migration.
 18 source files inspected in total, some partially. No runtime source changes.
+
+## Tokenizer and backend audit
+controller.ts and stageWorkerJob.ts (partial review), partitionLoad.ts, tokenizerComparison.ts, tokenizerCache.ts and engine.ts (partial review): preserve pinned tokenizer files, template, enable_thinking=false diagnostic reference, EOS precedence config/decoder/generator/text_config/generation_config, multilingual and streaming parity tests (15 conversations). Preserve all 64 model state tensors if using existing ONNX graph, including linear attention state. Remove browser worker/ORT initialization dependency from tokenizer. Existing staged path is diagnostic, not production sampling; engine.ts also contains a separate standard model path, not yet fully reviewed.
+
+Backend priority: test native ONNX Runtime with unchanged q4f16 files first. Check operator/kernel coverage, external data loading, float16 and quantized MatMul support, full prefill/decode, peak memory and cancellation on actual iPhone. llama.cpp/GGUF and MLX Swift are alternatives only after explicit format/precision equivalence validation. No backend selected yet. Do not assume Core ML or Metal acceleration without measurement. Preserve Web fallback. No runtime source changes.
