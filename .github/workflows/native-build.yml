@@ -1,0 +1,41 @@
+name: Native IPA
+on:
+  push:
+    branches: [native/phase1]
+    paths:
+      - 'native/**'
+      - '.github/workflows/native-build.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate project
+        run: |
+          brew install xcodegen
+          cd native
+          xcodegen generate
+      - name: Build unsigned device app
+        run: |
+          xcodebuild -project native/AxForgeNative.xcodeproj -scheme AxForgeNative -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/axforge-build" CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" build
+      - name: Package and verify IPA
+        run: |
+          mkdir -p dist/Payload
+          cp -R "$RUNNER_TEMP/axforge-build/Build/Products/Release-iphoneos/AxForgeNative.app" dist/Payload/
+          test -f dist/Payload/AxForgeNative.app/Info.plist
+          test -f dist/Payload/AxForgeNative.app/AxForgeNative
+          cd dist
+          zip -qr AxForgeNative.ipa Payload
+          unzip -t AxForgeNative.ipa
+          shasum -a 256 AxForgeNative.ipa > AxForgeNative.ipa.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AxForgeNative-unsigned
+          path: |
+            dist/AxForgeNative.ipa
+            dist/AxForgeNative.ipa.sha256
+          if-no-files-found: error
