@@ -1,0 +1,19 @@
+# Native migration audit — 2026-12-30
+
+Preserve Web implementation and deployment as fallback. Native target remains isolated in native/App. No iframe, WebGPU, WASM, JSPI, Asyncify, OPFS or browser viewport dependencies in native target.
+
+## Verified source review (native/phase1)
+- package.json, src/App.tsx, src/chat/Thread.tsx, src/chat/runtime.ts: retain UI behavior, replace React with SwiftUI. Existing runtime disconnected and history session-only; implement actual inference and persistent history. PDF/GitHub are requirements, not verified completed features.
+- native/project.yml, native/App/AxForgeApp.swift: preserve bundle ID and diagnostic persistence test.
+- src/inference/storage.ts: retain revision/path validation, size and digest checks, manifest validation, partial downloads, cancellation, repair and HTTPS validation. Replace OPFS with native persistent files, URLSession and streaming hashing. Never silently delete existing models.
+- src/inference/threeStage/recipe.ts: pinned graph identity and hashes are reference assets; graph reconstruction only if native backend needs partitioning.
+- integrity.ts (same directory): retain graph/tensor validation concepts and precision tests; adapt to chosen backend.
+- prefill.ts: retain prefill/decode semantics; diagnostic 128-token limit is not a production context limit. Measure safe limits on device.
+- sequential.ts: retain last-use lifetime and atomic state update principles; discard structured-clone/transfer mechanics.
+- controller.ts, memoryBudget.ts, iframeBackend.ts: preserve cancellation, error handling and memory accounting principles; do not copy iframe backend or fixed Safari memory budget.
+
+## Proposed integration boundary (not implemented)
+UI owns chat/history/settings/PDF/GitHub. Inference owns model identity, availability, loading, streaming, cancellation, release, errors and resource metrics. Agree on typed Swift interface before parallel implementation. Keep model outside IPA; verify update persistence and signing compatibility. Qwen3.5-4B fixed; no silent precision change. Native backend and format not selected; require equivalence tests before accepting conversion.
+
+## Status
+14 source files reviewed across audit rounds, not an exhaustive repository inventory. User reported native install, launch, Metal recognition and restart persistence success; update persistence and actual inference pending. No source code removed or changed by this audit. Next: inspect model protocol, tokenizer, cache integrity and stage execution; establish backend compatibility and shared interface. This root-level document avoids triggering native build path filters.
