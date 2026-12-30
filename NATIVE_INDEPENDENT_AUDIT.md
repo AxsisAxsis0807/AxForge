@@ -1,0 +1,8 @@
+# Independent native audit
+Separate from Work research; do not modify its input documents.
+## Round 1 — source and build handoff
+Verified tokenizerCandidate.worker.ts, tokenizerCandidateJob.ts, standaloneTokenizer.ts, native/PROGRESS.md and .github/workflows/native-build.yml on native/phase1.
+- Candidate tokenizer is independent of ORT: Hugging Face tokenizers + Jinja, verified pinned files, default template selection (string, named array, object), fallback only when absent, AddedToken special fields, tools/documents null, thinking disabled, add_generation_prompt true, no automatic special tokens, decode cleanup null. Port semantics and compare exact IDs, text and stop behavior; do not port browser Worker or fixed memory budget. Candidate diagnostic reports zero ORT/WASM/GPU counters, not measured physical memory. Actual device parity not established.
+- native/PROGRESS.md stale: user reported successful IPA install/launch, Metal device detection and restart counter persistence; update persistence and inference pending. Reconcile when native implementation begins, avoiding unnecessary build trigger now.
+- Workflow installs unpinned XcodeGen, macos-15 image can change, action tags mutable. Pin versions/record toolchain, dependency locks and provenance; check free runner availability. Current ZIP and existence checks do not establish arm64 framework linkage, deployment target, embedded dylib compatibility or signing compatibility. Add checks when dependencies introduced. No observed build failure from these issues.
+- Pending independent rounds: remaining staged execution and tests; lifecycle/storage and recovery; PDF/GitHub/contract; final cross-check. External backend research remains Work responsibility.
