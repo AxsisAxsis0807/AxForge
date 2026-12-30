@@ -40,3 +40,21 @@ v1.30.0 の [CPU convolution](https://github.com/microsoft/onnxruntime/blob/f2c3
 - Tokenizer: 固定 tokenizer_config のEOS文字列は <|im_end|>、PADは <|endoftext|>。generation_config EOSは [248046,248044]、text_config EOSは 248044。集合を無条件に変更せず既存実装の優先順を参照し、15ケースで最終採用ID、thinking制御、role順、中間空白、BOS、streaming結合を固定。GGUFのembedded tokenizer/templateとMLX側のloader/templateに同じ入力を通し、整形文字列とtoken IDsを照合。greedyを先に比較し、元のgeneration_configのサンプリング既定値を暗黙採用しない。
 
 再開地点: 工程3。native memoryと実機測定設計。並行でORT型フォールバックの小型机上再現が可能なら実施。
+
+### 2. 補足 — upstream と机上実行の識別
+
+llama.cpp v1.2.0 commit 7b923e60af99239b876f33c192b736623ab573cf、MLX Swift LM 3.33.0 commit ca661dc6885f8603e911746838b60d312439a368。Linux x86_64 / onnxruntime Python 1.30.0、CPU EPで小型の単一ノード再現を実施。CausalConvWithState FP16（ndim=1、silu、短い合成入力）で自動Castを確認しFP16出力と状態を取得。LinearAttentionも最適化グラフで前後Castを確認し、実グラフと同じrank・32/32 heads・4096隠れ次元・128×128状態・gated_delta・chunk_size=64でS=1,4を合成実行。両方とも出力と状態は期待shape、FP16、有限。固定4B全体・ARM64・Metal・仕事量/速度・数値パリティは未確認。
+
+## 3. メモリ・実行寿命
+
+- 実ファイル量（固有）約2320.43 MiBはディスク量。iPhoneの7720 MiBはユーザー報告の物理RAM。Webの1536 MiB予算や141 Bグラフ時OOMは経緯として保持し、native上限には採用しない。
+- グラフからの理論値（B=1）: 線形 recurrent 24×32×128×128×2 = 24 MiB、conv 24×8192×3×2 = 1.125 MiB、full KV 8×2×4×256×2 = 32 KiB/token。状態一世代 = 25.125 MiB + length×32 KiB。4,096 tokenで153.125 MiB、旧新同時なら概算306.25 MiB＋次token分。内部cast・ワークスペース・arena・packed weights・UI・GPU・page residencyは別。logits 1位置248320×2 = 496640 B、128位置で60.625 MiB。契約と既存マスクに適合するなら num_logits_to_keep=1。必要なら last-token slice が head の前にあることを最適化プロファイルで再確認。context configの262144は100%端末対応の証拠ではなく、KVだけで8 GiB。
+- パス指定でセッションを作り、ORT [GetFileContent](https://github.com/microsoft/onnxruntime/blob/f2c39fe2f838cf35ce7da92824f5a5e3ee6e88a7/onnxruntime/core/framework/tensorprotoutils.cc) の mmap 優先と読込copy fallbackを測る。アプリ側から重み全体Data/ArrayBufferを作らない。ページマップしても初回アクセス・量子化prepack・EP転送・byte alignmentの影響は残る。CocoaPods binaryで default vs session.disable_prepacking のロードピーク/最初のdecode/定常速度を測り、CPU arena on/offも一要素ずつ比較。共有prepackは同一重み・共有寿命・実際の解放が確認できた場合のみ。埋め込みsessionの常駐/解放は每token再初期化コストと合わせて評価。
+- CPU baselineでは OrtValueをtoken間で引き継ぎ、Swiftへの配列化は必要なlogits/テキストだけ。input/output aliasは公式APIと個々のkernelで保証がない限り禁止。OrtIoBindingは実装経路の検証後に使う。旧stateは全64出力のshape/type検査とキャンセルepoch確認後に一括置換。例外時は新stateを破棄。アプリ側による prefill chunk は最初に一括 vs 固定32/64/128の比較。各chunkでglobal positions・attention mask・past statesを維持。明示的なcontext limit超過はreject。境界差、特にgated_deltaの丸めでgreedyがずれるなら既定化しない。
+- GPUを採用する場合は各ステージ最後のcommand buffer完了を記録してから依存bufferを解放。waitUntilCompletedはMainActor外の診断または非同期completionを利用し、全tokenで不用意に同期しない。共有storageやbytesNoCopyはaligned buffer、所有者寿命、コマンド完了までの保持が条件。CoreML内部GPUキューはMetalアプリ側のキュー完了と同一視しない。
+- 計測: bootstrap/manifest/load/embedding/first prefill/state swap/output head/decode/stop/releaseのbegin/end stampと phase-only peak を記録。os_proc_available_memoryで残り許容量をサンプリング、task_vm_info.phys_footprintを境界と制御間隔で取得。MetricKit peakは後日集計として併用。OS memory warning、ProcessInfo.thermalState、cold/warm、充電、バッテリー、OS/build/model/実験設定を記録。GPU経路はcurrentAllocatedSizeも記録し、physical footprintに単純加算しない。突然終了に備え実験phaseとtoken countのみを小さいログに逐次書き、再起動で診断を提示。ログに会話・PDF本文・資格情報を含めない。
+- 契約: 生成前に許容量評価、生成中ピークが安全域を食い込む場合は診断付き停止。警告やthermal serious/criticalの閾値と処理は実験結果で確定（criticalを出荷条件にしない）。プロセス終了をcatchできる前提にしない。署名時のmemory entitlementには依存しない。
+
+出典 [Apple process headroom](https://developer.apple.com/documentation/os/os_proc_available_memory)、[MetricKit peak](https://developer.apple.com/documentation/metrickit/mxmemorymetric/peakmemoryusage)、[Metal working set](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize)、[ORT session options](https://github.com/microsoft/onnxruntime/blob/f2c39fe2f838cf35ce7da92824f5a5e3ee6e88a7/include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h)。
+
+再開地点: 工程4。候補順位、最小実機試験とロールバック。
