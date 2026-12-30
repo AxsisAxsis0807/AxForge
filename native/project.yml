@@ -1,0 +1,17 @@
+name: AxForgeNative
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  AxForgeNative:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.axsis.axforge.native
+        GENERATE_INFOPLIST_FILE: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
