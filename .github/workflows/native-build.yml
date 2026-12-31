@@ -23,6 +23,14 @@ jobs:
           python3 tools/ci_build/github/apple/build_apple_framework.py --help
           ./build.sh --config Release --build_dir "$RUNNER_TEMP/ort-build" --use_xcode --ios --apple_sysroot iphoneos --osx_arch arm64 --apple_deploy_target 17.0 --build_apple_framework --skip_tests --parallel 2
           find "$RUNNER_TEMP/ort-build" -name '*.framework' -print
+      - name: Stage source-built runtime
+        run: |
+          mkdir -p native/Vendor
+          cp -R "$RUNNER_TEMP/ort-build/Release/Release-iphoneos/onnxruntime.framework" native/Vendor/
+          lipo -archs native/Vendor/onnxruntime.framework/onnxruntime | grep -w arm64
+          file native/Vendor/onnxruntime.framework/onnxruntime
+          cp "$RUNNER_TEMP/ort/LICENSE" native/Vendor/ORT-LICENSE
+          cp "$RUNNER_TEMP/ort/ThirdPartyNotices.txt" native/Vendor/ORT-ThirdPartyNotices.txt
       - name: Generate project
         run: |
           brew install xcodegen
@@ -31,15 +39,14 @@ jobs:
       - name: Build unsigned device app
         run: |
           cd native
-          pod install
-          xcodebuild -workspace AxForgeNative.xcworkspace -scheme AxForgeNative -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/axforge-build" CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" build
+          xcodebuild -project AxForgeNative.xcodeproj -scheme AxForgeNative -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/axforge-build" CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" build
       - name: Verify ORT dependency
         run: |
-          grep -F 'onnxruntime-c (1.30.0)' native/Podfile.lock
-          grep -F 'onnxruntime-objc (1.30.0)' native/Podfile.lock
           xcodebuild -version
-          pod --version
-          find native/Pods -name '*.xcframework' -print
+          app="$RUNNER_TEMP/axforge-build/Build/Products/Release-iphoneos/AxForgeNative.app"
+          test -f "$app/Frameworks/onnxruntime.framework/onnxruntime"
+          otool -L "$app/AxForgeNative" | grep onnxruntime
+          cp native/Vendor/ORT-LICENSE native/Vendor/ORT-ThirdPartyNotices.txt "$app/"
           lipo -archs "$RUNNER_TEMP/axforge-build/Build/Products/Release-iphoneos/AxForgeNative.app/AxForgeNative" | grep -w arm64
       - name: Package and verify IPA
         run: |
@@ -57,5 +64,4 @@ jobs:
           path: |
             dist/AxForgeNative.ipa
             dist/AxForgeNative.ipa.sha256
-            native/Podfile.lock
           if-no-files-found: error
