@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import UIKit
 
 @main
 struct AxForgeApp: App {
@@ -11,7 +12,61 @@ struct AxForgeApp: App {
 struct DiagnosticView: View {
     @AppStorage("diagnosticCounter") private var counter = 0
     @State private var report = "Not tested"
-    @State private var ortReport = "Not tested"
+    @State private var pending = Set<ORTTest>()
+    @State private var running: ORTTest?
+    @State private var results: [ORTTest: ORTResult] = [:]
+
+    private enum ORTTest: String, CaseIterable, Sendable {
+        case version, cpu_add, causal_conv, linear_attention
+
+        var title: String {
+            switch self {
+            case .version: return "ORT version"
+            case .cpu_add: return "CPU Add"
+            case .causal_conv: return "CausalConvWithState"
+            case .linear_attention: return "LinearAttention"
+            }
+        }
+    }
+
+    private struct ORTResult: Sendable {
+        let passed: Bool
+        let detail: String
+    }
+
+    @MainActor private func run(_ tests: [ORTTest]) {
+        guard pending.isEmpty else { return }
+        pending = Set(tests)
+        for test in tests { results.removeValue(forKey: test) }
+        Task {
+            for test in tests {
+                running = test
+                let result = await Task.detached(priority: .userInitiated) {
+                    let report = axforgeORTTest(test.rawValue)
+                    return ORTResult(passed: report["passed"] as? Bool == true,
+                                     detail: report["detail"] as? String ?? "Report unavailable")
+                }.value
+                results[test] = result
+                running = nil
+                pending.remove(test)
+            }
+        }
+    }
+
+    private func status(_ test: ORTTest) -> String {
+        if running == test { return "Running" }
+        if pending.contains(test) { return "Not tested (queued)" }
+        guard let result = results[test] else { return "Not tested" }
+        return result.passed ? "PASS" : "FAIL"
+    }
+
+    private var copiedResults: String {
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Unknown"
+        let header = "AxForge Native build \(build)\n" + Diagnostics.run()
+        return ([header] + ORTTest.allCases.map { test in
+            "\(test.title) — \(status(test))\n\(results[test]?.detail ?? "")"
+        }).joined(separator: "\n\n")
+    }
     var body: some View {
         NavigationStack {
             Form {
@@ -24,11 +79,18 @@ struct DiagnosticView: View {
                     Button("Increment saved counter") { counter += 1 }
                 }
                 Section("ORT Test 01") {
-                    Button("Check ORT runtime") {
-                        let version = axforgeORTVersion()
-                        ortReport = version == "1.30.0" ? "PASS: linked ORT " + version + "; model execution not tested." : "FAIL: unexpected ORT " + version
+                    Button("Run all tests") { run(ORTTest.allCases) }
+                        .disabled(!pending.isEmpty)
+                    ForEach(ORTTest.allCases, id: \.self) { test in
+                        Button("Run \(test.title)") { run([test]) }
+                            .disabled(!pending.isEmpty)
+                        Text(status(test))
+                        if let result = results[test] {
+                            Text(result.detail).font(.caption.monospaced()).textSelection(.enabled)
+                        }
                     }
-                    Text(ortReport).textSelection(.enabled)
+                    Button("Copy test results") { UIPasteboard.general.string = copiedResults }
+                        .disabled(results.isEmpty)
                 }
                 Section("Diagnostics") {
                     Button("Run diagnostics") { report = Diagnostics.run() }

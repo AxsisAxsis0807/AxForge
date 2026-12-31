@@ -6,7 +6,12 @@ targets:
   AxForgeNative:
     type: application
     platform: iOS
-    sources: [App]
+    sources:
+      - path: App
+        excludes: [Fixtures]
+      - path: App/Fixtures
+        type: group
+        buildPhase: resources
     dependencies:
       - framework: Vendor/onnxruntime.framework
         embed: true

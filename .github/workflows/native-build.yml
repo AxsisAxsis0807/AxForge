@@ -4,8 +4,12 @@ on:
     branches: [native/phase1]
     paths:
       - 'native/**'
+      - '!native/PROGRESS.md'
       - '.github/workflows/native-build.yml'
   workflow_dispatch:
+concurrency:
+  group: native-ipa-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -14,23 +18,37 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Build pinned ORT source for iOS
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Generate and verify synthetic models on host CPU
         run: |
-          git clone --depth 1 --branch v1.30.0 https://github.com/microsoft/onnxruntime.git "$RUNNER_TEMP/ort"
-          cd "$RUNNER_TEMP/ort"
-          test "$(git rev-parse HEAD)" = f2c39fe2f838cf35ce7da92824f5a5e3ee6e88a7
-          git submodule update --init --recursive
-          python3 tools/ci_build/github/apple/build_apple_framework.py --help
-          ./build.sh --config Release --build_dir "$RUNNER_TEMP/ort-build" --use_xcode --ios --apple_sysroot iphoneos --osx_arch arm64 --apple_deploy_target 17.0 --build_apple_framework --skip_tests --parallel 2
-          find "$RUNNER_TEMP/ort-build" -name '*.framework' -print
-      - name: Stage source-built runtime
+          python -m pip install onnx==1.20.1 onnxruntime==1.30.0
+          python native/tools/generate_smoke.py
+      - name: Identify ORT build configuration
+        id: ort-key
+        run: bash native/tools/build_ort.sh key
+      - uses: actions/cache/restore@v4
+        with:
+          path: native/Vendor
+          key: ${{ steps.ort-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ steps.ort-key.outputs.key }}-
+      - name: Validate cached ORT or rebuild from pinned source
+        id: ort
         run: |
-          mkdir -p native/Vendor
-          cp -R "$RUNNER_TEMP/ort-build/Release/Release-iphoneos/onnxruntime.framework" native/Vendor/
-          lipo -archs native/Vendor/onnxruntime.framework/onnxruntime | grep -w arm64
-          file native/Vendor/onnxruntime.framework/onnxruntime
-          cp "$RUNNER_TEMP/ort/LICENSE" native/Vendor/ORT-LICENSE
-          cp "$RUNNER_TEMP/ort/ThirdPartyNotices.txt" native/Vendor/ORT-ThirdPartyNotices.txt
+          if bash native/tools/build_ort.sh verify; then
+            echo 'rebuilt=false' >> "$GITHUB_OUTPUT"
+          else
+            bash native/tools/build_ort.sh build
+            bash native/tools/build_ort.sh verify
+            echo 'rebuilt=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/cache/save@v4
+        if: steps.ort.outputs.rebuilt == 'true'
+        with:
+          path: native/Vendor
+          key: ${{ steps.ort-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Generate project
         run: |
           brew install xcodegen
@@ -47,7 +65,9 @@ jobs:
           test -f "$app/Frameworks/onnxruntime.framework/onnxruntime"
           otool -L "$app/AxForgeNative" | grep onnxruntime
           cp native/Vendor/ORT-LICENSE native/Vendor/ORT-ThirdPartyNotices.txt "$app/"
-          lipo -archs "$RUNNER_TEMP/axforge-build/Build/Products/Release-iphoneos/AxForgeNative.app/AxForgeNative" | grep -w arm64
+          test "$(lipo -archs "$app/AxForgeNative")" = arm64
+          test "$(lipo -archs "$app/Frameworks/onnxruntime.framework/onnxruntime")" = arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" = com.axsis.axforge.native
       - name: Package and verify IPA
         run: |
           mkdir -p dist/Payload
@@ -56,7 +76,17 @@ jobs:
           test -f dist/Payload/AxForgeNative.app/AxForgeNative
           cd dist
           zip -qr AxForgeNative.ipa Payload
-          unzip -t AxForgeNative.ipa
+          unzip -tq AxForgeNative.ipa
+          verified=$(mktemp -d)
+          unzip -q AxForgeNative.ipa -d "$verified"
+          app="$verified/Payload/AxForgeNative.app"
+          cmp ../native/Vendor/onnxruntime.framework/onnxruntime "$app/Frameworks/onnxruntime.framework/onnxruntime"
+          for notice in ORT-LICENSE ORT-ThirdPartyNotices.txt; do
+            cmp "../native/Vendor/$notice" "$app/$notice"
+          done
+          for fixture in ../native/App/Fixtures/*; do
+            cmp "$fixture" "$app/${fixture##*/}"
+          done
           shasum -a 256 AxForgeNative.ipa > AxForgeNative.ipa.sha256
       - uses: actions/upload-artifact@v4
         with:
