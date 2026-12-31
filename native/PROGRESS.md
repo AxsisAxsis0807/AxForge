@@ -81,3 +81,9 @@
 3. リソース。Workerの直列実行、停止時のrun options寿命、部分出力の解放、64状態の一括更新、終了待機、サンプル数上限、モデルの使用リースを静的確認。端末のピーク、メモリ警告、発熱、異常終了は未検証。
 4. データ保全。ネイティブと専用workflowの変更のみ。Web回帰14本の結果は引き継ぎ。キャッシュ無効・公開環境専用・残存移植監査は未完了。更新後の保存確認は実機で行う。
 5. ビルド。AのIPAの成功と既存ORTキャッシュ再利用をActionsで確認。今回追加のPython/Node構文とCの状態表をCloudで確認。B/Cの実機と参照実行は新しい端末報告で判断する。
+
+### 参照CPUの自動検証
+
+- CPU実装のコミットは 24ff2aba6f4eebb731544e1d7afca8902c0408f2。Native IPA の Actions は 52977098864。
+- .github/workflows/native-cpu-reference.yml を追加。公開リポジトリの標準 Ubuntu ランナーで固定モデルの5ファイルをSHA-256・サイズ検証し、既定の診断プロンプトを独立の Transformers.js で整形、ORT 1.30.0 CPUでPrefillと16トークンを実行する。成果物はトークンID・最大logit・top-2差・入力ID。iPhone側の一致とは別判定とする。
+- 検証対象プロンプトは「Explain in one paragraph how a seed grows into a plant.」。実機の同じ入力と16トークンで「Copy token comparison data」のJSONを取得し、固定モデルがある参照ホストで `python native/tools/reference-cpu.py /path/to/model --device device.json` を実行して比較する。差があれば最初に異なる位置を調べる。

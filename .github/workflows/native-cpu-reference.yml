@@ -1,0 +1,96 @@
+name: Native fixed CPU reference
+on:
+  push:
+    branches: [native/phase1]
+    paths: ['.github/workflows/native-cpu-reference.yml']
+  workflow_dispatch:
+concurrency:
+  group: native-cpu-reference-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  fixed-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Verify tokenizer assets and prepare a reference prompt
+        run: |
+          python native/tools/tokenizer-assets.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/tokenizer-manifest.json"
+          npm ci
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { writeFileSync } from 'node:fs'
+          import { join } from 'node:path'
+          import { AutoTokenizer, env } from '@huggingface/transformers'
+          const root = process.env.RUNNER_TEMP
+          const prompt = 'Explain in one paragraph how a seed grows into a plant.'
+          env.allowRemoteModels = false
+          const tokenizer = await AutoTokenizer.from_pretrained(join(root, 'model'), { local_files_only: true })
+          const formatted = tokenizer.apply_chat_template([{ role: 'user', content: prompt }], {
+            tokenize: false, add_generation_prompt: true, enable_thinking: false,
+          })
+          const ids = tokenizer(formatted, { add_special_tokens: false, return_tensor: false }).input_ids
+          assert.ok(ids.length > 1 && ids.length + 15 <= 512)
+          writeFileSync(join(root, 'reference', 'input-ids.json'), JSON.stringify(ids))
+          writeFileSync(join(root, 'reference', 'prompt.txt'), prompt + '\n')
+          JS
+      - name: Download and verify pinned q4f16 files with bounded memory
+        run: |
+          python -m pip install numpy==2.4.1 onnxruntime==1.30.0
+          python -u - <<'PY'
+          import hashlib
+          import os
+          import runpy
+          import urllib.request
+          from pathlib import Path
+
+          oracle = runpy.run_path("native/tools/reference-cpu.py")
+          root = Path(os.environ["RUNNER_TEMP"], "model")
+          origin = "https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/resolve/"
+          revision = oracle["REVISION"]
+          for path, (expected_bytes, expected_digest) in oracle["FILES"].items():
+              target = root / path
+              target.parent.mkdir(parents=True, exist_ok=True)
+              part = target.with_suffix(target.suffix + ".part")
+              print(f"Fetching {path} ({expected_bytes} bytes)")
+              digest = hashlib.sha256()
+              length = 0
+              with urllib.request.urlopen(f"{origin}{revision}/{path}", timeout=120) as response, part.open("wb") as out:
+                  if not response.geturl().startswith("https://"):
+                      raise ValueError(f"Non-HTTPS response for {path}")
+                  while block := response.read(1024 * 1024):
+                      length += len(block)
+                      if length > expected_bytes:
+                          raise ValueError(f"Oversized response for {path}")
+                      digest.update(block)
+                      out.write(block)
+              if length != expected_bytes or digest.hexdigest() != expected_digest:
+                  raise ValueError(f"Download mismatch for {path}")
+              part.rename(target)
+          PY
+      - name: Execute fixed CPU prefill and 16 greedy decode steps
+        run: |
+          python -u native/tools/reference-cpu.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json"             --limit 16 > "$RUNNER_TEMP/reference/cpu.json"
+          cat "$RUNNER_TEMP/reference/cpu.json"
+          python - "$RUNNER_TEMP/reference/cpu.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1]) as stream:
+              result = json.load(stream)
+          if len(result["steps"]) != 16:
+              raise ValueError(f"Reference produced {len(result['steps'])} of 16 required tokens")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-fixed-cpu-reference
+          path: ${{ runner.temp }}/reference/
+          if-no-files-found: error
