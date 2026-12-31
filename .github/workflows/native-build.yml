@@ -21,7 +21,17 @@ jobs:
           xcodegen generate
       - name: Build unsigned device app
         run: |
-          xcodebuild -project native/AxForgeNative.xcodeproj -scheme AxForgeNative -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/axforge-build" CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" build
+          cd native
+          pod install
+          xcodebuild -workspace AxForgeNative.xcworkspace -scheme AxForgeNative -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/axforge-build" CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" build
+      - name: Verify ORT dependency
+        run: |
+          grep -F 'onnxruntime-c (1.30.0)' native/Podfile.lock
+          grep -F 'onnxruntime-objc (1.30.0)' native/Podfile.lock
+          xcodebuild -version
+          pod --version
+          find native/Pods -name '*.xcframework' -print
+          lipo -archs "$RUNNER_TEMP/axforge-build/Build/Products/Release-iphoneos/AxForgeNative.app/AxForgeNative" | grep -w arm64
       - name: Package and verify IPA
         run: |
           mkdir -p dist/Payload
@@ -38,4 +48,5 @@ jobs:
           path: |
             dist/AxForgeNative.ipa
             dist/AxForgeNative.ipa.sha256
+            native/Podfile.lock
           if-no-files-found: error
