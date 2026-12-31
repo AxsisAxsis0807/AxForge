@@ -6,7 +6,7 @@
 - 合成 Add と FP16 hybrid演算を収録。LinearAttention は 32 heads × 128、gated_delta、chunk_size 64。Convは8192チャネル、状態は [1,8192,3]。どちらも4回の1トークン実行で前回の出力状態を次回へ受け渡す。
 - 事前に固定したFP16許容誤差は abs(actual-reference) ≤ 2^-8 + 2^-8 × abs(reference)。FP16の1付近の4 ULPを基準とし、短い系列の状態の丸めと演算差を許容する。Addは完全一致。各状態と出力を比較し、実機の再初期化後は出力と状態のバイト列のSHA-256も照合。
 - 端末表示は物理フットプリント、追加使用可能メモリ推定、サンプル最大値、解放前後、温度状態、単調時計によるセッションとRunの計測。総RAMは既存端末診断に保持。
-- このチェックポイントのローカル検証はPython構文、YAML読み込み、シェル構文。LinuxにXcodeなし。Python依存インストールはCloudプロキシ接続エラー。新規Actions・IPA・iPhone演算の結果は未確認。
+- このチェックポイントのローカル検証はPython構文、YAML読み込み、シェル構文。LinuxにXcodeなし。Python依存インストールはCloudプロキシ接続エラー。macOS Actions の結果と IPA は下記に記録。iPhone演算は未確認。
 
 ## 再開地点
 
@@ -22,4 +22,11 @@
 
 初回実装コミット 0c88cf1028a0cb1e773597575bcc65df46e52cdb の Actions 52933323121 で、合成モデルの生成・構造検証・macOS CPU上での数値照合が成功。監査で修正した8192チャネルのConvを含むIPAは後続コミットのActionsで判定する。
 
-修正版のビルド対象SHAは 0eb8f56109d9f16999e32d1702f12ab89b34e08e。Actions 52935464041 は初回のキャッシュ作成が終わるまで待機中。初回のソースビルドの参考所要時間は旧Actions 52913697311で56分24秒。
+修正版のビルド対象SHAは 0eb8f56109d9f16999e32d1702f12ab89b34e08e。Actions 52935464041 はキャッシュ再利用で成功。初回のソースビルドの参考所要時間は旧Actions 52913697311で56分24秒。
+
+## 最終自動検証 — 実機検証待ち
+
+- IPAビルド対象は 0eb8f56109d9f16999e32d1702f12ab89b34e08e。初回の Actions 52933323121 は公式ソースビルド、キャッシュ保存、リンク、IPA生成に成功。最終 [Actions 52935464041](https://github.com/AxsisAxsis0807/AxForge/actions/runs/52935464041) はそのキャッシュを復元し、ファイル整合性、arm64、iOSリンクを再検査。ORTの再ビルドは実行されなかった。
+- 最終macOS CPUでは Add 3回、CausalConvWithState 4回、LinearAttention 4回の構造・型・形状・有限値・参照値の照合が成功。Swift/Objective-C、iOS arm64リンク、合成モデルとORTフレームワークとライセンス・第三者通知のIPA同梱、ZIP整合性、SHA-256生成も成功。
+- [AxForgeNative-unsigned artifact 18320217497](https://github.com/AxsisAxsis0807/AxForge/actions/runs/52935464041/artifacts/18320217497) に IPA と IPA用SHA-256ファイルを格納。署名とiPhone 16e上の確認は従来のSideInstaller手順で実施する。
+- 次の再開地点はiPhone 16eの上書き検証。既存カウンターを控え、同じ署名経路で上書きし、カウンター、ORT 1.30.0、3つの演算と状態の再現性、時間・メモリ・温度表示を確認してコピー。再起動後のカウンター値も照合する。4Bモデルの次工程は実機結果を確認して判断する。
