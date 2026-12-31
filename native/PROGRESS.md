@@ -87,3 +87,5 @@
 - CPU実装のコミットは 24ff2aba6f4eebb731544e1d7afca8902c0408f2。Native IPA の Actions は 52977098864。
 - .github/workflows/native-cpu-reference.yml を追加。公開リポジトリの標準 Ubuntu ランナーで固定モデルの5ファイルをSHA-256・サイズ検証し、既定の診断プロンプトを独立の Transformers.js で整形、ORT 1.30.0 CPUでPrefillと16トークンを実行する。成果物はトークンID・最大logit・top-2差・入力ID。iPhone側の一致とは別判定とする。
 - 検証対象プロンプトは「Explain in one paragraph how a seed grows into a plant.」。実機の同じ入力と16トークンで「Copy token comparison data」のJSONを取得し、固定モデルがある参照ホストで `python native/tools/reference-cpu.py /path/to/model --device device.json` を実行して比較する。差があれば最初に異なる位置を調べる。
+
+- 参照 Actions 52977245901（22035bbb2e883145fd1db64a086b200afce422fb）成功。固定ファイル5本を照合し、Linux CPU/ORT 1.30.0で入力の一括Prefillと16回のトークン選択を実行。全64状態の形状・型・有限性を各ステップで検査した。選択IDは 4350, 264, 10014, 11496, 303, 14037, 16665, 440, 24719, 30137, 11, 39026, 11, 321, 22817, 11。参照 artifact 18333764195 に入力ID、出力ID、最大logit、top-2差を収録。iPhone出力との一致は未確認。
