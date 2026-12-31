@@ -51,3 +51,11 @@
 ### 次の再開地点
 
 対象ブランチを取得できる環境で本差分を適用し、固定Tokenizer・設定ファイルの信頼できるサイズとSHA-256を取得する。Webの standaloneTokenizer、tokenizerCache、tokenizerComparison を基準に実装し、既存15ケースの一致と保存の障害復旧を確認して Checkpoint A の実機試験に進む。CPUの完全グラフと共有インターフェースは独立して先行実装できるが、Checkpoint B/C の合格はそれぞれの実機結果に依存する。A/B/C はすべて未合格。
+
+## Checkpoint A — 固定Tokenizerの統合
+
+- Graph保存パッチを最新 550ede1534bfa372a9e0c688d013069e7bb3bfd8 に適用し、4ファイルだけの fast-forward を確認。native/phase1 上のコミットは c75ba5e37b92bea7bf3507918c61c7f07a4944bc。初回の Native IPA Actions は 52975783640。
+- 固定リビジョンの Hub tree からサイズと Git blob/LFS ID を照合するビルド手順を追加。実体から得た SHA-256 とサイズのマニフェストを IPA に収録する。Tokenizer重み、設定、テンプレートはアプリの明示取得時にグラフと同じ世代へ段階保存し、検証して公開する。IPAには配布アセット本体を含めない。
+- native/App/NativeTokenizer.swift と native/tools/tokenizer-* で既存 Web の standaloneTokenizer と15ケース定義を共有し、Transformers.js 独立参照と Node・macOS JavaScriptCore・実機で照合する。Nativeでの停止条件には設定の優先順から得たEOS IDを使う。モデル推論は開始しない診断ボタンを追加。
+- ローカルでは Node スクリプトの構文と Python の構文を確認。実アセットの取得、Node/JavaScriptCore の15ケース、Swiftコンパイル、IPAは同コミットのActionsで確認する。実機での取得・再起動・上書き・15ケースの結果は未確認。
+- 次は初回ビルドおよびTokenizerビルドの Actions ID、失敗時の該当段階を確認し、本記録に追記する。Checkpoint A は実機結果待ち。Checkpoint B/C は別途 CPU ブリッジと生成ライフサイクルを実装し、合格には実機結果が必要。

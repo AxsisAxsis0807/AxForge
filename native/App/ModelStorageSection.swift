@@ -13,19 +13,21 @@ struct ModelStorageSection: View {
                 Text(progress.path).font(.caption)
             }
             if !message.isEmpty { Text(message) }
-            Button("Download, resume or repair model graphs") { prepare() }
+            Button("Download, resume or repair model files") { prepare() }
+                .disabled(operation != nil)
+            Button("Verify 15 tokenizer cases") { verifyTokenizer() }
                 .disabled(operation != nil)
             if operation != nil {
                 Button("Cancel model operation") { operation?.cancel() }
             }
-            Button("Delete downloaded model graphs", role: .destructive) { confirmDeletion = true }
+            Button("Delete downloaded model files", role: .destructive) { confirmDeletion = true }
                 .disabled(operation != nil)
         }
-        .confirmationDialog("Delete downloaded model graphs?", isPresented: $confirmDeletion) {
-            Button("Delete downloaded model graphs", role: .destructive) {
+        .confirmationDialog("Delete downloaded model files?", isPresented: $confirmDeletion) {
+            Button("Delete downloaded model files", role: .destructive) {
                 run { store in
-                    try await store.deleteGraphs()
-                    return "Downloaded model graphs deleted."
+                    try await store.deleteModel()
+                    return "Downloaded model files deleted."
                 }
             }
         }
@@ -47,8 +49,24 @@ struct ModelStorageSection: View {
                 continuation.finish()
                 display.cancel()
             }
-            try await store.prepareGraphs { continuation.yield($0) }
-            return "Model graphs and external weights verified."
+            try await store.prepareModel { continuation.yield($0) }
+            return "Model weights, tokenizer and configuration verified."
+        }
+    }
+
+    @MainActor
+    private func verifyTokenizer() {
+        run { store in
+            let directory = try await store.verifiedModel()
+            let check = Task.detached(priority: .userInitiated) {
+                guard let script = Bundle.main.url(forResource: "native-tokenizer", withExtension: "js"),
+                      let reference = Bundle.main.url(forResource: "native-tokenizer-reference", withExtension: "json") else {
+                    throw ModelStore.Failure.unavailable
+                }
+                try NativeTokenizer(directory: directory, script: script).validateCases(reference: reference)
+            }
+            try await check.value
+            return "All 15 tokenizer cases match."
         }
     }
 

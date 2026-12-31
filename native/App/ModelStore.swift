@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-struct ModelAsset {
+struct ModelAsset: Decodable {
     let path: String
     let bytes: Int64
     let sha256: String
@@ -21,6 +21,29 @@ enum PinnedModel {
         ModelAsset(path: decoder + "_data", bytes: 2_065_635_328, sha256: "83a2b12931978d2a3577f1f1a19e7ec42b87a760e87567dd26313fd933dcddd3"),
         ModelAsset(path: decoder + "_data_1", bytes: 367_513_600, sha256: sharedDigest)
     ]
+
+    private struct TokenizerManifest: Decodable {
+        let revision: String
+        let assets: [ModelAsset]
+    }
+
+    static func assets(in bundle: Bundle = .main) throws -> [ModelAsset] {
+        guard let url = bundle.url(forResource: "native-tokenizer-manifest", withExtension: "json") else {
+            throw ModelStore.Failure.unavailable
+        }
+        let manifest = try JSONDecoder().decode(TokenizerManifest.self, from: Data(contentsOf: url))
+        let required: Set<String> = ["tokenizer.json", "tokenizer_config.json", "config.json"]
+        let permitted = required.union(["generation_config.json", "chat_template.jinja"])
+        let paths = Set(manifest.assets.map(\.path))
+        guard manifest.revision == revision, required.isSubset(of: paths), paths.isSubset(of: permitted),
+              paths.count == manifest.assets.count, manifest.assets.allSatisfy({
+                  (1...32 * 1024 * 1024).contains($0.bytes) &&
+                      $0.sha256.utf8.count == 64 &&
+                      $0.sha256.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+              }) else { throw ModelStore.Failure.corrupt(url.lastPathComponent) }
+        return graphs + manifest.assets
+    }
+
 }
 
 actor ModelStore {
@@ -70,12 +93,13 @@ actor ModelStore {
     }
 
     /// Called by explicit user action. Cancellation retains completed ranges for the next attempt.
-    func prepareGraphs(progress: @Sendable (Progress) -> Void) async throws {
+    func prepareModel(progress: @Sendable (Progress) -> Void) async throws {
         guard !preparing else { throw Failure.busy }
         preparing = true
         defer { preparing = false }
 
-        if try modelsExist() { return }
+        let assets = try PinnedModel.assets()
+        if try modelsExist(assets) { return }
         var directory = root
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
         var resource = URLResourceValues()
@@ -90,8 +114,8 @@ actor ModelStore {
         try files.createDirectory(at: staging, withIntermediateDirectories: true)
 
         var offsets: [String: Int64] = [:]
-        let total = PinnedModel.graphs.reduce(Int64(0)) { $0 + $1.bytes }
-        for asset in PinnedModel.graphs {
+        let total = assets.reduce(Int64(0)) { $0 + $1.bytes }
+        for asset in assets {
             let part = staging.appendingPathComponent(asset.path)
             let bytes = try size(part)
             let invalidCompleteFile = try (bytes == asset.bytes && !verify(asset, at: staging))
@@ -109,7 +133,7 @@ actor ModelStore {
             let required = remaining
             guard available >= required else { throw Failure.storage(required, available) }
         }
-        for asset in PinnedModel.graphs {
+        for asset in assets {
             let part = staging.appendingPathComponent(asset.path)
             var offset = offsets[asset.path, default: 0]
             progress(.init(path: asset.path, receivedBytes: received, totalBytes: total))
@@ -130,20 +154,20 @@ actor ModelStore {
         try files.moveItem(at: staging, to: published)
     }
 
-    func verifiedGraphs() throws -> URL {
+    func verifiedModel() throws -> URL {
         guard !preparing else { throw Failure.busy }
-        guard try modelsExist() else { throw Failure.unavailable }
+        guard try modelsExist(PinnedModel.assets()) else { throw Failure.unavailable }
         return published
     }
 
     /// The caller must release any sessions using these paths before deleting.
-    func deleteGraphs() throws {
+    func deleteModel() throws {
         guard !preparing else { throw Failure.busy }
         if files.fileExists(atPath: root.path) { try files.removeItem(at: root) }
     }
 
-    private func modelsExist() throws -> Bool {
-        for asset in PinnedModel.graphs {
+    private func modelsExist(_ assets: [ModelAsset]) throws -> Bool {
+        for asset in assets {
             if try !verify(asset, at: published) { return false }
         }
         return true

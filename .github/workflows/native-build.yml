@@ -25,6 +25,20 @@ jobs:
         run: |
           python -m pip install onnx==1.20.1 onnxruntime==1.30.0
           python native/tools/generate_smoke.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Verify pinned tokenizer assets and compare all 15 cases
+        run: |
+          assets="$RUNNER_TEMP/axforge-tokenizer-assets"
+          fixtures="native/App/Fixtures"
+          python native/tools/tokenizer-assets.py "$assets" "$fixtures/native-tokenizer-manifest.json"
+          npm ci
+          node native/tools/bundle-tokenizer.mjs
+          node native/tools/tokenizer-reference.mjs "$assets" "$fixtures/native-tokenizer-reference.json"
+          swiftc -framework JavaScriptCore native/App/NativeTokenizer.swift native/tools/tokenizer-host/main.swift -o "$RUNNER_TEMP/tokenizer-check"
+          "$RUNNER_TEMP/tokenizer-check" "$assets" "$fixtures/native-tokenizer.js" "$fixtures/native-tokenizer-reference.json"
       - name: Identify ORT build configuration
         id: ort-key
         run: bash native/tools/build_ort.sh key
