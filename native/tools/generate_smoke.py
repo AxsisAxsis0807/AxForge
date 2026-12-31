@@ -1,6 +1,10 @@
 """Generate a tiny synthetic CPU test; no model weights or network."""
+import json
 from pathlib import Path
+
+import numpy as np
 import onnx
+import onnxruntime as ort
 from onnx import helper, TensorProto
 
 out = Path(__file__).resolve().parents[1] / "App" / "Fixtures"
@@ -17,18 +21,14 @@ onnx.save(model, out / "cpu_add.onnx")
 # Reference arithmetic uses float64, with FP16 rounding at graph boundaries.
 # Four FP16 epsilons bound the short, well-scaled fixtures (including state
 # round trips). This bound is shared by the host and device checks.
-import json
-import numpy as np
-import onnxruntime as ort
-
 FP16_TOL = 4 * 2**-10
 FP16 = TensorProto.FLOAT16
 
 def tensor(name, shape, dtype=FP16):
     return helper.make_tensor_value_info(name, dtype, shape)
 
-def compile_fixture(name, op, inputs, outputs, constants=(), **attributes):
-    node = helper.make_node(op, [v.name for v in inputs] + list(constants),
+def compile_fixture(name, op, inputs, outputs, **attributes):
+    node = helper.make_node(op, [v.name for v in inputs],
                             [v.name for v in outputs], domain="com.microsoft", **attributes)
     graph = helper.make_graph([node], name, inputs, outputs)
     model = helper.make_model(graph,
@@ -74,8 +74,9 @@ def verify(name, steps, state=None):
 
 def convolution():
     name = "causal_conv"
-    shape, state_shape = [1, 2, 1], [1, 2, 3]
-    inputs = [tensor("x", shape), tensor("w", [2, 1, 4]), tensor("state", state_shape)]
+    channels = 8192
+    shape, state_shape = [1, channels, 1], [1, channels, 3]
+    inputs = [tensor("x", shape), tensor("w", [channels, 1, 4]), tensor("state", state_shape)]
     outputs = [tensor("y", shape), tensor("present", state_shape)]
     graph = helper.make_graph(
         [helper.make_node("CausalConvWithState", ["x", "w", "", "state"], ["y", "present"],
@@ -89,9 +90,11 @@ def convolution():
     initial = history = np.zeros(state_shape, dtype=np.float16)
     weights = np.array([[[0.25, -0.5, 0.75, 0.5]], [[-0.5, 0.25, 0.5, -0.25]]],
                        dtype=np.float16)
+    channel = np.arange(channels)
+    weights = weights[channel % 2]
     steps = []
     for token in range(4):
-        x = np.array([[[0.5 + token / 8], [-0.25 - token / 4]]], dtype=np.float16)
+        x = ((channel % 11 - 5) / 8 + (token + 1) / 16).astype(np.float16).reshape(shape)
         window = np.concatenate((history, x), axis=-1)
         total = (window.astype(float) * weights[:, 0, :]).sum(axis=-1, keepdims=True)
         history = window[:, :, 1:]
@@ -137,7 +140,13 @@ def attention():
     verify(name, steps, initial)
 
 assert ort.__version__ == "1.30.0", ort.__version__
-verify("cpu_add", [({"x": np.array([2, -3, 0, 10], dtype=np.float32)},
-                    {"y": np.array([3, -1, 3, 14], dtype=np.float32)})])
+verify("cpu_add", [
+    ({"x": np.array([2, -3, 0, 10], dtype=np.float32)},
+     {"y": np.array([3, -1, 3, 14], dtype=np.float32)}),
+    ({"x": np.array([-1, 0, 4, -8], dtype=np.float32)},
+     {"y": np.array([0, 2, 7, -4], dtype=np.float32)}),
+    ({"x": np.array([0.5, -0.5, 2.5, -2.5], dtype=np.float32)},
+     {"y": np.array([1.5, 1.5, 5.5, 1.5], dtype=np.float32)}),
+])
 convolution()
 attention()

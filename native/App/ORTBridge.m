@@ -147,6 +147,7 @@ cleanup:
 
 static BOOL RunStep(Runtime rt, NSDictionary *step, OrtValue **state, double tolerance,
                     double *elapsed, double *maxError, NSMutableArray<NSData *> *digests,
+                    NSMutableArray<NSString *> *log, uint64_t *max, NSUInteger index,
                     NSString *__strong *error) {
     NSDictionary *inputs = step[@"inputs"];
     NSDictionary *outputs = step[@"outputs"];
@@ -178,6 +179,7 @@ static BOOL RunStep(Runtime rt, NSDictionary *step, OrtValue **state, double tol
     OrtStatus *status = rt.api->Run(rt.session, NULL, inputNames, values, inputCount,
                                    outputNames, outputKeys.count, results);
     *elapsed = Now() - start;
+    Sample(log, [NSString stringWithFormat:@"Run %lu return (tensors live)", (unsigned long)index], max);
     if (!Check(rt.api, status, @"CPU Run", error)) goto cleanup;
     for (NSUInteger i = 0; i < outputKeys.count; i++) {
         NSString *key = outputKeys[i];
@@ -228,14 +230,13 @@ static BOOL RunCycle(NSString *path, NSDictionary *spec, NSMutableArray<NSString
     for (NSDictionary *step in steps) {
         @autoreleasepool {
             double elapsed = 0;
-            if (!RunStep(rt, step, &state, tolerance, &elapsed, &maximumError, digests, error)) {
+            if (!RunStep(rt, step, &state, tolerance, &elapsed, &maximumError, digests, log, max, runs + 1, error)) {
                 *error = [NSString stringWithFormat:@"Run %lu: %@", (unsigned long)runs + 1, *error];
                 goto cleanup;
             }
             if (!runs) first = elapsed;
             total += elapsed;
             runs++;
-            Sample(log, [NSString stringWithFormat:@"After run %lu", (unsigned long)runs], max);
         }
     }
     if (!runs) {
