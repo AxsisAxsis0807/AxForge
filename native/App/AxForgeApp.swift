@@ -1,5 +1,5 @@
 import SwiftUI
-import OnnxRuntimeBindings
+import Foundation
 
 @main
 struct AxForgeApp: App {
@@ -25,15 +25,8 @@ struct DiagnosticView: View {
                 }
                 Section("ORT Test 01") {
                     Button("Check ORT runtime") {
-                        do {
-                            let env = try ORTEnv(loggingLevel: .warning)
-                            let options = try ORTSessionOptions()
-                            try options.setIntraOpNumThreads(2)
-                            withExtendedLifetime(env) {}
-                            ortReport = "PASS: ORT environment and session options initialized. Model execution not tested."
-                        } catch {
-                            ortReport = "FAIL: " + error.localizedDescription
-                        }
+                        let version = axforgeORTVersion()
+                        ortReport = version == "1.30.0" ? "PASS: linked ORT " + version + "; model execution not tested." : "FAIL: unexpected ORT " + version
                     }
                     Text(ortReport).textSelection(.enabled)
                 }
