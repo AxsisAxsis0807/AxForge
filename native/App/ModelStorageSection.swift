@@ -25,8 +25,8 @@ struct ModelStorageSection: View {
         }
         .confirmationDialog("Delete downloaded model files?", isPresented: $confirmDeletion) {
             Button("Delete downloaded model files", role: .destructive) {
-                run { store in
-                    try await store.deleteModel()
+                run { _ in
+                    try await NativeInference.shared.deleteModel()
                     return "Downloaded model files deleted."
                 }
             }
@@ -35,7 +35,7 @@ struct ModelStorageSection: View {
 
     @MainActor
     private func prepare() {
-        run { store in
+        run { _ in
             let (updates, continuation) = AsyncStream.makeStream(
                 of: ModelStore.Progress.self, bufferingPolicy: .bufferingNewest(1)
             )
@@ -49,7 +49,7 @@ struct ModelStorageSection: View {
                 continuation.finish()
                 display.cancel()
             }
-            try await store.prepareModel { continuation.yield($0) }
+            try await NativeInference.shared.prepareModel { continuation.yield($0) }
             return "Model weights, tokenizer and configuration verified."
         }
     }
@@ -58,6 +58,7 @@ struct ModelStorageSection: View {
     private func verifyTokenizer() {
         run { store in
             let directory = try await store.verifiedModel()
+            try Task.checkCancellation()
             let check = Task.detached(priority: .userInitiated) {
                 guard let script = Bundle.main.url(forResource: "native-tokenizer", withExtension: "js"),
                       let reference = Bundle.main.url(forResource: "native-tokenizer-reference", withExtension: "json") else {
@@ -66,6 +67,7 @@ struct ModelStorageSection: View {
                 try NativeTokenizer(directory: directory, script: script).validateCases(reference: reference)
             }
             try await check.value
+            try Task.checkCancellation()
             return "All 15 tokenizer cases match."
         }
     }

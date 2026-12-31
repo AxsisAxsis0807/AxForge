@@ -8,6 +8,8 @@ NSString *axforgeORTVersion(void) {
 #import <os/proc.h>
 #import <time.h>
 #import <math.h>
+#import <stdio.h>
+#import <string.h>
 #import <CommonCrypto/CommonDigest.h>
 
 typedef struct {
@@ -299,3 +301,349 @@ NSDictionary<NSString *, id> *axforgeORTTest(NSString *name) {
     if (error) [log addObject:error];
     return @{@"passed": @(passed), @"detail": [log componentsJoinedByString:@"\n"]};
 }
+
+#pragma mark - Fixed full-graph CPU execution
+
+enum { AxStateCount = 64, AxVocabulary = 248320, AxWidth = 2560 };
+
+typedef struct {
+    char input[40];
+    char output[40];
+    int64_t dims[4];
+    size_t rank;
+    BOOL grows;
+} AxStateSpec;
+
+static void AxStateDescription(AxStateSpec specs[AxStateCount]) {
+    for (int layer = 0; layer < 32; layer++) {
+        AxStateSpec *a = &specs[layer * 2];
+        AxStateSpec *b = a + 1;
+        if (layer % 4 == 3) {
+            snprintf(a->input, sizeof(a->input), "past_key_values.%d.key", layer);
+            snprintf(b->input, sizeof(b->input), "past_key_values.%d.value", layer);
+            snprintf(a->output, sizeof(a->output), "present.%d.key", layer);
+            snprintf(b->output, sizeof(b->output), "present.%d.value", layer);
+            a->rank = b->rank = 4;
+            a->grows = b->grows = YES;
+            a->dims[0] = b->dims[0] = 1;
+            a->dims[1] = b->dims[1] = 4;
+            a->dims[3] = b->dims[3] = 256;
+        } else {
+            snprintf(a->input, sizeof(a->input), "past_conv.%d", layer);
+            snprintf(b->input, sizeof(b->input), "past_recurrent.%d", layer);
+            snprintf(a->output, sizeof(a->output), "present_conv.%d", layer);
+            snprintf(b->output, sizeof(b->output), "present_recurrent.%d", layer);
+            a->rank = 3;
+            b->rank = 4;
+            a->dims[0] = b->dims[0] = 1;
+            a->dims[1] = 8192;
+            a->dims[2] = 3;
+            b->dims[1] = 32;
+            b->dims[2] = b->dims[3] = 128;
+        }
+    }
+}
+
+static BOOL AxAllocate(Runtime rt, ONNXTensorElementDataType type,
+                       const int64_t *dims, size_t rank, OrtValue **value,
+                       void **data, NSString *label, NSString *__strong *error) {
+    return Check(rt.api, rt.api->CreateTensorAsOrtValue(rt.allocator, dims, rank, type, value), label, error) &&
+           Check(rt.api, rt.api->GetTensorMutableData(*value, data), label, error);
+}
+
+static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType wanted,
+                     const int64_t *dims, size_t rank, NSString *label, NSString *__strong *error) {
+    if (!value) {
+        *error = [label stringByAppendingString:@": missing tensor"];
+        return NO;
+    }
+    OrtTensorTypeAndShapeInfo *info = NULL;
+    ONNXTensorElementDataType type;
+    size_t actualRank;
+    int64_t actual[4];
+    BOOL ok = Check(rt.api, rt.api->GetTensorTypeAndShape(value, &info), label, error) &&
+        Check(rt.api, rt.api->GetTensorElementType(info, &type), label, error) &&
+        Check(rt.api, rt.api->GetDimensionsCount(info, &actualRank), label, error);
+    if (ok && (type != wanted || actualRank != rank)) {
+        *error = [label stringByAppendingString:@": unexpected type or rank"];
+        ok = NO;
+    }
+    if (ok) {
+        ok = Check(rt.api, rt.api->GetDimensions(info, actual, rank), label, error);
+        if (ok && memcmp(dims, actual, rank * sizeof(int64_t)) != 0) {
+            *error = [label stringByAppendingString:@": unexpected shape"];
+            ok = NO;
+        }
+    }
+    if (info) rt.api->ReleaseTensorTypeAndShapeInfo(info);
+    return ok;
+}
+
+@implementation AxForgeCPU {
+    Runtime _runtime;
+    OrtSession *_embedding;
+    OrtValue *_states[AxStateCount];
+    AxStateSpec _specs[AxStateCount];
+    OrtRunOptions *_run;
+    NSLock *_cancelLock;
+    BOOL _cancelled;
+    int64_t _past;
+    uint64_t _peak;
+    NSMutableArray<NSString *> *_log;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _cancelLock = [NSLock new];
+        _log = [NSMutableArray new];
+        AxStateDescription(_specs);
+    }
+    return self;
+}
+
+- (NSString *)loadEmbedding:(NSString *)embedding decoder:(NSString *)decoder {
+    if (_runtime.env) return @"Sessions are already loaded.";
+    _runtime.api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+    if (!_runtime.api || ![axforgeORTVersion() isEqualToString:@"1.30.0"]) {
+        return @"Expected ONNX Runtime 1.30.0.";
+    }
+    const OrtApi *api = _runtime.api;
+    NSString *error = nil;
+    [_log removeAllObjects];
+    _peak = 0;
+    Sample(_log, @"Before CPU session creation", &_peak);
+    [self savePhase:@"Creating CPU embedding session"];
+    if (!Check(api, api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "AxForgeFixedModel", &_runtime.env),
+               @"Create environment", &error) ||
+        !Check(api, api->CreateSessionOptions(&_runtime.options), @"Create session options", &error) ||
+        !Check(api, api->GetAllocatorWithDefaultOptions(&_runtime.allocator), @"Get CPU allocator", &error) ||
+        !Check(api, api->CreateSession(_runtime.env, embedding.fileSystemRepresentation,
+                                      _runtime.options, &_embedding), @"Create embedding session", &error)) {
+        Sample(_log, @"Embedding session creation failed", &_peak);
+        [self unload];
+        return error;
+    }
+    Sample(_log, @"After embedding session creation", &_peak);
+    [self savePhase:@"Creating CPU decoder session"];
+    if (!Check(api, api->CreateSession(_runtime.env, decoder.fileSystemRepresentation,
+                                      _runtime.options, &_runtime.session), @"Create decoder session", &error)) {
+        Sample(_log, @"Decoder session creation failed", &_peak);
+        [self unload];
+        return error;
+    }
+    Sample(_log, @"After decoder session creation", &_peak);
+    size_t embedInputs, embedOutputs, decoderInputs, decoderOutputs;
+    if (!Check(api, api->SessionGetInputCount(_embedding, &embedInputs), @"Embedding input count", &error) ||
+        !Check(api, api->SessionGetOutputCount(_embedding, &embedOutputs), @"Embedding output count", &error) ||
+        !Check(api, api->SessionGetInputCount(_runtime.session, &decoderInputs), @"Decoder input count", &error) ||
+        !Check(api, api->SessionGetOutputCount(_runtime.session, &decoderOutputs), @"Decoder output count", &error) ||
+        embedInputs != 1 || embedOutputs != 1 || decoderInputs != 68 || decoderOutputs != 65) {
+        [self unload];
+        return error ?: @"Unexpected fixed graph input or output count.";
+    }
+    [self savePhase:@"CPU sessions loaded"];
+    return nil;
+}
+
+- (NSString *)beginGeneration {
+    if (!_runtime.session || _run) return @"Cannot start generation in the current state.";
+    NSString *error = nil;
+    [_cancelLock lock];
+    _cancelled = NO;
+    BOOL created = Check(_runtime.api, _runtime.api->CreateRunOptions(&_run), @"Create run options", &error);
+    [_cancelLock unlock];
+    if (!created) return error;
+    _past = 0;
+    [self savePhase:@"Allocating generation state"];
+    for (size_t i = 0; i < AxStateCount; i++) {
+        AxStateSpec spec = _specs[i];
+        void *buffer = NULL;
+        NSString *label = [NSString stringWithUTF8String:spec.input];
+        if (!AxAllocate(_runtime, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, spec.dims, spec.rank,
+                        &_states[i], &buffer, label, &error)) {
+            [self finishGeneration];
+            return error;
+        }
+        size_t count = 1;
+        for (size_t dim = 0; dim < spec.rank; dim++) count *= (size_t)spec.dims[dim];
+        if (count) memset(buffer, 0, count * sizeof(uint16_t));
+    }
+    return nil;
+}
+
+- (NSDictionary<NSString *, id> *)step:(NSArray<NSNumber *> *)ids {
+    if (!_run || !ids.count || ids.count > 262144 || _past + (int64_t)ids.count > 262144 ||
+        (_past != 0 && ids.count != 1)) return @{@"error": @"Invalid fixed-model inference window."};
+
+    Runtime rt = _runtime;
+    const OrtApi *api = rt.api;
+    const int64_t length = (int64_t)ids.count;
+    const int64_t total = _past + length;
+    const int64_t inputDims[] = {1, length};
+    const int64_t embeddingDims[] = {1, length, AxWidth};
+    const int64_t maskDims[] = {1, total};
+    const int64_t positionDims[] = {3, 1, length};
+    const int64_t logitsDims[] = {1, 1, AxVocabulary};
+    const char *embeddingInputNames[] = {"input_ids"};
+    const char *embeddingOutputNames[] = {"inputs_embeds"};
+    const char *inputs[68] = {"inputs_embeds", "attention_mask", "position_ids", "num_logits_to_keep"};
+    const char *outputs[65] = {"logits"};
+    OrtValue *embedInput = NULL;
+    OrtValue *owned[4] = {0};
+    const OrtValue *feed[68] = {0};
+    OrtValue *result[65] = {0};
+    void *idBuffer = NULL, *maskBuffer = NULL, *positionBuffer = NULL, *keepBuffer = NULL, *logitBuffer = NULL;
+    NSString *error = nil;
+    NSString *phase = _past == 0 ? @"Prefill" : @"Decode";
+    int64_t best = 0;
+    float maximum = -INFINITY;
+    float runnerUp = -INFINITY;
+    NSDictionary *report = nil;
+    double started = Now();
+
+    [self savePhase:[phase stringByAppendingString:@": embedding and input preparation"]];
+    if (!AxAllocate(rt, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, inputDims, 2, &embedInput, &idBuffer,
+                    @"Embedding IDs", &error)) goto done;
+    for (int64_t i = 0; i < length; i++) {
+        int64_t id = ids[(NSUInteger)i].longLongValue;
+        if (id < 0 || id >= AxVocabulary) {
+            error = @"Embedding token ID is outside the fixed vocabulary.";
+            goto done;
+        }
+        ((int64_t *)idBuffer)[i] = id;
+    }
+    const OrtValue *embeddingFeed[] = {embedInput};
+    if (!Check(api, api->Run(_embedding, _run, embeddingInputNames, embeddingFeed, 1,
+                            embeddingOutputNames, 1, owned), @"Embedding run", &error) ||
+        !AxTensor(rt, owned[0], ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, embeddingDims, 3,
+                  @"Embedding output", &error) ||
+        !AxAllocate(rt, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, maskDims, 2, &owned[1], &maskBuffer,
+                    @"Attention mask", &error) ||
+        !AxAllocate(rt, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, positionDims, 3, &owned[2], &positionBuffer,
+                    @"Position IDs", &error) ||
+        !AxAllocate(rt, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, NULL, 0, &owned[3], &keepBuffer,
+                    @"Logits count", &error)) goto done;
+    for (int64_t i = 0; i < total; i++) ((int64_t *)maskBuffer)[i] = 1;
+    for (int64_t i = 0; i < 3 * length; i++) ((int64_t *)positionBuffer)[i] = _past + i % length;
+    *(int64_t *)keepBuffer = 1;
+    for (size_t i = 0; i < 4; i++) feed[i] = owned[i];
+    for (size_t i = 0; i < AxStateCount; i++) {
+        inputs[4 + i] = _specs[i].input;
+        outputs[1 + i] = _specs[i].output;
+        feed[4 + i] = _states[i];
+    }
+    [self savePhase:[phase stringByAppendingString:@": decoder Run"]];
+    if (!Check(api, api->Run(rt.session, _run, inputs, feed, 68, outputs, 65, result), phase, &error) ||
+        !AxTensor(rt, result[0], ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, logitsDims, 3, @"Logits", &error) ||
+        !Check(api, api->GetTensorMutableData(result[0], &logitBuffer), @"Read logits", &error)) goto done;
+    for (size_t i = 0; i < AxStateCount; i++) {
+        AxStateSpec spec = _specs[i];
+        if (spec.grows) spec.dims[2] = total;
+        if (!AxTensor(rt, result[1 + i], ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, spec.dims, spec.rank,
+                      [NSString stringWithUTF8String:spec.output], &error)) goto done;
+    }
+    for (int64_t i = 0; i < AxVocabulary; i++) {
+        float value = (float)((const _Float16 *)logitBuffer)[i];
+        if (!isfinite(value)) {
+            error = @"Non-finite decoder logits.";
+            goto done;
+        }
+        if (value > maximum) {
+            runnerUp = maximum;
+            maximum = value;
+            best = i;
+        } else if (value > runnerUp) {
+            runnerUp = value;
+        }
+    }
+
+    Sample(_log, [phase stringByAppendingString:@": validated outputs"], &_peak);
+    [_cancelLock lock];
+    if (!_cancelled) {
+        for (size_t i = 0; i < AxStateCount; i++) {
+            api->ReleaseValue(_states[i]);
+            _states[i] = result[1 + i];
+            result[1 + i] = NULL;
+        }
+        _past = total;
+        report = @{@"token": @(best), @"logit": @(maximum), @"margin": @(maximum - runnerUp),
+                   @"milliseconds": @(Now() - started)};
+    }
+    [_cancelLock unlock];
+
+done:
+    Sample(_log, [NSString stringWithFormat:@"%@ (%lld input, %lld total)", phase, length, total], &_peak);
+    if (_log.count > 256) [_log removeObjectsInRange:NSMakeRange(0, _log.count - 256)];
+    if (embedInput) api->ReleaseValue(embedInput);
+    for (size_t i = 0; i < 4; i++) if (owned[i]) api->ReleaseValue(owned[i]);
+    for (size_t i = 0; i < 65; i++) if (result[i]) api->ReleaseValue(result[i]);
+    [_cancelLock lock];
+    BOOL cancelled = _cancelled;
+    [_cancelLock unlock];
+    [self savePhase:cancelled ? @"Generation cancelled" : (error ?: [phase stringByAppendingString:@" complete"])];
+    if (cancelled) return @{@"cancelled": @YES};
+    return report ?: @{@"error": error ?: @"Decoder produced no result."};
+}
+
+- (void)cancel {
+    [_cancelLock lock];
+    _cancelled = YES;
+    if (_run) {
+        OrtStatus *status = _runtime.api->RunOptionsSetTerminate(_run);
+        if (status) _runtime.api->ReleaseStatus(status);
+    }
+    [_cancelLock unlock];
+}
+
+- (void)finishGeneration {
+    [_cancelLock lock];
+    if (_run) {
+        _runtime.api->ReleaseRunOptions(_run);
+        _run = NULL;
+    }
+    [_cancelLock unlock];
+    for (size_t i = 0; i < AxStateCount; i++) {
+        if (_states[i]) {
+            _runtime.api->ReleaseValue(_states[i]);
+            _states[i] = NULL;
+        }
+    }
+    _past = 0;
+}
+
+- (NSArray<NSString *> *)measurements {
+    return [_log arrayByAddingObject:[NSString stringWithFormat:@"Peak sampled footprint: %.2f MiB", _peak / 1048576.0]];
+}
+
+- (void)savePhase:(NSString *)phase {
+    NSURL *support = [NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory
+                                                          inDomain:NSUserDomainMask appropriateForURL:nil
+                                                            create:YES error:nil];
+    if (!support) return;
+    NSURL *path = [support URLByAppendingPathComponent:@"AxForgeLastInferencePhase.txt"];
+    NSString *sample = _log.lastObject ?: @"No memory sample";
+    NSString *record = [NSString stringWithFormat:@"%@\n%@\n%@\n", NSDate.date, phase, sample];
+    NSError *error = nil;
+    if (![record writeToURL:path atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+        NSLog(@"AxForge inference phase record: %@", error.localizedDescription);
+    }
+}
+
+- (void)unload {
+    BOOL hadSessions = _runtime.env != NULL;
+    [self finishGeneration];
+    const OrtApi *api = _runtime.api;
+    if (_runtime.session) api->ReleaseSession(_runtime.session);
+    if (_embedding) api->ReleaseSession(_embedding);
+    if (_runtime.options) api->ReleaseSessionOptions(_runtime.options);
+    if (_runtime.env) api->ReleaseEnv(_runtime.env);
+    _embedding = NULL;
+    _runtime = (Runtime){0};
+    if (hadSessions) Sample(_log, @"After releasing CPU sessions", &_peak);
+}
+
+- (void)dealloc {
+    [self unload];
+}
+@end

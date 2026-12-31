@@ -79,6 +79,7 @@ struct DiagnosticView: View {
                     Button("Increment saved counter") { counter += 1 }
                 }
                 ModelStorageSection()
+                InferenceDiagnosticSection()
                 Section("ORT Test 01") {
                     Button("Run all tests") { run(ORTTest.allCases) }
                         .disabled(!pending.isEmpty)

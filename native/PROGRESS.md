@@ -59,3 +59,25 @@
 - native/App/NativeTokenizer.swift と native/tools/tokenizer-* で既存 Web の standaloneTokenizer と15ケース定義を共有し、Transformers.js 独立参照と Node・macOS JavaScriptCore・実機で照合する。Nativeでの停止条件には設定の優先順から得たEOS IDを使う。モデル推論は開始しない診断ボタンを追加。
 - ローカルでは Node スクリプトの構文と Python の構文を確認。実アセットの取得、Node/JavaScriptCore の15ケース、Swiftコンパイル、IPAは同コミットのActionsで確認する。実機での取得・再起動・上書き・15ケースの結果は未確認。
 - 次は初回ビルドおよびTokenizerビルドの Actions ID、失敗時の該当段階を確認し、本記録に追記する。Checkpoint A は実機結果待ち。Checkpoint B/C は別途 CPU ブリッジと生成ライフサイクルを実装し、合格には実機結果が必要。
+
+### Checkpoint A Actions結果
+
+- c75ba5e37b92bea7bf3507918c61c7f07a4944bc の Actions 52975783640 は成功。保存処理の iOS arm64 コンパイルと旧合成モデルの回帰を確認。
+- 8dbcac2e933030c5f83151c068974a801504e9fb の Actions 52976172051 は固定ファイルの Git/LFS 整合性と SHA-256 算出、Node と macOS JavaScriptCore の全15ケースの完全一致、既存 ORT キャッシュの再検査、iOS arm64 ビルド、IPAアーカイブ検査を通過。署名なし artifact は 18334174384。Open/SideInstaller、取得中断からの再開、破損修復、再起動・上書き保持、アプリ内15ケースは実機未確認。
+- Actions で確認した5件のサイズ・SHA-256を native/tools/tokenizer-pins.json に固定した。以後は Hub の Git blob/LFS 照合に加えこの記録と一致した場合だけ IPA を生成する。
+
+## CPU完全グラフ統合候補 — Checkpoint B/C
+
+- native/App/ORTBridge.h と ORTBridge.m に ORT 1.30.0 CPU と未変更のモデルファイルをパス指定で読み込むブリッジを追加。FP32 embedding、INT64 mask/position/logit count、64個のFP16状態、全入力の一括Prefill、1 tokenずつのDecode、FP16 logitsの有限性検査とgreedy選択、RunOptionsのTerminate、状態とセッションの解放を実装。
+- native/App/NativeInference.swift にUI非依存の準備、ロード、状態、ストリーム、停止、エラー、解放、計測、削除の入口を追加。モデル参照中はストアのリースにより削除・修復を拒否。生成競合を拒否し、正常なEOS・上限と停止・失敗を区別する。
+- native/App/InferenceDiagnosticSection.swift と AxForgeApp.swift に操作を追加。1/16トークン、明示した512トークンの診断範囲、TTFT、メモリ、温度、端末で最後に開始した工程、比較用JSON。プロセス強制終了時は最後の工程の記録を調べる。製品コンテキストの上限は未計測。
+- native/tools/reference-cpu.py は固定ファイルの検証後に参照CPUを実行し、デバイスの比較用JSONと greedy token IDs・最大logit・top-2差を比較する。実モデル比較は未実行。数値の閾値は設定せず、差分を診断出力する。
+- 次の再開地点は同コミットのActionsでコンパイルを確認し、必要に応じて修正すること。実機では Checkpoint A の後、Bで1 token、Cで16 token・停止・解放・再ロード・再生成を個別に確認する。メモリ不足時は最後に開始した工程を回収し、精度・モデルを変更せず原因を特定する。
+
+### 今回の差分の自己監査
+
+1. 仕様。固定モデル、Bundle ID、保存キー、Web版を照合。UIに明示された長さを超える入力はエラーにする。ストリームのEOS・上限・取消・失敗を分離。Checkpoint A の端末操作、B/C全体の実機確認は残る。
+2. トークナイザーと数値。Actions上の2実装・15ケースを確認。Cの状態名生成をGCCでコンパイルし、Webグラフ定義の64入力・出力名、rank、FP16型、初回形状と一致。完全グラフの数値・トークン参照実行は未実施。
+3. リソース。Workerの直列実行、停止時のrun options寿命、部分出力の解放、64状態の一括更新、終了待機、サンプル数上限、モデルの使用リースを静的確認。端末のピーク、メモリ警告、発熱、異常終了は未検証。
+4. データ保全。ネイティブと専用workflowの変更のみ。Web回帰14本の結果は引き継ぎ。キャッシュ無効・公開環境専用・残存移植監査は未完了。更新後の保存確認は実機で行う。
+5. ビルド。AのIPAの成功と既存ORTキャッシュ再利用をActionsで確認。今回追加のPython/Node構文とCの状態表をCloudで確認。B/Cの実機と参照実行は新しい端末報告で判断する。

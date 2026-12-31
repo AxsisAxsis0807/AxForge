@@ -32,10 +32,11 @@ enum PinnedModel {
             throw ModelStore.Failure.unavailable
         }
         let manifest = try JSONDecoder().decode(TokenizerManifest.self, from: Data(contentsOf: url))
-        let required: Set<String> = ["tokenizer.json", "tokenizer_config.json", "config.json"]
-        let permitted = required.union(["generation_config.json", "chat_template.jinja"])
+        let required: Set<String> = [
+            "tokenizer.json", "tokenizer_config.json", "config.json", "generation_config.json", "chat_template.jinja"
+        ]
         let paths = Set(manifest.assets.map(\.path))
-        guard manifest.revision == revision, required.isSubset(of: paths), paths.isSubset(of: permitted),
+        guard manifest.revision == revision, paths == required,
               paths.count == manifest.assets.count, manifest.assets.allSatisfy({
                   (1...32 * 1024 * 1024).contains($0.bytes) &&
                       $0.sha256.utf8.count == 64 &&
@@ -75,6 +76,7 @@ actor ModelStore {
     private let root: URL
     private let chunkBytes: Int64 = 8 * 1024 * 1024
     private var preparing = false
+    private var modelLease: UUID?
     private var staging: URL { root.appendingPathComponent("staging", isDirectory: true) }
     private var published: URL { root.appendingPathComponent("graphs", isDirectory: true) }
 
@@ -94,7 +96,7 @@ actor ModelStore {
 
     /// Called by explicit user action. Cancellation retains completed ranges for the next attempt.
     func prepareModel(progress: @Sendable (Progress) -> Void) async throws {
-        guard !preparing else { throw Failure.busy }
+        guard !preparing, modelLease == nil else { throw Failure.busy }
         preparing = true
         defer { preparing = false }
 
@@ -155,14 +157,24 @@ actor ModelStore {
     }
 
     func verifiedModel() throws -> URL {
-        guard !preparing else { throw Failure.busy }
+        guard !preparing, modelLease == nil else { throw Failure.busy }
         guard try modelsExist(PinnedModel.assets()) else { throw Failure.unavailable }
         return published
     }
 
-    /// The caller must release any sessions using these paths before deleting.
+    func acquireModel() throws -> (id: UUID, directory: URL) {
+        let directory = try verifiedModel()
+        let id = UUID()
+        modelLease = id
+        return (id, directory)
+    }
+
+    func relinquishModel(_ id: UUID) {
+        if modelLease == id { modelLease = nil }
+    }
+
     func deleteModel() throws {
-        guard !preparing else { throw Failure.busy }
+        guard !preparing, modelLease == nil else { throw Failure.busy }
         if files.fileExists(atPath: root.path) { try files.removeItem(at: root) }
     }
 

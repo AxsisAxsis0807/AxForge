@@ -8,8 +8,7 @@ from pathlib import Path
 MODEL = "onnx-community/Qwen3.5-4B-ONNX-OPT"
 REVISION = "bb072268d0912bdc5cf4f41c8c6f53a03fd68624"
 ORIGIN = "https://huggingface.co"
-REQUIRED = ("tokenizer.json", "tokenizer_config.json", "config.json")
-OPTIONAL = ("generation_config.json", "chat_template.jinja")
+REQUIRED = ("tokenizer.json", "tokenizer_config.json", "config.json", "generation_config.json", "chat_template.jinja")
 MAX_BYTES = 32 * 1024 * 1024
 
 
@@ -36,9 +35,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     assets = []
-    for path in REQUIRED + OPTIONAL:
-        if path not in entries:
-            continue
+    for path in REQUIRED:
         entry = entries[path]
         size = entry["size"]
         if not isinstance(size, int) or not 0 < size <= MAX_BYTES:
@@ -60,7 +57,11 @@ def main():
     config = json.loads((output / "tokenizer_config.json").read_bytes())
     if not config.get("chat_template") and "chat_template.jinja" not in entries:
         raise ValueError("The pinned revision has no chat template")
-    manifest_path.write_text(json.dumps({"revision": REVISION, "assets": assets}, indent=2) + "\n")
+    observed = {"revision": REVISION, "assets": assets}
+    pinned = Path(__file__).with_name("tokenizer-pins.json").read_text()
+    if observed != json.loads(pinned):
+        raise ValueError("Tokenizer files do not match the recorded SHA-256 and size pins")
+    manifest_path.write_text(pinned)
     print(manifest_path.read_text())
 
 
