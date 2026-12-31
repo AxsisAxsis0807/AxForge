@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 concurrency:
   group: native-ipa-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
