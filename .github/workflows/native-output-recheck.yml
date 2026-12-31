@@ -1,0 +1,56 @@
+name: Native migration output recheck
+on:
+  push:
+    branches: [native/phase1]
+    paths: ['.github/workflows/native-output-recheck.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  recheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ONNXRUNTIME_NODE_INSTALL: skip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build current and pre-transfer baseline
+        run: |
+          mkdir -p recheck-output
+          baseline=$(git rev-parse '2ce42d075d79f0df452778a934937f6db3d7c325^')
+          git rev-parse HEAD > recheck-output/current.txt
+          echo "$baseline" > recheck-output/baseline.txt
+          git worktree add --detach "$RUNNER_TEMP/axforge-baseline" "$baseline"
+          npm ci
+          npm run build -- --base=/AxForge/
+          (cd "$RUNNER_TEMP/axforge-baseline" && npm ci && npm run build -- --base=/AxForge/)
+          npm install --no-save --package-lock=false playwright
+          npx playwright install --with-deps chromium
+      - name: Run only failed browser test
+        run: |
+          export TEST_URL=http://127.0.0.1:4173/AxForge/
+          export TEST_STAGE_DIST="$GITHUB_WORKSPACE/dist"
+          export TEST_BASELINE_URL=http://127.0.0.1:4174/AxForge/
+          export TEST_BASELINE_STAGE_DIST="$RUNNER_TEMP/axforge-baseline/dist"
+          export CHROMIUM_PATH="$(node -e "process.stdout.write(require('playwright').chromium.executablePath())")"
+          npm run preview -- --host 127.0.0.1 --port 4173 --strictPort > recheck-output/current-server.log 2>&1 &
+          (cd "$RUNNER_TEMP/axforge-baseline" && npm run preview -- --host 127.0.0.1 --port 4174 --strictPort) > recheck-output/baseline-server.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS "$TEST_URL" >/dev/null && curl -fsS "$TEST_BASELINE_URL" >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS "$TEST_URL" >/dev/null
+          curl -fsS "$TEST_BASELINE_URL" >/dev/null
+          set -o pipefail
+          timeout 600 node tests/cpu-output-transfer-browser.cjs 2>&1 | tee recheck-output/test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-output-recheck
+          path: recheck-output/
