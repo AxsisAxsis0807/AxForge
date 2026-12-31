@@ -7,11 +7,15 @@ targets:
     type: application
     platform: iOS
     sources: [App]
+    dependencies:
+      - framework: Vendor/onnxruntime.framework
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.axsis.axforge.native
         GENERATE_INFOPLIST_FILE: YES
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+        SWIFT_OBJC_BRIDGING_HEADER: App/ORTBridge.h
         SWIFT_VERSION: "5.0"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
