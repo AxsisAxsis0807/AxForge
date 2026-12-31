@@ -39,8 +39,8 @@ jobs:
           export TEST_BASELINE_URL=http://127.0.0.1:4174/AxForge/
           export TEST_BASELINE_STAGE_DIST="$RUNNER_TEMP/axforge-baseline/dist"
           export CHROMIUM_PATH="$(node -e "process.stdout.write(require('playwright').chromium.executablePath())")"
-          npm run preview -- --host 127.0.0.1 --port 4173 --strictPort > recheck-output/current-server.log 2>&1 &
-          (cd "$RUNNER_TEMP/axforge-baseline" && npm run preview -- --host 127.0.0.1 --port 4174 --strictPort) > recheck-output/baseline-server.log 2>&1 &
+          npm run preview -- --base=/AxForge/ --host 127.0.0.1 --port 4173 --strictPort > recheck-output/current-server.log 2>&1 &
+          (cd "$RUNNER_TEMP/axforge-baseline" && npm run preview -- --base=/AxForge/ --host 127.0.0.1 --port 4174 --strictPort) > recheck-output/baseline-server.log 2>&1 &
           for i in $(seq 1 60); do
             if curl -fsS "$TEST_URL" >/dev/null && curl -fsS "$TEST_BASELINE_URL" >/dev/null; then break; fi
             sleep 1
@@ -51,7 +51,11 @@ jobs:
             url="${pair%%|*}"
             dist="${pair#*|}"
             worker=$(find "$dist/assets" -maxdepth 1 -name 'stage.worker-*.js' -printf '%f\n')
-            curl -fsS -D - -o /dev/null "${url}assets/$worker" | tee -a recheck-output/worker-http.log
+            headers=$(mktemp)
+            curl -fsS -D "$headers" -o /dev/null "${url}assets/$worker"
+            cat "$headers" | tee -a recheck-output/worker-http.log
+            grep -Eiq '^content-type: (text|application)/(javascript|ecmascript)' "$headers"
+            rm "$headers"
           done
           cat > browser-diagnostics.cjs <<'JS'
           const { chromium } = require('playwright')
