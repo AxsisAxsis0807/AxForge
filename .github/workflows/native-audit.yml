@@ -9,7 +9,7 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,7 +42,47 @@ jobs:
           PY
           git ls-files 'tests/*' 'native/*' > audit-output/test-inventory.txt
           cp package.json audit-output/
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run migration regression tests
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+          VITE_IFRAME_PARENT_ORIGINS: http://127.0.0.1:4173
+        run: |
+          mkdir -p audit-output/tests
+          run_test() {
+            name="$1"; shift
+            if timeout 300 "$@" > "audit-output/tests/$name.log" 2>&1; then
+              echo "$name PASS" >> audit-output/test-results.txt
+            else
+              code=$?
+              echo "$name FAIL ($code)" >> audit-output/test-results.txt
+            fi
+          }
+          run_test install npm ci
+          run_test typecheck npm run typecheck
+          run_test build npm run build -- --base=/AxForge/
+          for name in cpu-output-transfer gpu-governor gpu-queue-drain iframe-deployment iframe-memory three-stage-core; do
+            run_test "$name" node "tests/$name.cjs"
+          done
+          run_test playwright-install npm install --no-save --package-lock=false playwright
+          run_test browsers npx playwright install --with-deps chromium webkit
+          export CHROMIUM_PATH="$(node -e "process.stdout.write(require('playwright').chromium.executablePath())")"
+          npm run dev -- --host 127.0.0.1 > audit-output/tests/dev.log 2>&1 &
+          npm run preview -- --host 127.0.0.1 --base=/AxForge/ > audit-output/tests/preview.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5173/ >/dev/null && curl -fsS http://127.0.0.1:4173/AxForge/ >/dev/null; then break; fi
+            sleep 1
+          done
+          for name in cache-recovery cache-recovery-ui cpu-output-transfer-browser iframe-inference inference-initialization stage-worker three-stage tokenizer-comparison; do
+            run_test "$name" node "tests/$name.cjs"
+          done
+          echo 'iframe-pages-smoke SKIP (requires exact published artifact)' >> audit-output/test-results.txt
+          cat audit-output/test-results.txt
+          if grep -q ' FAIL ' audit-output/test-results.txt; then exit 1; fi
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: native-migration-audit
           path: audit-output/
