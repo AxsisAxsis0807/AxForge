@@ -1,0 +1,48 @@
+name: Native migration audit
+on:
+  push:
+    branches: [native/phase1]
+    paths: ['.github/workflows/native-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Collect migration evidence
+        run: |
+          mkdir -p audit-output
+          git rev-parse HEAD > audit-output/revision.txt
+          git ls-files > audit-output/files.txt
+          git diff --stat 54759f5410872de52f1c6013393467b9c58228a4 HEAD > audit-output/native-diff.txt
+          python3 - <<'PY'
+          import pathlib, re, subprocess
+          paths = subprocess.check_output(['git','ls-files'],text=True).splitlines()
+          groups = {
+              '02-inference': r'tokeniz|past_key|present_|prefill|logits|stopIds|generateTokens|position_ids',
+              '03-lifecycle': r'OPFS|storage|manifest|sha256|dispose|release|abort|memoryBudget|partial',
+              '04-interface': r'PDF|GitHub|AsyncThrowingStream|chat|terminal|Keychain',
+              '05-migration': r'WebGPU|WASM|JSPI|Asyncify|iframe|viewport|q4f16|Qwen3'
+          }
+          for name, pattern in groups.items():
+              with open('audit-output/'+name+'.txt','w') as out:
+                  for path in paths:
+                      p=pathlib.Path(path)
+                      if not p.is_file() or p.suffix not in ('.ts','.tsx','.swift','.m','.h','.md','.cjs','.yml','.py') or p.stat().st_size>2000000:
+                          continue
+                      for n,line in enumerate(p.read_text(errors='replace').splitlines(),1):
+                          if re.search(pattern,line,re.I):
+                              out.write(f'{path}:{n}: {line}\n')
+          PY
+          git ls-files 'tests/*' 'native/*' > audit-output/test-inventory.txt
+          cp package.json audit-output/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-migration-audit
+          path: audit-output/
+          if-no-files-found: error
