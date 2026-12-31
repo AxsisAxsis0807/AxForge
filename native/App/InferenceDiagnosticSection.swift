@@ -150,7 +150,13 @@ struct InferenceDiagnosticSection: View {
     }
 
     private func stopForResourcePressure() {
-        Task { await NativeInference.shared.handleResourcePressure() }
+        Task {
+            if await NativeInference.shared.handleResourcePressure() {
+                ready = false
+                result = "Sessions released after a memory or thermal warning. Any stopped output is incomplete."
+                metrics = (try? await NativeInference.shared.measurements()) ?? []
+            }
+        }
     }
 
     private func readLastPhase() {

@@ -57,17 +57,23 @@ struct ModelStorageSection: View {
     @MainActor
     private func verifyTokenizer() {
         run { store in
-            let directory = try await store.verifiedModel()
-            try Task.checkCancellation()
-            let check = Task.detached(priority: .userInitiated) {
-                guard let script = Bundle.main.url(forResource: "native-tokenizer", withExtension: "js"),
-                      let reference = Bundle.main.url(forResource: "native-tokenizer-reference", withExtension: "json") else {
-                    throw ModelStore.Failure.unavailable
+            let lease = try await store.acquireModel()
+            do {
+                try Task.checkCancellation()
+                let check = Task.detached(priority: .userInitiated) {
+                    guard let script = Bundle.main.url(forResource: "native-tokenizer", withExtension: "js"),
+                          let reference = Bundle.main.url(forResource: "native-tokenizer-reference", withExtension: "json") else {
+                        throw ModelStore.Failure.unavailable
+                    }
+                    try NativeTokenizer(directory: lease.directory, script: script).validateCases(reference: reference)
                 }
-                try NativeTokenizer(directory: directory, script: script).validateCases(reference: reference)
+                try await check.value
+                try Task.checkCancellation()
+            } catch {
+                await store.relinquishModel(lease.id)
+                throw error
             }
-            try await check.value
-            try Task.checkCancellation()
+            await store.relinquishModel(lease.id)
             return "All 15 tokenizer cases match."
         }
     }

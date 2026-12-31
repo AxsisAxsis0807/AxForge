@@ -34,6 +34,7 @@ actor NativeInference {
     private let worker = CPUExecutor()
     private(set) var status = InferenceStatus.idle
     private var lease: UUID?
+    private var discardLoadingSession = false
     private var active: (id: UUID, control: RunControl, task: Task<Void, Never>)?
 
     private init() {}
@@ -52,6 +53,7 @@ actor NativeInference {
 
     func load() async throws {
         guard canPrepare else { throw InferenceFailure(detail: "Model is in use.") }
+        discardLoadingSession = false
         status = .loading
         do {
             let store = try ModelStore.shared.get()
@@ -59,6 +61,9 @@ actor NativeInference {
             do {
                 try await worker.load(directory: acquired.directory)
                 try Task.checkCancellation()
+                if discardLoadingSession {
+                    throw InferenceFailure(detail: "CPU sessions were released after a resource warning during loading.")
+                }
             } catch {
                 await worker.unload()
                 await store.relinquishModel(acquired.id)
@@ -144,8 +149,19 @@ actor NativeInference {
         return await worker.measurements()
     }
 
-    func handleResourcePressure() {
-        if let active { active.control.cancel() }
+    func handleResourcePressure() async -> Bool {
+        if case .loading = status {
+            discardLoadingSession = true
+            return false
+        }
+        if case .releasing = status { return false }
+        guard lease != nil else { return false }
+        do {
+            try await release()
+            return true
+        } catch {
+            return false
+        }
     }
 
     private var canPrepare: Bool {

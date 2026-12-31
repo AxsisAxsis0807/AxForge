@@ -156,7 +156,7 @@ actor ModelStore {
         try files.moveItem(at: staging, to: published)
     }
 
-    func verifiedModel() throws -> URL {
+    private func verifiedModel() throws -> URL {
         guard !preparing, modelLease == nil else { throw Failure.busy }
         guard try modelsExist(PinnedModel.assets()) else { throw Failure.unavailable }
         return published
@@ -222,6 +222,7 @@ actor ModelStore {
         request.setValue("bytes=\(rangeStart)-\(last)", forHTTPHeaderField: "Range")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let (body, response) = try await session.bytes(for: request)
+        defer { body.task.cancel() }
         guard let http = response as? HTTPURLResponse, http.url?.scheme == "https",
               (http.statusCode == 206 && http.value(forHTTPHeaderField: "Content-Range") == "bytes \(rangeStart)-\(last)/\(asset.bytes)"
                || http.statusCode == 200 && rangeStart == 0 && length == asset.bytes) else {
