@@ -47,8 +47,41 @@ jobs:
           done
           curl -fsS "$TEST_URL" >/dev/null
           curl -fsS "$TEST_BASELINE_URL" >/dev/null
+          for pair in "$TEST_URL|$TEST_STAGE_DIST" "$TEST_BASELINE_URL|$TEST_BASELINE_STAGE_DIST"; do
+            url="${pair%%|*}"
+            dist="${pair#*|}"
+            worker=$(find "$dist/assets" -maxdepth 1 -name 'stage.worker-*.js' -printf '%f\n')
+            curl -fsS -D - -o /dev/null "${url}assets/$worker" | tee -a recheck-output/worker-http.log
+          done
+          cat > browser-diagnostics.cjs <<'JS'
+          const { chromium } = require('playwright')
+          const launch = chromium.launch.bind(chromium)
+          chromium.launch = async (...args) => {
+            const browser = await launch(...args)
+            const newPage = browser.newPage.bind(browser)
+            browser.newPage = async (...options) => {
+              const page = await newPage(...options)
+              page.on('console', m => console.log('BROWSER', m.type(), m.text()))
+              page.on('pageerror', e => console.error('PAGE ERROR', e))
+              page.on('requestfailed', r => console.error('REQUEST FAILED', r.url(), r.failure()))
+              page.on('response', r => { if (r.status() >= 400) console.error('HTTP ERROR', r.status(), r.url()) })
+              await page.addInitScript(() => {
+                const Original = window.Worker
+                window.Worker = class extends Original {
+                  constructor(url, options) {
+                    console.log('WORKER URL', String(url))
+                    super(url, options)
+                    this.addEventListener('error', e => console.error('WORKER ERROR', e.message, e.filename, e.lineno))
+                  }
+                }
+              })
+              return page
+            }
+            return browser
+          }
+          JS
           set -o pipefail
-          timeout 600 node tests/cpu-output-transfer-browser.cjs 2>&1 | tee recheck-output/test.log
+          timeout 600 node --require ./browser-diagnostics.cjs tests/cpu-output-transfer-browser.cjs 2>&1 | tee recheck-output/test.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
