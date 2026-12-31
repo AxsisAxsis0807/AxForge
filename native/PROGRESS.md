@@ -102,3 +102,6 @@
 - リソースと通知の修正は 88c480ad5d110fdb89b9e7443382db96bab3d84d。Native IPA の Actions は 52977843353。CPU初版の Actions 52977098864 の後に同じmacOSキューを使用する。
 - 基準 550ede1534bfa372a9e0c688d013069e7bb3bfd8 からのリモート差分18ファイルを再照合。変更は native と専用Actionsのみ。
 - Checkpoint AのIPAは artifact 18334174384。B/Cの候補は上記ActionsのSwift/Objective-CコンパイルとIPAの結果を確認し、失敗時はログの該当箇所から再開する。B/Cは署名なしIPAができた後も実機確認と参照比較が必要。
+
+- CPU初版 24ff2aba6f4eebb731544e1d7afca8902c0408f2 の Actions 52977098864 は成功。合成演算、固定Tokenizerの15ケース、既存ORTキャッシュ再利用、iOS arm64 Swift/Objective-Cコンパイル、署名なしIPA検査を通過。artifact は 18335985422。iPhone上の完全グラフのロードと生成は未確認。
+- 同ビルドのAxTensorで、ORTの型・rank取得がすべて成功した場合だけ読まれる出力変数2個にコンパイラの初期化警告が出た。既存の画面方向警告も継続。これらの警告単独のためのIPA再生成は行わない。次の関連修正で出力変数を明示初期化する。
