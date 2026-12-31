@@ -1,0 +1,6 @@
+platform :ios, '17.0'
+project 'AxForgeNative.xcodeproj'
+target 'AxForgeNative' do
+  pod 'onnxruntime-objc', '1.30.0'
+  pod 'onnxruntime-c', '1.30.0'
+end
