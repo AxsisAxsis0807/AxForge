@@ -11,9 +11,18 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - name: Build pinned ORT source for iOS
+        run: |
+          git clone --depth 1 --branch v1.30.0 https://github.com/microsoft/onnxruntime.git "$RUNNER_TEMP/ort"
+          cd "$RUNNER_TEMP/ort"
+          test "$(git rev-parse HEAD)" = f2c39fe2f838cf35ce7da92824f5a5e3ee6e88a7
+          git submodule update --init --recursive
+          python3 tools/ci_build/github/apple/build_apple_framework.py --help
+          ./build.sh --config Release --build_dir "$RUNNER_TEMP/ort-build" --use_xcode --ios --apple_sysroot iphoneos --osx_arch arm64 --apple_deploy_target 17.0 --build_apple_framework --skip_tests --parallel 2
+          find "$RUNNER_TEMP/ort-build" -name '*.framework' -print
       - name: Generate project
         run: |
           brew install xcodegen
