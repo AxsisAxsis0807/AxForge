@@ -4,13 +4,61 @@ on:
     branches: [native/phase1]
     paths: ['.github/workflows/native-cpu-reference.yml']
   workflow_dispatch:
+    inputs:
+      full_reference:
+        description: Run the complete fixed-model CPU reference
+        type: boolean
+        default: true
 concurrency:
   group: native-cpu-reference-${{ github.ref }}
   cancel-in-progress: false
 permissions:
   contents: read
 jobs:
+  verify-ranges:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify pinned Hub ranges used by the native downloader
+        run: |
+          python3 -u - <<'PYTHON'
+          import json
+          import urllib.request
+          from pathlib import Path
+
+          pins = json.loads(Path("native/tools/tokenizer-pins.json").read_text())
+          revision = pins["revision"]
+          origin = "https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/resolve/"
+          assets = {asset["path"]: asset["bytes"] for asset in pins["assets"]}
+          assets.update({
+              "onnx/embed_tokens_q4f16.onnx": 1064,
+              "onnx/embed_tokens_q4f16.onnx_data": 367513600,
+              "onnx/decoder_model_merged_q4f16.onnx": 933554,
+              "onnx/decoder_model_merged_q4f16.onnx_data": 2065635328,
+              "onnx/decoder_model_merged_q4f16.onnx_data_1": 367513600,
+          })
+          chunk = 8 * 1024 * 1024
+          for path, size in assets.items():
+              offsets = [0] if size <= chunk else [0, (size - 1) // chunk * chunk]
+              for start in offsets:
+                  length = min(chunk, size - start)
+                  end = start + length - 1
+                  request = urllib.request.Request(f"{origin}{revision}/{path}", headers={
+                      "Range": f"bytes={start}-{end}", "Accept-Encoding": "identity",
+                  })
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      assert response.geturl().startswith("https://"), path
+                      if response.status == 206:
+                          expected = f"bytes {start}-{end}/{size}"
+                          assert response.headers.get("Content-Range") == expected, (path, expected, response.headers)
+                      else:
+                          assert response.status == 200 and start == 0 and length == size, (path, response.status)
+                      assert len(response.read(length + 1)) == length, (path, start, length)
+                      print(f"{path} {start}-{end}: HTTP {response.status}, range size verified")
+          PYTHON
   fixed-reference:
+    if: github.event_name == 'workflow_dispatch' && inputs.full_reference
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
