@@ -8,3 +8,6 @@ Run 52886536298 job 163728006128: XcodeGen 2.49.1 succeeded; CocoaPods 1.17.0 re
 
 ## Device checkpoint
 Run 52913697311 (53fe02a) succeeded, artifact 18311423524. User reported no problems after requested overwrite installation, launch, counter persistence and linked ORT 1.30.0 check. User report, not independently measured. Next: CPU Add execution, FP16 hybrid fixtures and memory/timing diagnostics. Full model not tested.
+
+## Build 13 device execution checkpoint
+User-provided iPhone 16e report: iOS 27.2.1, ORT 1.30.0 PASS; CPU Add, CausalConvWithState, LinearAttention PASS; two fresh cycles with bit-identical reinitialized outputs/states. Maximum sampled footprints 25.95, 27.74, 39.47 MiB respectively. Maximum absolute errors 0, 0, 5.9604645e-08. Minimum additional memory estimate 6104.53 MiB; thermal nominal throughout. Second-cycle mean times 0.013, 0.082, 0.285 ms. Release footprint 39.38 MiB at end; allocator retention versus leak not established. These are synthetic fixtures, not full-model performance or peak memory proof. Build SHA 0eb8f56109d9f16999e32d1702f12ab89b34e08e, run 52935464041. Build 13 counter persistence not explicitly reported. Independent implementation audit pending; next model storage/tokenizer and CPU full-model baseline after audit. No runtime changes in this checkpoint.
