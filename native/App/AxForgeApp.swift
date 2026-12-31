@@ -1,4 +1,5 @@
 import SwiftUI
+import OnnxRuntimeBindings
 
 @main
 struct AxForgeApp: App {
@@ -10,6 +11,7 @@ struct AxForgeApp: App {
 struct DiagnosticView: View {
     @AppStorage("diagnosticCounter") private var counter = 0
     @State private var report = "Not tested"
+    @State private var ortReport = "Not tested"
     var body: some View {
         NavigationStack {
             Form {
@@ -20,6 +22,20 @@ struct DiagnosticView: View {
                 Section("Persistence") {
                     Text("Saved counter: \(counter)")
                     Button("Increment saved counter") { counter += 1 }
+                }
+                Section("ORT Test 01") {
+                    Button("Check ORT runtime") {
+                        do {
+                            let env = try ORTEnv(loggingLevel: .warning)
+                            let options = try ORTSessionOptions()
+                            try options.setIntraOpNumThreads(2)
+                            withExtendedLifetime(env) {}
+                            ortReport = "PASS: ORT environment and session options initialized. Model execution not tested."
+                        } catch {
+                            ortReport = "FAIL: " + error.localizedDescription
+                        }
+                    }
+                    Text(ortReport).textSelection(.enabled)
                 }
                 Section("Diagnostics") {
                     Button("Run diagnostics") { report = Diagnostics.run() }
