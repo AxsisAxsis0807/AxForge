@@ -18,6 +18,15 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - name: Select Xcode with the continued processing SDK
+        run: |
+          xcode=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort | tail -1)
+          test -n "$xcode"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+      - name: Verify atomic checkpoint round trip and durable stop
+        run: |
+          swiftc -framework JavaScriptCore native/App/NativeTokenizer.swift native/App/InferenceCheckpoint.swift native/tools/checkpoint-host/main.swift -o "$RUNNER_TEMP/checkpoint-check"
+          "$RUNNER_TEMP/checkpoint-check"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -82,6 +91,8 @@ jobs:
           test "$(lipo -archs "$app/AxForgeNative")" = arm64
           test "$(lipo -archs "$app/Frameworks/onnxruntime.framework/onnxruntime")" = arm64
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" = com.axsis.axforge.native
+          test "$(/usr/libexec/PlistBuddy -c 'Print BGTaskSchedulerPermittedIdentifiers:0' "$app/Info.plist")" = 'com.axsis.axforge.native.inference.*'
+          test "$(/usr/libexec/PlistBuddy -c 'Print UIBackgroundModes:0' "$app/Info.plist")" = processing
       - name: Package and verify IPA
         run: |
           mkdir -p dist/Payload

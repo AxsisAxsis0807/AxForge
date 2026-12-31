@@ -3,6 +3,7 @@ import UIKit
 
 /// A diagnostic entry point for Checkpoints B and C.
 struct InferenceDiagnosticSection: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var prompt = "Explain in one paragraph how a seed grows into a plant."
     @State private var count = 16
     @State private var requestID: UUID?
@@ -41,13 +42,17 @@ struct InferenceDiagnosticSection: View {
             Text("Diagnostic context limit: 512 tokens")
             Button("Generate") { generate() }
                 .disabled(!ready || loading || requestID != nil || prompt.isEmpty)
-            if let id = requestID {
+            if let id = requestID, ready {
                 Button("Stop generation") {
-                    Task { await NativeInference.shared.stop(requestID: id) }
+                    Task {
+                        do { try await NativeInference.shared.stop(requestID: id) }
+                        catch { result = "Could not persist stop: \(error.localizedDescription)" }
+                    }
                 }
             }
             Button("Release sessions") { release() }
-                .disabled(!ready || loading)
+                .disabled(!ready || loading || requestID != nil)
+            Text("Sudden process termination may prevent an immediate notification. Dispatch and runtime are controlled by iOS.").font(.caption)
             if !output.isEmpty { Text(output).textSelection(.enabled) }
             if !result.isEmpty { Text(result).textSelection(.enabled) }
             if let firstTokenSeconds {
@@ -67,11 +72,21 @@ struct InferenceDiagnosticSection: View {
                 Text(metrics.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { AxForgeLifecycle.shared?.pauseForegroundFallback() }
+        }
+        .task(id: scenePhase) {
+            if scenePhase == .active { await recover() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             stopForResourcePressure()
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
-            if ProcessInfo.processInfo.thermalState == .critical { stopForResourcePressure() }
+            if ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+                stopForResourcePressure()
+            } else if scenePhase == .active {
+                Task { await recover() }
+            }
         }
     }
 
@@ -94,43 +109,108 @@ struct InferenceDiagnosticSection: View {
 
     @MainActor
     private func generate() {
-        let id = UUID()
-        requestID = id
-        output = ""
-        result = "Generating…"
-        tokenCount = 0
-        steps.removeAll()
-        inputIDs.removeAll()
-        runLimit = count
-        firstTokenSeconds = nil
-        let request = GenerationRequest(id: id, messages: [ModelMessage(role: .user, content: prompt)],
+        let request = GenerationRequest(id: UUID(), messages: [ModelMessage(role: .user, content: prompt)],
                                         maxNewTokens: count, contextLimit: 512, includeInputIDs: true)
-        Task {
-            defer { requestID = nil }
-            do {
-                let stream = await NativeInference.shared.generate(request)
-                for try await event in stream {
-                    switch event {
-                    case .inputIDs(let ids): inputIDs = ids
-                    case .token(let token, let count, let elapsed, _, let logit, let margin):
-                        steps.append(Step(token: token, logit: logit, margin: margin))
-                        tokenCount = count
-                        if count == 1 { firstTokenSeconds = elapsed }
-                    case .textDelta(let text): output += text
-                    case .finished(let reason):
-                        switch reason {
-                        case .eos: result = "Finished at EOS."
-                        case .limit: result = "Finished at the generation limit."
-                        case .cancelled: result = "Stopped. Output is incomplete."
-                        case .failed(let error): result = "Generation failed. Output is incomplete. \(error)"
-                        }
+        requestID = request.id
+        Task { await run(request, recovering: nil) }
+    }
+
+    @MainActor
+    private func recover() async {
+        guard requestID == nil, !loading else { return }
+        do {
+            guard var record = try InferenceCheckpoint.read() else { return }
+            output = record.text
+            guard record.state == .running || record.state == .paused else {
+                if record.state == .failed || record.state == .stopped {
+                    result = "\(record.state.rawValue): \(record.error ?? "Stopped by user.") · \(record.stage), \(record.tokens.count) tokens."
+                }
+                return
+            }
+            guard ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else {
+                result = "Recovery paused due to device temperature."
+                return
+            }
+            if record.attempts >= InferenceCheckpoint.maximumRecoveryAttempts {
+                record.state = .failed
+                record.error = record.error ?? "The process ended repeatedly before recovery completed. iOS did not report a cause."
+                try record.save()
+                result = "\(record.error ?? "") · \(record.stage), \(record.tokens.count) tokens."
+                return
+            }
+            record.attempts += 1
+            record.stage = "Recovery from \(record.stage)"
+            try record.save()
+            let id = record.request.id
+            requestID = id
+            prompt = record.request.messages.last?.content ?? prompt
+            count = record.request.maxNewTokens
+            // Keep a foreground-started recovery independent of SwiftUI scene task cancellation.
+            let checkpoint = record
+            Task {
+                if !ready {
+                    do {
+                        try await NativeInference.shared.load()
+                        ready = true
+                    } catch {
+                        var failed = checkpoint
+                        failed.error = error.localizedDescription
+                        failed.state = failed.attempts >= InferenceCheckpoint.maximumRecoveryAttempts ? .failed : .paused
+                        do { try failed.save() } catch { result = error.localizedDescription; requestID = nil; return }
+                        result = "Recovery load failed: \(failed.error ?? "") · \(failed.stage), \(failed.tokens.count) tokens."
+                        requestID = nil
+                        return
                     }
                 }
-            } catch {
-                result = error.localizedDescription
+                await run(checkpoint.request, recovering: checkpoint)
             }
-            metrics = (try? await NativeInference.shared.measurements()) ?? []
+        } catch {
+            result = "Checkpoint could not be read or saved: \(error.localizedDescription)"
         }
+    }
+
+    @MainActor
+    private func run(_ request: GenerationRequest, recovering checkpoint: InferenceCheckpoint?) async {
+        output = checkpoint?.text ?? ""
+        tokenCount = checkpoint?.tokens.count ?? 0
+        steps.removeAll()
+        inputIDs.removeAll()
+        runLimit = request.maxNewTokens
+        firstTokenSeconds = nil
+        var success = false
+        defer {
+            AxForgeLifecycle.shared?.finish(request.id, success: success)
+            requestID = nil
+        }
+        do {
+            let stream = await NativeInference.shared.generate(request, restoring: checkpoint)
+            result = AxForgeLifecycle.shared?.begin(request.id) ?? "Generating in foreground mode."
+            for try await event in stream {
+                switch event {
+                case .inputIDs(let ids): inputIDs = ids
+                case .token(let token, let count, let elapsed, _, let logit, let margin):
+                    steps.append(Step(token: token, logit: logit, margin: margin))
+                    tokenCount = max(tokenCount, count)
+                    if count == 1 { firstTokenSeconds = elapsed }
+                case .textDelta(let text): output += text
+                case .finished(let reason):
+                    switch reason {
+                    case .eos: success = true; result = "Finished at EOS."
+                    case .limit: success = true; result = "Finished at the generation limit."
+                    case .cancelled:
+                        if let saved = try? InferenceCheckpoint.read(), saved.request.id == request.id {
+                            result = "\(saved.state.rawValue) at \(saved.stage), \(saved.tokens.count) tokens. \(saved.error ?? "")"
+                        } else {
+                            result = "Generation interrupted."
+                        }
+                    case .failed(let error): result = "Generation failed at token \(tokenCount): \(error)"
+                    }
+                }
+            }
+        } catch {
+            result = error.localizedDescription
+        }
+        metrics = (try? await NativeInference.shared.measurements()) ?? []
     }
 
     @MainActor

@@ -19,6 +19,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.axsis.axforge.native
         GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: AppInfo.plist
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         CLANG_ENABLE_OBJC_ARC: YES

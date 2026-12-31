@@ -1,13 +1,5 @@
 import Foundation
 
-struct GenerationRequest: Sendable {
-    let id: UUID
-    let messages: [ModelMessage]
-    let maxNewTokens: Int
-    let contextLimit: Int
-    var includeInputIDs = false
-}
-
 enum GenerationFinish: Sendable {
     case eos, limit, cancelled, failed(String)
 }
@@ -77,7 +69,7 @@ actor NativeInference {
         }
     }
 
-    func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+    func generate(_ request: GenerationRequest, restoring saved: InferenceCheckpoint? = nil) -> AsyncThrowingStream<GenerationEvent, Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: GenerationEvent.self)
         guard case .ready = status else {
             continuation.finish(throwing: InferenceFailure(detail: "Load the model and wait for it to be ready."))
@@ -89,13 +81,23 @@ actor NativeInference {
             return stream
         }
 
+        var record = saved ?? InferenceCheckpoint(request: request)
+        do {
+            record.state = .running
+            record.stage = record.tokens.isEmpty ? "Prefill" : "Rebuilding decoder state"
+            try record.save()
+        } catch {
+            continuation.finish(throwing: error)
+            return stream
+        }
+        let checkpoint = record
         let control = RunControl()
         continuation.onTermination = { @Sendable _ in
             control.cancel()
         }
         status = .generating(request.id)
         let task = Task {
-            let reason = await worker.generate(request, control: control, continuation: continuation)
+            let reason = await worker.generate(checkpoint, control: control, continuation: continuation)
             active = nil
             if case .releasing = status {} else { status = .ready }
             continuation.yield(.finished(reason))
@@ -105,10 +107,16 @@ actor NativeInference {
         return stream
     }
 
-    func stop(requestID: UUID) async {
+    func stop(requestID: UUID) async throws {
+        guard active?.id == requestID else { return }
+        try InferenceCheckpoint.markStopped(requestID)
+        await pause(requestID: requestID, reason: "Stopped by user.")
+    }
+
+    func pause(requestID: UUID, reason: String) async {
         guard let run = active, run.id == requestID else { return }
         if case .releasing = status {} else { status = .stopping(requestID) }
-        run.control.cancel()
+        run.control.cancel(reason: reason)
         await run.task.value
     }
 
@@ -123,7 +131,7 @@ actor NativeInference {
         let store = try ModelStore.shared.get()
         status = .releasing
         if let run = active {
-            run.control.cancel()
+            run.control.cancel(reason: "CPU sessions released.")
             await run.task.value
         }
         await worker.unload()
@@ -157,6 +165,9 @@ actor NativeInference {
         if case .releasing = status { return false }
         guard lease != nil else { return false }
         do {
+            if let run = active {
+                await pause(requestID: run.id, reason: "CPU inference interrupted by memory or thermal pressure.")
+            }
             try await release()
             return true
         } catch {
@@ -176,26 +187,32 @@ actor NativeInference {
 private final class RunControl: @unchecked Sendable {
     private let lock = NSLock()
     private var cpu: AxForgeCPU?
-    private var cancelled = false
+    private var cancellationReason: String?
+
+    var reason: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancellationReason
+    }
 
     func attach(_ cpu: AxForgeCPU?) {
         lock.lock()
         defer { lock.unlock() }
         self.cpu = cpu
-        if cancelled { cpu?.cancel() }
+        if cancellationReason != nil { cpu?.cancel() }
     }
 
-    func cancel() {
+    func cancel(reason: String = "Generation consumer ended.") {
         lock.lock()
         defer { lock.unlock() }
-        cancelled = true
+        if cancellationReason == nil { cancellationReason = reason }
         cpu?.cancel()
     }
 
     func check() throws {
         lock.lock()
         defer { lock.unlock() }
-        if cancelled { throw CancellationError() }
+        if cancellationReason != nil { throw CancellationError() }
     }
 }
 
@@ -229,23 +246,36 @@ private final class CPUExecutor: @unchecked Sendable {
         }
     }
 
-    func generate(_ request: GenerationRequest, control: RunControl,
+    func generate(_ checkpoint: InferenceCheckpoint, control: RunControl,
                   continuation: AsyncThrowingStream<GenerationEvent, Error>.Continuation) async -> GenerationFinish {
         await withCheckedContinuation { completion in
             queue.async {
+                var record = checkpoint
+                let outcome: GenerationFinish
                 do {
-                    completion.resume(returning: try self.run(request, control, continuation))
+                    outcome = try self.run(&record, control, continuation)
                 } catch is CancellationError {
-                    completion.resume(returning: .cancelled)
+                    record.state = .paused
+                    record.error = control.reason ?? "Generation was interrupted."
+                    outcome = .cancelled
                 } catch {
-                    completion.resume(returning: .failed(error.localizedDescription))
+                    record.state = .failed
+                    record.error = error.localizedDescription
+                    outcome = .failed(error.localizedDescription)
+                }
+                do {
+                    try record.save()
+                    completion.resume(returning: outcome)
+                } catch {
+                    completion.resume(returning: .failed("Checkpoint save failed: \(error.localizedDescription)"))
                 }
             }
         }
     }
 
-    private func run(_ request: GenerationRequest, _ control: RunControl,
+    private func run(_ record: inout InferenceCheckpoint, _ control: RunControl,
                      _ continuation: AsyncThrowingStream<GenerationEvent, Error>.Continuation) throws -> GenerationFinish {
+        let request = record.request
         guard let tokenizer else { throw InferenceFailure(detail: "Tokenizer is not loaded.") }
         let started = ProcessInfo.processInfo.systemUptime
         try control.check()
@@ -269,11 +299,13 @@ private final class CPUExecutor: @unchecked Sendable {
         var window = input
         var tokens: [Int64] = []
         var text = ""
+        let replay = record.tokens
+        let savedText = record.text
         for count in 1...request.maxNewTokens {
             try control.check()
             let result = autoreleasepool { cpu.step(window.map { NSNumber(value: $0) }) }
             try control.check()
-            if result["cancelled"] as? Bool == true { return .cancelled }
+            if result["cancelled"] as? Bool == true { throw CancellationError() }
             if let error = result["error"] as? String { throw InferenceFailure(detail: error) }
             guard let token = (result["token"] as? NSNumber)?.int64Value,
                   let logit = (result["logit"] as? NSNumber)?.doubleValue,
@@ -281,26 +313,39 @@ private final class CPUExecutor: @unchecked Sendable {
                 throw InferenceFailure(detail: "CPU decoder did not select a token.")
             }
             let elapsed = ProcessInfo.processInfo.systemUptime - started
-            continuation.yield(.token(token, count: count, elapsed: elapsed,
-                                      tokensPerSecond: Double(count) / max(elapsed, .leastNonzeroMagnitude),
-                                      logit: logit, margin: margin))
             let atEOS = eos.contains(token)
             let atLimit = count == request.maxNewTokens
             if !atEOS { tokens.append(token) }
             let decoded = try tokenizer.decode(tokens)
             // Byte-level decoding can temporarily end in a replacement scalar.
-            // Keep that suffix pending until there is more input or a normal terminal outcome.
             var stable = decoded
             if !atEOS && !atLimit {
                 while stable.unicodeScalars.last?.value == 0xFFFD { stable.unicodeScalars.removeLast() }
             }
-            let stableBytes = stable.utf8
-            guard stableBytes.starts(with: text.utf8) else {
+            guard stable.utf8.starts(with: text.utf8) else {
                 throw InferenceFailure(detail: "Incremental decoding changed an already emitted prefix.")
             }
-            let delta = String(decoding: stableBytes.dropFirst(text.utf8.count), as: UTF8.self)
+            let delta = String(decoding: stable.utf8.dropFirst(text.utf8.count), as: UTF8.self)
             try control.check()
-            if !delta.isEmpty { continuation.yield(.textDelta(delta)) }
+            if count <= replay.count {
+                guard replay[count - 1] == token, !atEOS, !atLimit,
+                      count != replay.count || stable.utf8.elementsEqual(savedText.utf8) else {
+                    throw InferenceFailure(detail: "Checkpoint replay diverged at token \(count).")
+                }
+            } else {
+                var next = record
+                next.tokens = tokens
+                next.text = stable
+                next.stage = atEOS ? "EOS" : atLimit ? "Generation limit" : "Decode"
+                next.state = atEOS || atLimit ? .finished : .running
+                next.error = nil
+                try next.save()
+                record = next
+            }
+            continuation.yield(.token(token, count: count, elapsed: elapsed,
+                                      tokensPerSecond: Double(count) / max(elapsed, .leastNonzeroMagnitude),
+                                      logit: logit, margin: margin))
+            if count > replay.count, !delta.isEmpty { continuation.yield(.textDelta(delta)) }
             text = stable
             if atEOS { return .eos }
             if atLimit { return .limit }

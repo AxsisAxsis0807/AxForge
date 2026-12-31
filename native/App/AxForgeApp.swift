@@ -4,6 +4,7 @@ import UIKit
 
 @main
 struct AxForgeApp: App {
+    @UIApplicationDelegateAdaptor(AxForgeLifecycle.self) private var lifecycle
     var body: some Scene {
         WindowGroup { DiagnosticView() }
     }

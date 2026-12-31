@@ -72,9 +72,7 @@ actor ModelStore {
     }
 
     private let files = FileManager.default
-    private let session: URLSession
     private let root: URL
-    private let chunkBytes: Int64 = 8 * 1024 * 1024
     private var preparing = false
     private var modelLease: UUID?
     private var staging: URL { root.appendingPathComponent("staging", isDirectory: true) }
@@ -85,23 +83,38 @@ actor ModelStore {
                                                    appropriateFor: nil, create: true)
         root = support.appendingPathComponent("AxForgeModels", isDirectory: true)
             .appendingPathComponent(PinnedModel.revision, isDirectory: true)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 180
-        session = URLSession(configuration: configuration)
+    }
+
+    private var intent: URL { root.appendingPathComponent("background-download") }
+
+    func resumeDownload() async {
+        guard files.fileExists(atPath: intent.path) else {
+            if !preparing {
+                let tasks = await BackgroundModelTransfer.shared.session.allTasks
+                if !preparing && !files.fileExists(atPath: intent.path) {
+                    for task in tasks { task.cancel() }
+                    BackgroundModelTransfer.shared.settled()
+                }
+            }
+            return
+        }
+        try? await prepareModel { _ in }
     }
 
     /// Called by explicit user action. Cancellation retains completed ranges for the next attempt.
     func prepareModel(progress: @Sendable (Progress) -> Void) async throws {
         guard !preparing, modelLease == nil else { throw Failure.busy }
         preparing = true
-        defer { preparing = false }
+        defer {
+            preparing = false
+            BackgroundModelTransfer.shared.settled()
+        }
 
         let assets = try PinnedModel.assets()
-        if try modelsExist(assets) { return }
+        if try modelsExist(assets) {
+            try? files.removeItem(at: intent)
+            return
+        }
         var directory = root
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
         var resource = URLResourceValues()
@@ -115,6 +128,19 @@ actor ModelStore {
         }
         try files.createDirectory(at: staging, withIntermediateDirectories: true)
 
+        try Data().write(to: intent, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        do {
+            try await download(assets, progress: progress)
+        } catch {
+            // A process kill leaves the intent in place. A handled exit requires explicit retry.
+            try? files.removeItem(at: intent)
+            throw error
+        }
+        try? files.removeItem(at: intent)
+    }
+
+    private func download(_ assets: [ModelAsset], progress: @Sendable (Progress) -> Void) async throws {
+        try repairInterruptedAppend()
         var offsets: [String: Int64] = [:]
         let total = assets.reduce(Int64(0)) { $0 + $1.bytes }
         for asset in assets {
@@ -132,7 +158,22 @@ actor ModelStore {
         if remaining > 0 {
             let available = try root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                 .volumeAvailableCapacityForImportantUsage ?? 0
-            let required = remaining
+            // A partial legacy file coexists with the remainder until append finishes.
+            let appendReserve = assets.map { asset -> Int64 in
+                let offset = offsets[asset.path, default: 0]
+                let range = BackgroundModelTransfer.Range(path: asset.path, start: offset,
+                                                         length: asset.bytes - offset, total: asset.bytes)
+                let onDisk = (try? size(BackgroundModelTransfer.shared.incoming(range))) ?? 0
+                return offset > 0 && offset < asset.bytes ? max(0, asset.bytes - offset - onDisk) : 0
+            }.max() ?? 0
+            let alreadyDownloaded = assets.reduce(Int64(0)) { sum, asset in
+                let offset = offsets[asset.path, default: 0]
+                guard offset < asset.bytes else { return sum }
+                let range = BackgroundModelTransfer.Range(path: asset.path, start: offset,
+                                                         length: asset.bytes - offset, total: asset.bytes)
+                return sum + ((try? size(BackgroundModelTransfer.shared.incoming(range))) ?? 0)
+            }
+            let required = remaining - alreadyDownloaded + appendReserve
             guard available >= required else { throw Failure.storage(required, available) }
         }
         for asset in assets {
@@ -141,7 +182,7 @@ actor ModelStore {
             progress(.init(path: asset.path, receivedBytes: received, totalBytes: total))
             while offset < asset.bytes {
                 try Task.checkCancellation()
-                let length = min(chunkBytes, asset.bytes - offset)
+                let length = asset.bytes - offset
                 try await fetch(asset, rangeStart: offset, length: length, to: part)
                 offset += length
                 received += length
@@ -216,52 +257,60 @@ actor ModelStore {
         return count == asset.bytes && digest.finalize().map { String(format: "%02x", $0) }.joined() == asset.sha256
     }
 
+    private var appendJournal: URL { root.appendingPathComponent("range-append.json") }
+
+    private func repairInterruptedAppend() throws {
+        guard files.fileExists(atPath: appendJournal.path) else { return }
+        let range = try JSONDecoder().decode(BackgroundModelTransfer.Range.self, from: Data(contentsOf: appendJournal))
+        guard try PinnedModel.assets().contains(where: { $0.path == range.path && $0.bytes == range.total }),
+              range.start > 0, range.start < range.total, range.length == range.total - range.start else {
+            throw Failure.corrupt(appendJournal.lastPathComponent)
+        }
+        let incoming = BackgroundModelTransfer.shared.incoming(range)
+        if files.fileExists(atPath: incoming.path) {
+            let part = staging.appendingPathComponent(range.path)
+            guard try size(part) >= range.start else { throw Failure.corrupt(range.path) }
+            let output = try FileHandle(forWritingTo: part)
+            defer { try? output.close() }
+            try output.truncate(atOffset: UInt64(range.start))
+            try output.synchronize()
+        }
+        try files.removeItem(at: appendJournal)
+    }
+
     private func fetch(_ asset: ModelAsset, rangeStart: Int64, length: Int64, to part: URL) async throws {
-        let last = rangeStart + length - 1
-        var request = URLRequest(url: PinnedModel.source.appendingPathComponent(asset.path))
-        request.setValue("bytes=\(rangeStart)-\(last)", forHTTPHeaderField: "Range")
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let (body, response) = try await session.bytes(for: request)
-        defer { body.task.cancel() }
-        guard let http = response as? HTTPURLResponse, http.url?.scheme == "https",
-              (http.statusCode == 206 && http.value(forHTTPHeaderField: "Content-Range") == "bytes \(rangeStart)-\(last)/\(asset.bytes)"
-               || http.statusCode == 200 && rangeStart == 0 && length == asset.bytes) else {
+        let range = BackgroundModelTransfer.Range(path: asset.path, start: rangeStart,
+                                                  length: length, total: asset.bytes)
+        let incoming = try await BackgroundModelTransfer.shared.fetch(range)
+        try Task.checkCancellation()
+        guard try size(incoming) == length else {
+            try? files.removeItem(at: incoming)
             throw Failure.response(asset.path)
         }
-
-        try Task.checkCancellation()
         try files.createDirectory(at: part.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if rangeStart == 0, !files.fileExists(atPath: part.path) {
-            guard files.createFile(atPath: part.path, contents: nil) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
+        if rangeStart == 0 {
+            if files.fileExists(atPath: part.path) { try files.removeItem(at: part) }
+            try files.moveItem(at: incoming, to: part)
+            return
         }
-
+        let input = try FileHandle(forReadingFrom: incoming)
+        defer { try? input.close() }
         let output = try FileHandle(forWritingTo: part)
         defer { try? output.close() }
         guard try output.seekToEnd() == UInt64(rangeStart) else { throw Failure.corrupt(asset.path) }
+        try JSONEncoder().encode(range).write(to: appendJournal,
+                                               options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         do {
-            let bufferSize = 256 * 1024
-            var buffer = Data()
-            buffer.reserveCapacity(bufferSize)
-            var received: Int64 = 0
-            for try await byte in body {
-                guard received < length else { throw Failure.response(asset.path) }
-                buffer.append(byte)
-                received += 1
-                if buffer.count == bufferSize {
-                    try Task.checkCancellation()
-                    try output.write(contentsOf: buffer)
-                    buffer.removeAll(keepingCapacity: true)
-                }
+            while let block = try input.read(upToCount: 256 * 1024), !block.isEmpty {
+                try Task.checkCancellation()
+                try output.write(contentsOf: block)
             }
-            try Task.checkCancellation()
-            guard received == length else { throw Failure.response(asset.path) }
-            if !buffer.isEmpty { try output.write(contentsOf: buffer) }
             try output.synchronize()
         } catch {
             try output.truncate(atOffset: UInt64(rangeStart))
             throw error
         }
+        try files.removeItem(at: incoming)
+        try files.removeItem(at: appendJournal)
     }
 }
