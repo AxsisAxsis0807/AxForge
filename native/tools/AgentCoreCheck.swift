@@ -19,12 +19,14 @@ import Foundation
         try task.transition(to: .investigating)
         require(!AgentPermission.allows(.writeBranch, role: .git, phase: task.phase))
         require(AgentPermission.allows(.read, role: .debugger, phase: task.phase))
-        try task.transition(to: .repairApproval)
         let finding = AgentFinding(id: UUID(), revision: "a", path: "src/a.swift", firstLine: 1, lastLine: 2, excerpt: "example", evidence: ["test"], confidence: .high)
+        try task.recordFinding(finding)
+        try task.transition(to: .repairApproval)
         let approval = AgentRepairApproval(findingID: finding.id, revision: "a", taskID: task.id)
         rejects { try task.approveRepair(approval, finding: finding, currentRevision: "b") }
         try task.approveRepair(approval, finding: finding, currentRevision: "a")
         try task.beginAttempt(.repair)
+        try task.recordOutcome(AgentHistoryEntry(kind: .repair, attempt: 1, revision: "a", summary: "repair", outcome: "failed", evidence: ["test"]))
         try task.pause()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -33,6 +35,7 @@ import Foundation
         task = try await store.load(task.id)
         require(task.phase == .paused)
         require(task.attempts[.repair] == 1)
+        require(task.history.count == 1 && task.findings.count == 1)
         try task.resume()
         rejects { try task.beginAttempt(.repair) }
         require(task.phase == .blocked)
