@@ -116,6 +116,7 @@ extension AgentCoordinator {
     private struct AuthorizedWorkInput: Encodable {
         let requirements: [AgentInstruction.Requirement]
         let sourceFiles: [AgentCoderSourceFile]
+        let repair: AgentRepairContext?
     }
 
     func executeNextAutonomousRole(taskID: UUID, writer: AgentGitWriter, sourcePaths: [String],
@@ -124,7 +125,7 @@ extension AgentCoordinator {
         let revision = try await writer.currentHEAD()
         let input = try await autonomousRoleInput(taskID: taskID, writer: writer, revision: revision, paths: sourcePaths)
         let payload = try JSONEncoder().encode(AuthorizedWorkInput(requirements: input.requirements,
-                                                                  sourceFiles: input.source))
+                                                                  sourceFiles: input.source, repair: input.repair))
         return try await executeNextImplementationRole(taskID: taskID, revision: revision,
                                                        source: String(decoding: payload, as: UTF8.self),
                                                        contextLimit: contextLimit, maximumNewTokens: maximumNewTokens,

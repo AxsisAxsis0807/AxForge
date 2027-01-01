@@ -66,10 +66,19 @@ extension AgentCoordinator {
                 let observation = try await refreshActions(taskID: taskID, operationID: operationID,
                                                            workflow: policy.workflow, actions: actions)
                 guard let run = observation.run, run.status == "completed" else { return .waitingForActions }
-                guard run.conclusion == "success" else { return .actionsFailed }
                 let checks = policy.checks.filter { state.requirements.contains($0.key) }
                 guard Set(checks.keys) == state.requirements, !checks.isEmpty else {
                     throw AgentStateError.missingEvidence
+                }
+                if run.conclusion != "success" {
+                    let failures = await actions.failedChecks(in: observation, requirements: checks)
+                    guard !failures.isEmpty else { return .actionsFailed }
+                    let latest = try await writer.currentHEAD()
+                    guard latest == revision else { throw AgentStateError.staleApproval }
+                    try await replanAfterAutonomousFailure(taskID: taskID, operationID: operationID,
+                                                           observationID: observation.id, revision: revision,
+                                                           target: target, failures: failures)
+                    return .advanced
                 }
                 try await verifyActions(taskID: taskID, actions: actions, runID: run.id, workflow: policy.workflow,
                                         revision: revision, requirements: checks, finalAudit: false)

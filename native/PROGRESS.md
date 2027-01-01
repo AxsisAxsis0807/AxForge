@@ -390,3 +390,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 工程ドライバによる通常モードは、起動元が許可済みのWriter/Actions Readerと判定ポリシーを与えた場合に動作する。次はアプリの起動元と接続設定を実装し、モデルの提案を信頼済み判定として利用せずに連続実行できるかを確認する。保留中の端末検証とは切り分ける。
 
 - 工程ドライバの実装HEAD `355de66119b68a0c61d102a34d87c6cb6537eabb` の [Core 53110437418](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53110437418) は成功。模擬Git送信の応答消失後、新しいCoordinatorで復旧し、保存済みの作業IDと確定コミットから同じ検証対象を選択した。[IPA 53110437438](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53110437438) は成功。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53110437438/artifacts/18390192626) を生成した。
+
+### Phase D CI失敗からの修正・再検証経路
+
+- 基準 `36c93bb`。許可済みRunの同一SHAで、要件に対応する完了済み失敗Job・Stepを一意に特定できた場合だけ、作業単位の再計画へ進む。Runner不明・タイムアウト・要件未紐付けの失敗は製品修正に転用しない。
+- 失敗Run、ジョブ、ステップと対象コミットを保存し、Coderへ構造化した失敗情報を渡す。前回の差分と承認を無効にして、既存のレビュー・スコープ・HEAD検査からやり直し、修正後は新しい対象SHAのpush Runを検証する。同じ必須チェックで再度失敗した場合と修正上限時は停止する。生ログや認証情報はモデル入力に含めない。
+- Coreでは送信復旧後の対象SHAの失敗Runを受け、既存の試行回数を保持したまま Coder の再計画へ進むことを模擬検証する。実モデルが問題を修正できること、実GitHub、iPhoneでの連続実行は未検証。配布は No-Go。

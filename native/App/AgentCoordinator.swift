@@ -231,6 +231,14 @@ actor AgentCoordinator {
         }
     }
 
+    func replanAfterAutonomousFailure(taskID: UUID, operationID: UUID, observationID: UUID,
+                                      revision: String, target: AgentFindingTarget, failures: [AgentFailedCheck]) async throws {
+        try await store.update(taskID) { state in
+            try state.replanAfterFailedChecks(operationID: operationID, observationID: observationID,
+                                             revision: revision, target: target, failures: failures)
+        }
+    }
+
     func advanceAfterAutonomousVerification(taskID: UUID, operationID: UUID, revision: String,
                                            target: AgentFindingTarget, required: Set<String>) async throws {
         try await store.update(taskID) { state in
@@ -317,7 +325,7 @@ actor AgentCoordinator {
     }
 
     func autonomousRoleInput(taskID: UUID, writer: AgentGitWriter, revision: String,
-                             paths: [String]) async throws -> (source: [AgentCoderSourceFile], requirements: [AgentInstruction.Requirement]) {
+                             paths: [String]) async throws -> (source: [AgentCoderSourceFile], requirements: [AgentInstruction.Requirement], repair: AgentRepairContext?) {
         let state = try await store.load(taskID)
         guard let role = try state.nextImplementationRole(revision: revision),
               let unit = state.workPlan?.units.first(where: { $0.id == state.activeWorkID }) else {
@@ -330,14 +338,14 @@ actor AgentCoordinator {
         }
         let required = instruction.requirements.filter { unit.requirements.contains($0.id) }
         guard Set(required.map(\.id)) == unit.requirements else { throw AgentStateError.missingEvidence }
-        if role != .coder { return ([], required) }
+        if role != .coder { return ([], required, state.repairContext) }
         // Caller-selected paths are restricted by both the original instruction and initial authorization.
         let declared = Set(required.flatMap(\.paths))
         guard !paths.isEmpty, paths.allSatisfy({ declared.contains($0) && authorization.allows($0) }) else {
             throw AgentStateError.staleApproval
         }
         let source = try await writer.coderSources(paths: paths, expectedHEAD: revision)
-        return (source, required)
+        return (source, required, state.repairContext)
     }
 
     func implementationRoleContext(taskID: UUID, revision: String) async throws

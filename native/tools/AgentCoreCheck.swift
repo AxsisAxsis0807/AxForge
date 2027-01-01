@@ -544,7 +544,9 @@ import Foundation
         require(rejectedPlan == nil)
         let newRevision = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: staleRevision)
         require(newRevision?.role == .coder && newRevision?.proposals.isEmpty == true)
-        var newPlanTask = try AgentTaskState(requirements: ["A"], limits: limits)
+        var repairLimits = limits
+        repairLimits[.repair] = 2
+        var newPlanTask = try AgentTaskState(requirements: ["A"], limits: repairLimits)
         try newPlanTask.configureRoleBudget(4)
         let sourceRequirement = AgentInstruction.Requirement(id: "A", page: 1, firstLine: 1, lastLine: 1,
                                                               original: "Add the file", description: "Add the file",
@@ -705,6 +707,35 @@ import Foundation
         let verifyStep = try await afterRestart.inspectAutonomousTask(taskID: planTaskID, revision: staleRevision,
                                                                      target: autonomousTarget).step
         require(verifyStep == .verify(pendingWrite.id))
+        let failedCI = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [80]) { path, _ in
+            let run = """
+                {"id":71,"workflow_id":80,"head_sha":"\(staleRevision)","head_branch":"native/phase1",
+                "event":"push","status":"completed","conclusion":"failure","run_attempt":1}
+                """
+            switch path.last {
+            case "runs": return Data("{\"total_count\":1,\"workflow_runs\":[\(run)]}".utf8)
+            case "71": return Data(run.utf8)
+            case "jobs": return Data("""
+                {"total_count":1,"jobs":[{"id":51,"run_id":71,"head_sha":"\(staleRevision)","name":"build",
+                "status":"completed","conclusion":"failure",
+                "steps":[{"name":"Check","number":2,"status":"completed","conclusion":"failure"}]}]}
+                """.utf8)
+            case "artifacts": return Data(#"{"total_count":0,"artifacts":[]}"#.utf8)
+            default: fatalError("Unexpected CI test endpoint")
+            }
+        }
+        let failedObservation = try await afterRestart.refreshActions(taskID: planTaskID, operationID: pendingWrite.id,
+                                                                     workflow: 80, actions: failedCI)
+        let failureChecks = await failedCI.failedChecks(in: failedObservation, requirements: ["A": .init(job: "build", step: "Check")])
+        require(failureChecks.count == 1)
+        try await afterRestart.replanAfterAutonomousFailure(taskID: planTaskID, operationID: pendingWrite.id,
+                                                            observationID: failedObservation.id, revision: staleRevision,
+                                                            target: autonomousTarget, failures: failureChecks)
+        let plannedRepair = try await store.load(planTaskID)
+        require(plannedRepair.repairContext?.runID == 71 && plannedRepair.repairContext?.failures.first?.step == 2)
+        require(plannedRepair.patchReview == nil && plannedRepair.attempts[.repair] == 1)
+        let repairStep = try plannedRepair.nextAutonomousStep(revision: staleRevision, target: autonomousTarget)
+        require(repairStep == .runRole(.coder))
         print("Agent core checks passed")
     }
 }

@@ -97,3 +97,20 @@ enum AgentAutonomousStep: Equatable, Sendable {
     case finishWork, nextWork, readyForFinalAudit
     case waitingForReconciliation, waitingForReview, inactive
 }
+
+struct AgentFailedCheck: Codable, Sendable {
+    let requirement: String
+    let jobID: Int
+    let step: Int
+    let jobName: String
+    let stepName: String
+}
+
+struct AgentRepairContext: Codable, Sendable {
+    let workID: UUID
+    let operationID: UUID
+    let runID: Int
+    let runAttempt: Int
+    let revision: String
+    let failures: [AgentFailedCheck]
+}

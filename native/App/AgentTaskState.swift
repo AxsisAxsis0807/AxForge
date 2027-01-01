@@ -34,6 +34,7 @@ struct AgentTaskState: Codable {
     private(set) var actionsObservations: [AgentActionsObservation]?
     private(set) var instruction: AgentInstruction?
     private(set) var workPlan: AgentWorkPlan?
+    private(set) var repairContext: AgentRepairContext?
     private(set) var autonomy: AgentAutonomyAuthorization?
     private(set) var specificationApproval: AgentSpecificationApproval?
     private(set) var independentInvestigation: Bool?
@@ -106,9 +107,12 @@ struct AgentTaskState: Codable {
             return planner.map { .acceptPlan($0.id) } ?? .proposePlan
         case .implementing:
             guard let workID = activeWorkID else { return .claimWork }
-            if let currentOperation { return .startVerification(currentOperation.id) }
-            // A branch that advanced past a recorded write requires reconciliation before new work.
-            if gitOperations?.contains(where: { $0.workID == workID && $0.commit != nil }) == true {
+            if let currentOperation, currentOperation.id != repairContext?.operationID {
+                return .startVerification(currentOperation.id)
+            }
+            // During an approved repair cycle the failed commit is the new base revision.
+            if repairContext?.revision != revision,
+               gitOperations?.contains(where: { $0.workID == workID && $0.commit != nil }) == true {
                 return .waitingForReconciliation
             }
             if let role = try nextImplementationRole(revision: revision) { return .runRole(role) }
@@ -128,6 +132,47 @@ struct AgentTaskState: Codable {
         default:
             return .inactive
         }
+    }
+
+    mutating func replanAfterFailedChecks(operationID: UUID, observationID: UUID, revision: String,
+                                          target: AgentFindingTarget, failures: [AgentFailedCheck]) throws {
+        guard try nextAutonomousStep(revision: revision, target: target) == .verify(operationID),
+              let workID = activeWorkID, let unit = workPlan?.units.first(where: { $0.id == workID }),
+              let observation = actionsObservations?.first(where: { $0.id == observationID }),
+              observation.gitOperationID == operationID, observation.revision == revision,
+              let run = observation.run, run.status == "completed", run.conclusion == "failure",
+              let jobs = observation.jobs, !failures.isEmpty,
+              Set(failures.map(\.requirement)).isSubset(of: unit.requirements),
+              repairContext?.operationID != operationID else { throw AgentStateError.missingEvidence }
+        for failure in failures {
+            guard let job = jobs.first(where: { $0.id == failure.jobID && $0.name == failure.jobName }),
+                  job.head_sha == revision, job.run_id == run.id, job.conclusion == "failure",
+                  job.steps?.contains(where: {
+                      $0.number == failure.step && $0.name == failure.stepName && $0.conclusion == "failure"
+                  }) == true else { throw AgentStateError.missingEvidence }
+        }
+        let repeated = repairContext?.failures.contains { previous in
+            failures.contains { $0.requirement == previous.requirement &&
+                $0.jobName == previous.jobName && $0.stepName == previous.stepName }
+        } == true
+        if repeated {
+            // Without independently distinct evidence, do not regenerate the same repair indefinitely.
+            phase = .blocked
+            stopReason = "Repeated failure in the same required check"
+            return
+        }
+        if attempts[.repair, default: 0] >= limits[.repair, default: 0] {
+            phase = .blocked
+            stopReason = "Repair budget exhausted after CI failure"
+            return
+        }
+        repairContext = AgentRepairContext(workID: workID, operationID: operationID, runID: run.id,
+                                          runAttempt: run.run_attempt, revision: revision, failures: failures)
+        evidence.removeAll()
+        evidenceRevision = nil
+        patchReview = nil
+        specificationApproval = nil
+        phase = .implementing
     }
 
     mutating func authorizeAutonomy(_ authorization: AgentAutonomyAuthorization) throws {
@@ -264,6 +309,7 @@ struct AgentTaskState: Codable {
         verifiedWork = completed
         self.activeWorkID = nil
         patchReview = nil
+        repairContext = nil
     }
 
     mutating func beginNextWork() throws {

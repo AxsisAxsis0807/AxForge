@@ -187,6 +187,20 @@ actor AgentActionsReader {
     }
 
     // A trusted host maps each mandatory requirement to a named check.
+    func failedChecks(in observation: AgentActionsObservation,
+                      requirements: [String: Requirement]) -> [AgentFailedCheck] {
+        guard observation.repository == repository, observation.branch == branch,
+              let run = observation.run, run.status == "completed", run.conclusion == "failure",
+              let jobs = observation.jobs else { return [] }
+        return requirements.sorted { $0.key < $1.key }.compactMap { id, check in
+            let matching = jobs.filter { $0.name == check.job && $0.status == "completed" && $0.conclusion == "failure" }
+            guard matching.count == 1, let job = matching.first else { return nil }
+            let steps = (job.steps ?? []).filter { $0.name == check.step && $0.status == "completed" && $0.conclusion == "failure" }
+            guard steps.count == 1, let step = steps.first else { return nil }
+            return AgentFailedCheck(requirement: id, jobID: job.id, step: step.number, jobName: job.name, stepName: step.name)
+        }
+    }
+
     func evidence(runID: Int, workflow: Int, revision: String,
                   requirements: [String: Requirement]) async throws -> [String: String] {
         guard !requirements.isEmpty else { throw AgentActionsError.denied }
