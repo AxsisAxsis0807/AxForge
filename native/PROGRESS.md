@@ -316,3 +316,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 実装HEAD `08e9ea2e2437df71a5debe3a2a46ea398d043aa9` の [Core 53102132751](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53102132751) は成功。別Storeからリースを保持する試行を復旧しないこと、解放済みの試行を中断として一度だけ保存すること、予算・作業IDを保持すること、Reviewerの否決でGuardianに進まないこと、異なるHEADの提案を再利用しないことを確認した。
 - 同じ実装HEADの [IPA 53102132725](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53102132725) は成功。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53102132725/artifacts/18385779326) を生成した。端末での強制終了、ロール推論、タスクボタンの操作は未検証。通常監査 0/5、最終監査 0/10。
 - 次は Planner の構造化計画を既存の作業キューへ接続し、Reviewer・Guardian の結果を同じHEADの具体的な修正差分に紐付ける。CI dispatch と実機分割推論・会話UIは引き続き未完了。固定モデル・量子化・Web版への変更はない。
+
+### Phase D Planner 提案と実差分への承認の結合
+
+- 基準は `b4274e01ef13a03d23e507f0c2d201fb3c26e089`。Planner が既存の計画スキーマを返し、依存関係・必須要件を検査して試行履歴に保存する。ホストが対象 GitHub HEAD を再取得してから明示的に承認した場合だけ作業キューへ反映する。
+- 作業計画付きの書き込みは、レビュー用に保存された UTF-8 の変更前後、対象リポジトリ・ブランチ・HEAD、変更ハッシュが一致し、同じ差分IDに Reviewer と後続 Guardian の両方の承認がある場合だけ予約する。書き込み中は既存の操作台帳と expectedHeadOid を使用する。異なる差分への承認流用は拒否する。
+- Core で、古い Planner 提案の拒否、差分を変えた書き込みが送信されないこと、同一差分が一度送信されることを模擬検証する。Coder の出力から差分を自動構築する工程、承認UI、RAG、実端末での固定モデル検証と実GitHub書き込みは残る。Phase C dispatch、iOS分割推論、通常・最終監査は未完了。配布は No-Go。

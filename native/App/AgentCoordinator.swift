@@ -162,22 +162,50 @@ actor AgentCoordinator {
         try await store.update(taskID) { state in try state.saveActions(observed) }
     }
 
+    func planningInput(taskID: UUID) async throws -> (instruction: AgentInstruction, requirements: Set<String>) {
+        let state = try await store.load(taskID)
+        guard state.phase == .planning, state.workPlan == nil, let instruction = state.instruction else {
+            throw AgentStateError.invalidTransition
+        }
+        return (instruction, state.requirements)
+    }
+
+    func acceptPlannerProposal(taskID: UUID, attemptID: UUID, writer: AgentGitWriter) async throws {
+        let revision = try await writer.currentHEAD()
+        try Task.checkCancellation()
+        try await store.update(taskID) { state in
+            try state.approvePlannerProposal(attemptID: attemptID, currentRevision: revision)
+        }
+    }
+
+    func stagePatchForReview(taskID: UUID, writer: AgentGitWriter, expectedHEAD: String,
+                             changes: [AgentGitFileChange]) async throws {
+        let patch = try await writer.prepare(taskID: taskID, expectedHEAD: expectedHEAD, changes: changes)
+        try Task.checkCancellation()
+        try await store.update(taskID) { state in
+            try state.stagePatchForReview(patch)
+        }
+    }
+
     func implementationRoleContext(taskID: UUID, revision: String) async throws
-        -> (role: AgentRole, unit: AgentWorkPlan.Unit, proposals: [AgentBoundRoleResponse], evidence: Set<String>)? {
+        -> (role: AgentRole, unit: AgentWorkPlan.Unit, proposals: [AgentBoundRoleResponse],
+            evidence: Set<String>, patch: AgentGitOperation?)? {
         let state = try await store.load(taskID)
         guard let role = try state.nextImplementationRole(revision: revision),
               let unit = state.workPlan?.units.first(where: { $0.id == state.activeWorkID }) else { return nil }
+        let staged = state.currentPatchReview(revision: revision)
         let proposals = (state.roleAttempts ?? []).filter {
-            $0.workID == unit.id && $0.revision == revision && $0.result == .proposed
+            $0.workID == unit.id && $0.revision == revision && $0.result == .proposed &&
+            ($0.id == staged?.coderAttemptID || ($0.patchID != nil && $0.patchID == staged?.patch.id))
         }.compactMap(\.proposal)
         let current = state.evidenceRevision == revision ? Array(state.evidence.values) : []
         let evidence = Set(current + state.history.filter { $0.revision == revision }.flatMap(\.evidence))
-        return (role, unit, proposals, evidence)
+        return (role, unit, proposals, evidence, staged?.patch)
     }
 
     // Only a trusted host supplies the local model adapter and the already verified revision.
     func executeRole(taskID: UUID, workID: UUID, role: AgentRole, revision: String, phase: AgentPhase,
-                     requirements: Set<String>, followSchedule: Bool = false,
+                     requirements: Set<String>, followSchedule: Bool = false, patchID: UUID? = nil,
                      generate: @escaping @Sendable () async throws -> AgentBoundRoleResponse) async throws -> AgentBoundRoleResponse {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
@@ -195,7 +223,11 @@ actor AgentCoordinator {
             if followSchedule, try state.nextImplementationRole(revision: revision) != role {
                 throw AgentStateError.invalidTransition
             }
-            return try state.reserveRole(role, workID: workID, revision: revision, expectedPhase: phase, requirementIDs: requirements)
+            if followSchedule, role == .reviewer || role == .guardian, patchID == nil {
+                throw AgentStateError.staleApproval
+            }
+            return try state.reserveRole(role, workID: workID, revision: revision, expectedPhase: phase,
+                                         requirementIDs: requirements, patchID: patchID)
         }
         do {
             try Task.checkCancellation()
@@ -345,6 +377,9 @@ actor AgentCoordinator {
             }
             if state.workPlan != nil, operation == .writeBranch || operation == .proposePatch,
                state.activeWorkID == nil { throw AgentCoordinatorError.denied }
+            if state.workPlan != nil, let plan {
+                try state.requireReviewedPatch(plan)
+            }
             if let plan, let target = state.approvedRepairTarget {
                 guard target.repository == plan.repository, target.branch == plan.branch,
                       state.approvedRepair?.revision == plan.expectedHEAD else {

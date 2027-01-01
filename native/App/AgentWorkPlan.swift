@@ -35,3 +35,15 @@ struct AgentWorkVerification: Codable, Sendable {
     let revision: String
     let evidence: [String: String]
 }
+
+struct AgentPatchReview: Codable, Sendable {
+    let workID: UUID
+    let coderAttemptID: UUID
+    let patch: AgentGitOperation
+
+    func matches(_ candidate: AgentGitOperation) -> Bool {
+        patch.taskID == candidate.taskID && patch.repository == candidate.repository &&
+        patch.branch == candidate.branch && patch.expectedHEAD == candidate.expectedHEAD &&
+        patch.changeIdentity == candidate.changeIdentity
+    }
+}

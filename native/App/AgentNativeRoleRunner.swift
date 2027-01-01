@@ -89,15 +89,40 @@ enum AgentNativeRoleRunner {
 
 extension AgentCoordinator {
     private struct WorkInput: Encodable {
+        struct File: Encodable {
+            let path: String
+            let before: String?
+            let after: String?
+        }
         let source: String
         let earlierProposals: [AgentBoundRoleResponse]
+        let changeIdentity: String?
+        let files: [File]?
+    }
+
+    func proposeNativeWorkPlan(taskID: UUID, writer: AgentGitWriter, contextLimit: Int,
+                               maximumNewTokens: Int, maximumOutputBytes: Int) async throws -> AgentBoundRoleResponse {
+        let source = try await planningInput(taskID: taskID)
+        let revision = try await writer.currentHEAD()
+        let data = try JSONEncoder().encode(source.instruction)
+        let request = AgentNativeRoleRequest(role: .planner, taskID: taskID, workID: taskID,
+                                             revision: revision, phase: .planning,
+                                             requirements: source.requirements, evidence: [],
+                                             document: String(decoding: data, as: UTF8.self), contextLimit: contextLimit,
+                                             maximumNewTokens: maximumNewTokens, maximumOutputBytes: maximumOutputBytes)
+        return try await executeNativeRole(request)
     }
 
     func executeNextImplementationRole(taskID: UUID, revision: String, source: String,
                                        contextLimit: Int, maximumNewTokens: Int, maximumOutputBytes: Int) async throws
         -> AgentBoundRoleResponse? {
         guard let context = try await implementationRoleContext(taskID: taskID, revision: revision) else { return nil }
-        let payload = try JSONEncoder().encode(WorkInput(source: source, earlierProposals: context.proposals))
+        let files = context.patch?.diff?.map { file in
+            WorkInput.File(path: file.path, before: file.before.map { String(decoding: $0, as: UTF8.self) },
+                           after: file.after.map { String(decoding: $0, as: UTF8.self) })
+        }
+        let payload = try JSONEncoder().encode(WorkInput(source: source, earlierProposals: context.proposals,
+                                                       changeIdentity: context.patch?.changeIdentity, files: files))
         let request = AgentNativeRoleRequest(role: context.role, taskID: taskID, workID: context.unit.id,
                                              revision: revision, phase: .implementing,
                                              requirements: context.unit.requirements, evidence: context.evidence,
@@ -106,7 +131,7 @@ extension AgentCoordinator {
                                              maximumOutputBytes: maximumOutputBytes)
         return try await executeRole(taskID: taskID, workID: context.unit.id, role: context.role,
                                      revision: revision, phase: .implementing,
-                                     requirements: context.unit.requirements, followSchedule: true) {
+                                     requirements: context.unit.requirements, followSchedule: true, patchID: context.patch?.id) {
             try await AgentNativeRoleRunner.run(request)
         }
     }

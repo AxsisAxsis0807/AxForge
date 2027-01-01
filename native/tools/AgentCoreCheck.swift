@@ -522,11 +522,18 @@ import Foundation
                                    summary: "Proposed", requirementIDs: ["A"], evidenceReferences: [],
                                    findings: [], proposedActions: [.proposePatch], unresolved: [])
         }
+        let unchecked = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
+        require(unchecked == nil)
+        let reviewRemote = AgentGitTestRemote(initial: revision, updated: staleRevision, mode: .lostResponse)
+        let reviewWriter = AgentGitWriter(scope: scope, remote: reviewRemote)
+        try await coordinator.stagePatchForReview(taskID: recoveryID, writer: reviewWriter,
+                                                  expectedHEAD: revision, changes: [change])
         let nextReviewer = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
         require(nextReviewer?.role == .reviewer && nextReviewer?.proposals.count == 1)
+        guard let firstPatch = nextReviewer?.patch else { fatalError("Missing staged patch") }
         _ = try await coordinator.executeRole(taskID: recoveryID, workID: firstID, role: .reviewer,
                                                revision: revision, phase: .implementing, requirements: ["A"],
-                                               followSchedule: true) {
+                                               followSchedule: true, patchID: firstPatch.id) {
             AgentBoundRoleResponse(role: .reviewer, taskID: recoveryID, workID: firstID, revision: revision,
                                    summary: "Rejected", requirementIDs: ["A"], evidenceReferences: [],
                                    findings: ["Missing evidence"], proposedActions: [], unresolved: [],
@@ -536,6 +543,65 @@ import Foundation
         require(rejectedPlan == nil)
         let newRevision = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: staleRevision)
         require(newRevision?.role == .coder && newRevision?.proposals.isEmpty == true)
+        var newPlanTask = try AgentTaskState(requirements: ["A"], limits: limits)
+        try newPlanTask.configureRoleBudget(4)
+        try newPlanTask.transition(to: .planning)
+        let planTaskID = newPlanTask.id
+        try await store.create(newPlanTask)
+        _ = try await coordinator.executeRole(taskID: planTaskID, workID: planTaskID, role: .planner,
+                                               revision: revision, phase: .planning, requirements: ["A"]) {
+            AgentBoundRoleResponse(role: .planner, taskID: planTaskID, workID: planTaskID, revision: revision,
+                                   summary: "Plan", requirementIDs: ["A"], evidenceReferences: [], findings: [],
+                                   proposedActions: [], unresolved: [], workPlan: AgentWorkPlan(units: [first]))
+        }
+        let planning = try await store.load(planTaskID)
+        guard let proposal = planning.roleAttempts?.last else { fatalError("Missing Planner proposal") }
+        require(planning.workPlan == nil)
+        let staleWriter = AgentGitWriter(scope: scope,
+            remote: AgentGitTestRemote(initial: staleRevision, updated: revision, mode: .lostResponse))
+        do {
+            try await coordinator.acceptPlannerProposal(taskID: planTaskID, attemptID: proposal.id, writer: staleWriter)
+            fatalError("Accepted old Planner proposal")
+        } catch AgentStateError.staleApproval {}
+        try await coordinator.acceptPlannerProposal(taskID: planTaskID, attemptID: proposal.id, writer: reviewWriter)
+        _ = try await store.update(planTaskID) { state in
+            try state.transition(to: .implementing)
+            return try state.claimWork()
+        }
+        _ = try await coordinator.executeRole(taskID: planTaskID, workID: firstID, role: .coder,
+                                               revision: revision, phase: .implementing, requirements: ["A"]) {
+            AgentBoundRoleResponse(role: .coder, taskID: planTaskID, workID: firstID, revision: revision,
+                                   summary: "Proposed", requirementIDs: ["A"], evidenceReferences: [], findings: [],
+                                   proposedActions: [.proposePatch], unresolved: [])
+        }
+        try await coordinator.stagePatchForReview(taskID: planTaskID, writer: reviewWriter,
+                                                  expectedHEAD: revision, changes: [change])
+        let staged = try await store.load(planTaskID)
+        guard let reviewed = staged.patchReview?.patch else { fatalError("Missing staged patch") }
+        for role: AgentRole in [.reviewer, .guardian] {
+            _ = try await coordinator.executeRole(taskID: planTaskID, workID: firstID, role: role,
+                                                   revision: revision, phase: .implementing, requirements: ["A"],
+                                                   followSchedule: true, patchID: reviewed.id) {
+                AgentBoundRoleResponse(role: role, taskID: planTaskID, workID: firstID, revision: revision,
+                                       summary: "Approved", requirementIDs: ["A"], evidenceReferences: [], findings: [],
+                                       proposedActions: [], unresolved: [], reviewAccepted: true)
+            }
+        }
+        let changed = AgentGitFileChange(path: change.path, before: nil, after: Data("other".utf8))
+        do {
+            try await coordinator.write(taskID: planTaskID, writer: reviewWriter, expectedHEAD: revision,
+                                        changes: [changed], problem: "A", attempt: .repair)
+            fatalError("Unreviewed payload sent")
+        } catch AgentStateError.staleApproval {}
+        let sendsAfterMismatch = await reviewRemote.writes
+        require(sendsAfterMismatch == 0)
+        do {
+            try await coordinator.write(taskID: planTaskID, writer: reviewWriter, expectedHEAD: revision,
+                                        changes: [change], problem: "A", attempt: .repair)
+            fatalError("Expected mock lost response")
+        } catch is URLError {}
+        let sendsAfterApproval = await reviewRemote.writes
+        require(sendsAfterApproval == 1)
         print("Agent core checks passed")
     }
 }
