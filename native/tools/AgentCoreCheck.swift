@@ -547,7 +547,7 @@ import Foundation
         var repairLimits = limits
         repairLimits[.repair] = 2
         var newPlanTask = try AgentTaskState(requirements: ["A"], limits: repairLimits)
-        try newPlanTask.configureRoleBudget(4)
+        try newPlanTask.configureRoleBudget(6)
         let sourceRequirement = AgentInstruction.Requirement(id: "A", page: 1, firstLine: 1, lastLine: 1,
                                                               original: "Add the file", description: "Add the file",
                                                               mandatory: true, constraints: [], dependencies: [],
@@ -750,7 +750,35 @@ import Foundation
         require(plannedRepair.repairContext?.runID == 71 && plannedRepair.repairContext?.failures.first?.step == 2)
         require(plannedRepair.patchReview == nil && plannedRepair.attempts[.repair] == 1)
         let repairStep = try plannedRepair.nextAutonomousStep(revision: staleRevision, target: autonomousTarget)
-        require(repairStep == .runRole(.coder))
+        require(repairStep == .diagnose)
+        let diagnosticsA = AgentFailureDiagnostic.extract("2027-01-01T00:00:00Z /home/build/native/App.swift:9:2: error: missing input",
+                                                         allowedPaths: [change.path])
+        let diagnosticsB = AgentFailureDiagnostic.extract("/another/build/native/App.swift:9:2: error: invalid output",
+                                                         allowedPaths: [change.path])
+        require(diagnosticsA.first?.path == change.path && diagnosticsA.first?.line == 9)
+        require(diagnosticsA.first?.signature != diagnosticsB.first?.signature)
+        do {
+            _ = try await afterRestart.executeRole(taskID: planTaskID, workID: firstID, role: .debugger,
+                                                    revision: staleRevision, phase: .investigating, requirements: ["A"]) {
+                AgentBoundRoleResponse(role: .debugger, taskID: planTaskID, workID: firstID, revision: staleRevision,
+                                       summary: "Unsupported", requirementIDs: ["A"], evidenceReferences: [], findings: [],
+                                       proposedActions: [], unresolved: [])
+            }
+            fatalError("Accepted a diagnosis without evidence")
+        } catch AgentStateError.missingEvidence {}
+        let diagnosisRef = "actions/run/71/attempt/1/job/51/step/2"
+        _ = try await afterRestart.executeRole(taskID: planTaskID, workID: firstID, role: .debugger,
+                                               revision: staleRevision, phase: .investigating, requirements: ["A"]) {
+            AgentBoundRoleResponse(role: .debugger, taskID: planTaskID, workID: firstID, revision: staleRevision,
+                                   summary: "Investigate input validation", requirementIDs: ["A"],
+                                   evidenceReferences: [diagnosisRef], findings: ["Check input handling"],
+                                   proposedActions: [.read], unresolved: ["Reproduce"])
+        }
+        try await afterRestart.advanceAutonomousCheckpoint(taskID: planTaskID, step: .resumeAfterDiagnosis,
+                                                            revision: staleRevision, target: autonomousTarget)
+        let diagnosedStep = try await afterRestart.inspectAutonomousTask(taskID: planTaskID, revision: staleRevision,
+                                                                        target: autonomousTarget).step
+        require(diagnosedStep == .runRole(.coder))
         print("Agent core checks passed")
     }
 }

@@ -417,3 +417,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 修正ループの `272d970` は [Core 53111323065](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111323065) と [IPA 53111323095](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111323095) に合格。アプリ開始の `b43e28d` も [IPA 53111589519](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111589519) に合格した。
 - 実装・検証HEAD `0a7dec7420e7a62974ab02a0795140e3cf4a9e7d` の [Core 53111868848](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111868848) は成功。同じRunの失敗判定、修正回数と対象SHAの保持、接続設定の保存と個別ファイルの範囲チェックは模擬・ホスト検証。[IPA 53111868912](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111868912) は成功。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111868912/artifacts/18391195130) を生成した。
 - 次は、要件別CIマッピングと、任意dispatchの各許可・照合・重複防止を接続し、Phase Dに残る読み取り専用の原因分析ロールと失敗後の代替手法を検証する。Phase E〜I、iOS分割推論、チャット・作業作成、実GitHub・iPhone 16eでの連続運転、通常監査 0/5 と最終監査 0/10 は未完了または未検証。固定モデル・量子化・Web版への変更なし。配布は No-Go。
+
+### Phase D 失敗の構造化と読み取り専用Debugger
+
+- 基準 `efa82ac`。同じチェック名だけで同一失敗と判定する条件を廃止。対象SHA、確定した変更と編集の識別子、過去の試行、許可パスに対応するコンパイラ診断の位置・種別・メッセージ署名を保存し、症状差を比較する。診断が得られない場合は同一と断定しない。意味的に同じ診断と編集が再現した場合や既存予算を使い切った場合は停止する。
+- 同一SHAの必須チェック失敗後は自動修正用の読み取り専用調査段階へ進む。Debugger に対象原文・関連ファイル・構造化した失敗と過去の修正を渡す。既知のRun/Job/Stepを参照した原因候補がない提案は採用しない。次のCoderへ候補を引き継ぎ、既存のReviewer/Guardianと新コミット検証に戻す。生ログの本文はモデル入力やチェックポイントに保存しない。
+- 任意ログが取得できない場合は既存のRun/Step証跡だけで調査する。汎用ランタイムのエラー分類、原因の独立再現、同一メソッドの意味的比較とPlanner再計画の接続は残る。固定モデルと実GitHub・端末は未検証。

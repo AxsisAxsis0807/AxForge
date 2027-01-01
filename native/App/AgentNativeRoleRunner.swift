@@ -117,6 +117,28 @@ extension AgentCoordinator {
         let requirements: [AgentInstruction.Requirement]
         let sourceFiles: [AgentCoderSourceFile]
         let repair: AgentRepairContext?
+        let diagnosis: AgentBoundRoleResponse?
+    }
+
+    private struct DebuggerInput: Encodable {
+        let failure: AgentRepairContext
+        let previousFailures: [AgentRepairContext]
+        let requirements: [AgentInstruction.Requirement]
+        let sourceFiles: [AgentCoderSourceFile]
+    }
+
+    func executeAutonomousDebugger(taskID: UUID, writer: AgentGitWriter, revision: String,
+                                   contextLimit: Int, maximumNewTokens: Int, maximumOutputBytes: Int) async throws {
+        let (context, previous, requirements, source) = try await autonomousDebuggerInput(taskID: taskID, writer: writer,
+                                                                                         revision: revision)
+        let payload = try JSONEncoder().encode(DebuggerInput(failure: context, previousFailures: previous,
+                                                             requirements: requirements, sourceFiles: source))
+        let request = AgentNativeRoleRequest(role: .debugger, taskID: taskID, workID: context.workID,
+                                             revision: revision, phase: .investigating,
+                                             requirements: Set(requirements.map(\.id)), evidence: context.evidenceReferences,
+                                             document: String(decoding: payload, as: UTF8.self), contextLimit: contextLimit,
+                                             maximumNewTokens: maximumNewTokens, maximumOutputBytes: maximumOutputBytes)
+        _ = try await executeNativeRole(request)
     }
 
     func executeNextAutonomousRole(taskID: UUID, writer: AgentGitWriter, sourcePaths: [String],
@@ -125,7 +147,7 @@ extension AgentCoordinator {
         let revision = try await writer.currentHEAD()
         let input = try await autonomousRoleInput(taskID: taskID, writer: writer, revision: revision, paths: sourcePaths)
         let payload = try JSONEncoder().encode(AuthorizedWorkInput(requirements: input.requirements,
-                                                                  sourceFiles: input.source, repair: input.repair))
+                                                                  sourceFiles: input.source, repair: input.repair, diagnosis: input.diagnosis))
         return try await executeNextImplementationRole(taskID: taskID, revision: revision,
                                                        source: String(decoding: payload, as: UTF8.self),
                                                        contextLimit: contextLimit, maximumNewTokens: maximumNewTokens,

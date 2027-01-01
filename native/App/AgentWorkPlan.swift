@@ -94,7 +94,7 @@ struct AgentSpecificationApproval: Codable, Sendable {
 enum AgentAutonomousStep: Equatable, Sendable {
     case startPlanning, proposePlan, acceptPlan(UUID), startImplementation, claimWork
     case runRole(AgentRole), stageCoder, write(UUID), startVerification(UUID), verify(UUID)
-    case finishWork, nextWork, readyForFinalAudit
+    case diagnose, resumeAfterDiagnosis, finishWork, nextWork, readyForFinalAudit
     case waitingForReconciliation, waitingForReview, inactive
 }
 
@@ -113,6 +113,46 @@ struct AgentRepairContext: Codable, Sendable {
     let runAttempt: Int
     let revision: String
     let failures: [AgentFailedCheck]
+    var diagnostics: [AgentFailureDiagnostic]?
+    var patchIdentity: String?
+    var editIdentity: String?
+    var symptomsUnchanged: Bool?
+
+    var evidenceReferences: Set<String> {
+        Set(failures.map { "actions/run/\(runID)/attempt/\(runAttempt)/job/\($0.jobID)/step/\($0.step)" })
+    }
+}
+
+struct AgentFailureDiagnostic: Codable, Equatable, Sendable {
+    let path: String
+    let line: Int
+    let category: String
+    let signature: String
+
+    // Only structural evidence is retained. Diagnostic messages, which may contain
+    // credentials or user data, are hashed and never offered to the model as text.
+    static func extract(_ log: String, allowedPaths: Set<String>) -> [Self] {
+        var output: [Self] = []
+        for line in log.split(whereSeparator: \.isNewline) {
+            guard output.count < 24 else { break }
+            guard let marker = line.range(of: ": error: ") ?? line.range(of: ": warning: ") else { continue }
+            let message = line[marker.upperBound...]
+            guard !message.isEmpty else { continue }
+            let prefix = line[..<marker.lowerBound].split(separator: ":")
+            guard prefix.count >= 3, let lineNumber = Int(prefix[prefix.count - 2]), lineNumber > 0,
+                  let column = Int(prefix[prefix.count - 1]), column > 0 else { continue }
+            let location = prefix.dropLast(2).joined(separator: ":")
+            let candidates = allowedPaths.filter {
+                location == $0 || location.hasSuffix("/" + $0) || location.hasSuffix(" " + $0)
+            }
+            guard candidates.count == 1, let path = candidates.first else { continue }
+            let signature = AgentGitOperation.digest(Data(message.utf8))
+            let category = line[marker] == ": error: " ? "compiler error" : "compiler warning"
+            let item = Self(path: path, line: lineNumber, category: category, signature: signature)
+            if !output.contains(item) { output.append(item) }
+        }
+        return output
+    }
 }
 
 struct AgentExecutionSettings: Codable, Sendable {

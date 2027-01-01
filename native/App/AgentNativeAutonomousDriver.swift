@@ -31,7 +31,7 @@ extension AgentCoordinator {
         let revision = try await writer.currentHEAD()
         let state = try await inspectAutonomousTask(taskID: taskID, revision: revision, target: target)
         switch state.step {
-        case .startPlanning, .startImplementation, .claimWork, .startVerification, .finishWork, .nextWork:
+        case .startPlanning, .startImplementation, .claimWork, .startVerification, .finishWork, .nextWork, .resumeAfterDiagnosis:
             try await advanceAutonomousCheckpoint(taskID: taskID, step: state.step, revision: revision, target: target)
         case .proposePlan:
             try await prepareAutonomousInference()
@@ -43,6 +43,12 @@ extension AgentCoordinator {
             let impact = policy.assessPlan(plan)
             guard impact == .withinApprovedRequirements else { return .requiresUserDecision }
             try await acceptAutonomousPlannerProposal(taskID: taskID, attemptID: id, writer: writer, impact: impact)
+        case .diagnose:
+            try await prepareAutonomousInference()
+            try await executeAutonomousDebugger(taskID: taskID, writer: writer, revision: revision,
+                                                contextLimit: policy.contextLimit,
+                                                maximumNewTokens: policy.maximumNewTokens,
+                                                maximumOutputBytes: policy.maximumOutputBytes)
         case .runRole:
             try await prepareAutonomousInference()
             guard try await executeNextAutonomousRole(taskID: taskID, writer: writer, sourcePaths: policy.sourcePaths,
@@ -85,11 +91,25 @@ extension AgentCoordinator {
                     }
                     let failures = await actions.failedChecks(in: observation, requirements: checks)
                     guard !failures.isEmpty else { return .actionsFailed }
+                    var diagnostics: [AgentFailureDiagnostic] = []
+                    let allowedPaths = Set(policy.sourcePaths)
+                    for jobID in Set(failures.map(\.jobID)).sorted().prefix(4) {
+                        // Logs are an optional diagnostic aid. Keep verified Run/Step evidence if unavailable.
+                        do {
+                            let log = try await actions.failureLog(jobID: jobID, runID: run.id,
+                                                                   workflow: policy.workflow, revision: revision)
+                            diagnostics.append(contentsOf: AgentFailureDiagnostic.extract(log, allowedPaths: allowedPaths))
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            try Task.checkCancellation()
+                        }
+                    }
                     let latest = try await writer.currentHEAD()
                     guard latest == revision else { throw AgentStateError.staleApproval }
                     try await replanAfterAutonomousFailure(taskID: taskID, operationID: operationID,
                                                            observationID: observation.id, revision: revision,
-                                                           target: target, failures: failures)
+                                                           target: target, failures: failures, diagnostics: diagnostics)
                     return .advanced
                 }
                 try await verifyActions(taskID: taskID, actions: actions, runID: run.id, workflow: policy.workflow,

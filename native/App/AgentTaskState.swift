@@ -35,6 +35,7 @@ struct AgentTaskState: Codable {
     private(set) var instruction: AgentInstruction?
     private(set) var workPlan: AgentWorkPlan?
     private(set) var repairContext: AgentRepairContext?
+    private(set) var previousRepairs: [AgentRepairContext]?
     private(set) var autonomy: AgentAutonomyAuthorization?
     private(set) var executionSettings: AgentExecutionSettings?
     private(set) var specificationApproval: AgentSpecificationApproval?
@@ -98,7 +99,7 @@ struct AgentTaskState: Codable {
 
     func nextAutonomousStep(revision: String, target: AgentFindingTarget) throws -> AgentAutonomousStep {
         _ = try validateAutonomousTarget(target)
-        guard [.queued, .planning, .implementing, .verifying, .reviewing].contains(phase) else { return .inactive }
+        guard [.queued, .planning, .implementing, .verifying, .reviewing, .investigating].contains(phase) else { return .inactive }
         if hasPendingAttempt { return .waitingForReconciliation }
         let currentOperation = gitOperations?.last {
             $0.workID != nil && $0.workID == activeWorkID &&
@@ -130,6 +131,10 @@ struct AgentTaskState: Codable {
         case .verifying:
             guard let currentOperation else { return .waitingForReconciliation }
             return .verify(currentOperation.id)
+        case .investigating:
+            guard let repairContext, repairContext.revision == revision,
+                  repairContext.workID == activeWorkID else { return .inactive }
+            return repairDiagnosis(for: repairContext) != nil ? .resumeAfterDiagnosis : .diagnose
         case .reviewing:
             if activeWorkID != nil {
                 return currentOperation != nil ? .finishWork : .waitingForReconciliation
@@ -142,7 +147,8 @@ struct AgentTaskState: Codable {
     }
 
     mutating func replanAfterFailedChecks(operationID: UUID, observationID: UUID, revision: String,
-                                          target: AgentFindingTarget, failures: [AgentFailedCheck]) throws {
+                                          target: AgentFindingTarget, failures: [AgentFailedCheck],
+                                          diagnostics: [AgentFailureDiagnostic] = []) throws {
         guard try nextAutonomousStep(revision: revision, target: target) == .verify(operationID),
               let workID = activeWorkID, let unit = workPlan?.units.first(where: { $0.id == workID }),
               let observation = actionsObservations?.first(where: { $0.id == observationID }),
@@ -158,27 +164,49 @@ struct AgentTaskState: Codable {
                       $0.number == failure.step && $0.name == failure.stepName && $0.conclusion == "failure"
                   }) == true else { throw AgentStateError.missingEvidence }
         }
-        let repeated = repairContext?.failures.contains { previous in
-            failures.contains { $0.requirement == previous.requirement &&
-                $0.jobName == previous.jobName && $0.stepName == previous.stepName }
-        } == true
-        if repeated {
-            // Without independently distinct evidence, do not regenerate the same repair indefinitely.
-            phase = .blocked
-            stopReason = "Repeated failure in the same required check"
-            return
+        guard let applied = gitOperations?.first(where: { $0.id == operationID }),
+              let authorization = autonomy,
+              diagnostics.allSatisfy({ authorization.allows($0.path) }) else {
+            throw AgentStateError.missingEvidence
         }
-        if attempts[.repair, default: 0] >= limits[.repair, default: 0] {
-            phase = .blocked
-            stopReason = "Repair budget exhausted after CI failure"
-            return
-        }
+        let previous = repairContext
+        let symptoms = Set(diagnostics.map { "\($0.path):\($0.category):\($0.signature)" })
+        let prior = Set(previous?.diagnostics?.map { "\($0.path):\($0.category):\($0.signature)" } ?? [])
+        let unchanged: Bool? = symptoms.isEmpty || prior.isEmpty ? nil : symptoms == prior
+        if let previous { previousRepairs = (previousRepairs ?? []) + [previous] }
         repairContext = AgentRepairContext(workID: workID, operationID: operationID, runID: run.id,
-                                          runAttempt: run.run_attempt, revision: revision, failures: failures)
+                                          runAttempt: run.run_attempt, revision: revision, failures: failures,
+                                          diagnostics: diagnostics, patchIdentity: applied.changeIdentity,
+                                          editIdentity: applied.editIdentity, symptomsUnchanged: unchanged)
+        let sameRepair = (previousRepairs ?? []).contains {
+            $0.workID == workID && $0.editIdentity != nil && $0.editIdentity == applied.editIdentity &&
+            $0.diagnostics?.isEmpty == false &&
+            Set(($0.diagnostics ?? []).map { "\($0.path):\($0.category):\($0.signature)" }) == symptoms
+        }
+        if sameRepair || attempts[.repair, default: 0] >= limits[.repair, default: 0] {
+            phase = .blocked
+            stopReason = sameRepair ? "Repeated diagnostic evidence and equivalent repair" : "Repair budget exhausted after CI failure"
+            return
+        }
         evidence.removeAll()
         evidenceRevision = nil
         patchReview = nil
         specificationApproval = nil
+        phase = .investigating
+    }
+
+    func repairDiagnosis(for context: AgentRepairContext) -> AgentBoundRoleResponse? {
+        (roleAttempts ?? []).last {
+            $0.role == .debugger && $0.workID == context.workID && $0.revision == context.revision &&
+            $0.result == .proposed && $0.proposal?.evidenceReferences.contains(where: context.evidenceReferences.contains) == true &&
+            $0.proposal?.findings.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) == true
+        }?.proposal
+    }
+
+    mutating func resumeAfterRepairDiagnosis(revision: String, target: AgentFindingTarget) throws {
+        guard try nextAutonomousStep(revision: revision, target: target) == .resumeAfterDiagnosis else {
+            throw AgentStateError.missingEvidence
+        }
         phase = .implementing
     }
 
@@ -449,6 +477,12 @@ struct AgentTaskState: Codable {
                   proposal.taskID == id, proposal.role == previous.role, proposal.revision == previous.revision,
                   AgentPermission.allows(.read, role: previous.role, phase: phase) else {
                 throw AgentStateError.invalidTransition
+            }
+            if previous.role == .debugger, independentInvestigation != true, let context = repairContext {
+                guard proposal.evidenceReferences.contains(where: context.evidenceReferences.contains),
+                      proposal.findings.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                    throw AgentStateError.missingEvidence
+                }
             }
             if let patchID = previous.patchID {
                 guard currentPatchReview(revision: previous.revision)?.patch.id == patchID,
