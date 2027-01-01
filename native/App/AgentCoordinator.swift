@@ -11,6 +11,21 @@ actor AgentCoordinator {
 
     init(store: AgentTaskStore) { self.store = store }
 
+    // Trusted host supplies an independently verified outcome; never retries a pending write.
+    func reconcile(taskID: UUID, outcome: AgentHistoryEntry) async throws {
+        guard !busy else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        var state = try await store.load(taskID)
+        guard outcome.attempt > 0, state.attempts[outcome.kind] == outcome.attempt,
+              !state.history.contains(where: { $0.kind == outcome.kind && $0.attempt == outcome.attempt }),
+              !outcome.evidence.isEmpty, !outcome.revision.isEmpty else {
+            throw AgentCoordinatorError.reconciliationRequired
+        }
+        try state.recordOutcome(outcome)
+        try await store.save(state)
+    }
+
     func execute(taskID: UUID, role: AgentRole, operation: AgentOperation,
                  attempt: AgentAttempt,
                  perform: @Sendable () async throws -> AgentHistoryEntry) async throws {
