@@ -1,0 +1,106 @@
+import SwiftUI
+
+struct AgentDocumentTaskView: View {
+    @Environment(\.dismiss) private var dismiss
+    let attachment: NativeConversationLibrary.Attachment
+    @State private var requirements: [AgentInstruction.Requirement] = []
+    @State private var page = 1
+    @State private var first = 1
+    @State private var last = 1
+    @State private var description = ""
+    @State private var verification = ""
+    @State private var mandatory = true
+    @State private var repair = 3
+    @State private var alternative = 2
+    @State private var retry = 2
+    @State private var saving = false
+    @State private var error: String?
+
+    private var unreadable: [Int] {
+        attachment.pages.filter { $0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false }
+            .map(\.number)
+    }
+
+    private var lines: [String] {
+        attachment.pages.first { $0.number == page }?.text?.components(separatedBy: "\n") ?? []
+    }
+
+    private var original: String? {
+        guard first > 0, last >= first, last <= lines.count else { return nil }
+        return lines[(first - 1)..<last].joined(separator: "\n")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(attachment.name) {
+                    if !unreadable.isEmpty {
+                        Text("未抽出ページ " + unreadable.map { String($0) }.joined(separator: ", "))
+                    }
+                    Picker("ページ", selection: $page) {
+                        ForEach(attachment.pages, id: \.number) { page in Text(String(page.number)).tag(page.number) }
+                    }
+                    TextField("開始行", value: $first, format: .number)
+                    TextField("終了行", value: $last, format: .number)
+                    if let original { Text(original).textSelection(.enabled) }
+                    TextField("要求内容", text: $description, axis: .vertical)
+                    TextField("検証方法", text: $verification, axis: .vertical)
+                    Toggle("必須", isOn: $mandatory)
+                    Button("要求を追加") { addRequirement() }
+                        .disabled(original == nil || description.isEmpty || verification.isEmpty)
+                }
+                Section("登録する要求") {
+                    ForEach(requirements, id: \.id) { requirement in
+                        LabeledContent(requirement.id, value: requirement.description)
+                    }
+                    .onDelete { requirements.remove(atOffsets: $0) }
+                }
+                Section("試行上限") {
+                    Stepper("同じ問題の修正 \(repair)", value: $repair, in: 1...10)
+                    Stepper("別手法の修正 \(alternative)", value: $alternative, in: 1...10)
+                    Stepper("一時的CI障害の再試行 \(retry)", value: $retry, in: 1...10)
+                    LabeledContent("通常・最終監査", value: "5／10")
+                }
+                if let error { Text(error).foregroundStyle(.secondary) }
+                Button("未承認タスクとして保存") { save() }
+                    .disabled(saving || !unreadable.isEmpty || !requirements.contains(where: \.mandatory))
+            }
+            .navigationTitle("文書からタスクを準備")
+            .toolbar { Button("閉じる") { dismiss() }.disabled(saving) }
+            .interactiveDismissDisabled(saving)
+        }
+    }
+
+    private func addRequirement() {
+        guard let original, !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            error = "原文のある行を指定してください。"
+            return
+        }
+        requirements.append(.init(id: UUID().uuidString, page: page, firstLine: first, lastLine: last,
+                                  original: original, description: description, mandatory: mandatory,
+                                  constraints: [], dependencies: [], paths: [], verification: verification))
+        description = ""
+        verification = ""
+        error = nil
+    }
+
+    private func save() {
+        saving = true
+        Task { @MainActor in
+            defer { saving = false }
+            do {
+                let mandatory = Set(requirements.filter(\.mandatory).map(\.id))
+                let instruction = AgentInstruction(id: UUID(), pages: attachment.pages, requirements: requirements)
+                let limits: [AgentAttempt: Int] = [
+                    .audit: 5, .finalAudit: 10, .repair: repair, .alternativeRepair: alternative, .transientCI: retry
+                ]
+                var task = try AgentTaskState(requirements: mandatory, limits: limits)
+                try task.bindInstruction(instruction)
+                try await AgentTaskStore.application.create(task)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}

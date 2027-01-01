@@ -12,6 +12,7 @@ struct NativeConversationLibraryView: View {
     @State private var transient = ""
     @State private var error = ""
     @State private var importing = false
+    @State private var taskAttachment: NativeConversationLibrary.Attachment?
     @State private var generation: Task<Void, Never>?
 
     private var file: URL {
@@ -51,6 +52,7 @@ struct NativeConversationLibraryView: View {
                 do { library = try NativeConversationLibrary.load(from: file) }
                 catch { self.error = error.localizedDescription }
             }
+            .sheet(item: $taskAttachment) { AgentDocumentTaskView(attachment: $0) }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.pdf, .plainText]) { result in
                 importFile(result)
             }
@@ -116,6 +118,8 @@ struct NativeConversationLibraryView: View {
             if !transient.isEmpty { Text(transient).textSelection(.enabled) }
             ForEach(selected.attachments) { attachment in
                 DisclosureGroup(attachment.name) {
+                    Button("文書からタスクを準備") { taskAttachment = attachment }
+                        .disabled(generation != nil)
                     Button("添付から外す") {
                         update {
                             guard let index = $0.conversations.firstIndex(where: { $0.id == selected.id }) else { return }
