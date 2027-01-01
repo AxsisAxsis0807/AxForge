@@ -837,6 +837,9 @@ import Foundation
         require(unaffected.id == recoveryID)
         try await checkDispatchRecovery(coordinator: coordinator, reopened: reopened, store: store,
                                         taskID: concurrentID, operationID: operation.id, revision: staleRevision)
+        let handoff = try await store.report(id).portableHandoff
+        require(handoff.contains(id.uuidString) && handoff.contains("R1"))
+        require(handoff.contains("src/a.swift:1") && !handoff.contains("example"))
         print("Agent core checks passed")
     }
 }

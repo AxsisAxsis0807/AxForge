@@ -60,6 +60,7 @@ private struct AgentTaskReportView: View {
     @State private var showExecutionSettings = false
     @State private var runningAutonomy = false
     @State private var executionMessage: String?
+    @State private var showHandoff = false
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -189,6 +190,11 @@ private struct AgentTaskReportView: View {
                     }
                 }
             }
+            if [.blocked, .stopped, .investigating, .paused].contains(report.phase) {
+                Section("引き継ぎ") {
+                    Button("共有用の引き継ぎを確認") { showHandoff = true }
+                }
+            }
             if let faults = report.faults, !faults.isEmpty {
                 Section("障害記録") {
                     ForEach(faults.reversed(), id: \.id) { fault in
@@ -218,6 +224,22 @@ private struct AgentTaskReportView: View {
         .navigationTitle("タスク詳細")
         .task(id: runningAutonomy) {
             if runningAutonomy { await runAutonomy() }
+        }
+        .sheet(isPresented: $showHandoff) {
+            NavigationStack {
+                ScrollView {
+                    Text(report.portableHandoff)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle("引き継ぎ")
+                .toolbar {
+                    Button("閉じる") { showHandoff = false }
+                    ShareLink(item: report.portableHandoff) { Text("共有") }
+                }
+            }
         }
         .sheet(isPresented: $showExecutionSettings) {
             AgentExecutionSettingsView(report: report, didSave: refresh)

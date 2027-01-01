@@ -456,3 +456,14 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 模擬テストは Debugger → Planner → Coder の順、Plannerの範囲拡張拒否、同じ失敗証跡への紐付けを対象とする。実モデルの原因判定・修復品質、実GitHub、iPhone16eの連続運転と監査は保留。
 - 直前の障害分離実装 `ed4f6f3` の [IPA 53118596823](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53118596823) は成功。dispatch 初回 [Core 53122734011](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53122734011) は、未確定操作IDを連結する式の型推論でコンパイル失敗。配列処理を分けた `63a9a86` で再検証する。
 - 一時停止・停止中の詳細画面から、未確定dispatchを読み取りだけで再照合できるようにした。Runを確認してもユーザー停止を解除したり新しいdispatchを送ったりしない。
+
+### 確認済みのPhase Cと残り
+
+- 修正版 `63a9a86475d8c6404a61c75e95449d375580d3b8` の [Agent Core 53122943123](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53122943123) と [Native IPA 53122943115](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53122943115) は成功。定義例のSHA-256・起動トリガー・最初のガードとcheckout順・読み取り権限を静的確認した。未承認の別Runを取得結果に使わず、応答消失後も起動要求を一度に抑えたことをCoreで確認。
+- Phase Cの実環境導通は保留。定義例を信頼済みCI管理者が既定ブランチと作業ブランチに同一内容で登録・保護した検証用リポジトリが必要。AxForgeのmainに変更やマージは行っていない。
+- Phase Dの後は、Phase Eの読み取り専用原因究明と持ち出し前に内容を確認できる引き継ぎ、Phase Fの取得不能時の縮退、Phase G/HのiOS分割・アプリ統合へ進む。通常監査 0/5、最終監査 0/10、配布は No-Go。
+
+### Phase E 操作履歴から生成する共有用引き継ぎ
+
+- 停止・ブロック・原因究明・一時停止のタスクで、タスクID、工程と再開地点、要件、試行数、Runと操作、対象コードの位置と原因の確実性を含む引き継ぎをプレビューし、ユーザー操作で共有できるようにした。ソース本文、差分バイト、モデルの自由記述、CI生ログ、認証情報をまとめて持ち出す経路にはしない。
+- 原因箇所・既存タスクの未解決要件が入り、引用コードの本文が入らないことを Core で確認する。外部AIの結果取り込み、実機共有操作、未実施の障害注入と監査は残る。

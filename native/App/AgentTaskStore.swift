@@ -47,6 +47,51 @@ struct AgentStopReport: Codable {
     }
 }
 
+
+// A user can review and share this handoff without exporting the checkpoint's
+// source bytes, model output, remote log bodies, or credential-bearing URLs.
+extension AgentStopReport {
+    var portableHandoff: String {
+        var lines = ["# AxForge タスク引き継ぎ", "", "- タスク: " + taskID.uuidString,
+                     "- 工程: " + phase.rawValue, "- 再開地点: " + (resumePhase ?? phase).rawValue]
+        if let scope = autonomy {
+            lines.append("- 対象: " + scope.target.repository + " @ " + scope.target.branch)
+        }
+        let revisions = (gitOperations ?? []).compactMap(\.commit)
+        if let revision = revisions.last { lines.append("- 最後の確定コミット: " + revision) }
+        lines.append(contentsOf: ["", "## 要件と試行"])
+        lines.append("- 検証済み: " + verifiedEvidence.keys.sorted().joined(separator: ", "))
+        lines.append("- 未解決: " + unresolved.joined(separator: ", "))
+        for attempt in AgentAttempt.allCases {
+            lines.append("- " + attempt.rawValue + ": " + String(attempts[attempt, default: 0]) +
+                         "/" + String(limits[attempt, default: 0]))
+        }
+        lines.append(contentsOf: ["", "## 検証参照"])
+        for item in actionsObservations ?? [] {
+            if let run = item.run {
+                lines.append("- Run " + String(run.id) + " / 試行 " + String(run.run_attempt) + " / " + item.revision)
+            } else if let intent = item.dispatchIntent {
+                lines.append("- 起動結果未確定: " + intent.id.uuidString)
+            }
+        }
+        lines.append(contentsOf: ["", "## 未確定の変更"])
+        for item in gitOperations ?? [] where item.commit == nil {
+            lines.append("- 操作 " + item.id.uuidString + " / " + item.expectedHEAD)
+        }
+        lines.append(contentsOf: ["", "## 原因候補の参照"])
+        for item in findings {
+            lines.append("- " + item.path + ":" + String(item.firstLine) + " @ " + item.revision +
+                         " / " + item.confidence.rawValue)
+        }
+        if let fault = faults?.last {
+            lines.append(contentsOf: ["", "## 最新の障害",
+                                     "- " + fault.component.rawValue + " / " + fault.kind.rawValue,
+                                     "- 復旧: " + fault.recovery.rawValue])
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 enum AgentTaskStoreError: Error {
     case alreadyExists, lockFailed(Int32)
 }
