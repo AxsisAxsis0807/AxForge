@@ -6,6 +6,7 @@ enum AgentCoordinatorError: Error {
 
 // Adapter must validate actual operation scope and remote revision independently.
 actor AgentCoordinator {
+    static let application = AgentCoordinator(store: .application)
     private let store: AgentTaskStore
     private var busy = false
     private var controlledTask: UUID?

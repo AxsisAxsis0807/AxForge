@@ -50,7 +50,6 @@ enum AgentRolePrompt {
         guard !result.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               Set(result.requirementIDs).isSubset(of: allowedRequirements),
               Set(result.evidenceReferences).isSubset(of: knownEvidence),
-              (role == .reviewer || role == .guardian) == (result.reviewAccepted != nil),
               result.proposedActions.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
         else { throw AgentRolePromptError.invalidResponse }
         return result

@@ -51,7 +51,27 @@ struct AgentTaskBrowser: View {
 }
 
 private struct AgentTaskReportView: View {
-    let report: AgentStopReport
+    @State private var report: AgentStopReport
+    @State private var acting = false
+    @State private var actionError: String?
+    @State private var confirmStop = false
+
+    init(report: AgentStopReport) {
+        _report = State(initialValue: report)
+    }
+
+    private var hasUnresolvedOperation: Bool {
+        report.gitOperations?.contains(where: { $0.commit == nil }) == true ||
+        report.actionsObservations?.contains(where: { $0.retries?.contains { $0.observedAttempt == nil } == true }) == true ||
+        report.roleAttempts?.contains(where: { $0.result == .pending }) == true ||
+        report.attempts.contains { kind, count in
+            count > 0 && !report.history.contains { $0.kind == kind && $0.attempt == count }
+        }
+    }
+
+    private var supportsPause: Bool {
+        [.planning, .implementing, .verifying, .reviewing, .investigating].contains(report.phase)
+    }
 
     var body: some View {
         Form {
@@ -59,7 +79,30 @@ private struct AgentTaskReportView: View {
                 LabeledContent("工程", value: report.phase.taskLabel)
                 LabeledContent("検証済み", value: String(report.verifiedEvidence.count))
                 LabeledContent("未解決", value: String(report.unresolved.count))
+                if let id = report.activeWorkID { LabeledContent("作業ID", value: id.uuidString) }
                 if let reason = report.reason { Text(reason).textSelection(.enabled) }
+                if hasUnresolvedOperation { Text("結果が未確定の操作があります。").foregroundStyle(.secondary) }
+            }
+            if report.phase != .completed {
+                Section("タスク操作") {
+                    if supportsPause {
+                        Button("一時停止") { perform(.pause) }
+                    }
+                    if report.phase == .paused {
+                        Button("再開可能な状態に戻す") { perform(.resume) }
+                            .disabled(hasUnresolvedOperation)
+                    }
+                    if report.phase == .blocked || report.phase == .stopped {
+                        Button("読み取り専用の原因究明に切り替える") { perform(nil) }
+                            .disabled(hasUnresolvedOperation)
+                    }
+                    if report.phase != .stopped {
+                        Button("停止", role: .destructive) { confirmStop = true }
+                    }
+                    if acting { ProgressView() }
+                    if let actionError { Text(actionError).foregroundStyle(.secondary) }
+                }
+                .disabled(acting)
             }
             Section("要件") {
                 ForEach(report.verifiedEvidence.keys.sorted(), id: \.self) { id in
@@ -73,7 +116,7 @@ private struct AgentTaskReportView: View {
             if let operations = report.gitOperations, !operations.isEmpty {
                 Section("GitHub") {
                     ForEach(operations, id: \.id) { item in
-                        LabeledContent(item.branch, value: item.commit ?? "結果を照合中")
+                        LabeledContent(item.branch, value: item.commit ?? "結果未確定")
                     }
                 }
             }
@@ -82,6 +125,19 @@ private struct AgentTaskReportView: View {
                     ForEach(observations, id: \.id) { item in
                         LabeledContent("ワークフロー \(item.workflow)",
                                        value: item.run?.conclusion ?? item.run?.status ?? "Run未特定")
+                    }
+                }
+            }
+            if !report.findings.isEmpty {
+                Section("原因究明") {
+                    ForEach(report.findings, id: \.id) { finding in
+                        DisclosureGroup("\(finding.path):\(finding.firstLine)") {
+                            Text(finding.excerpt).font(.caption.monospaced()).textSelection(.enabled)
+                            if let details = finding.details {
+                                Text(details.explanation).textSelection(.enabled)
+                                Text(details.unresolved.joined(separator: "\n")).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
             }
@@ -99,6 +155,45 @@ private struct AgentTaskReportView: View {
             }
         }
         .navigationTitle("タスク詳細")
+        .refreshable { await refresh() }
+        .confirmationDialog("このタスクを停止しますか？", isPresented: $confirmStop, titleVisibility: .visible) {
+            Button("タスクを停止", role: .destructive) { perform(.stop) }
+        } message: {
+            Text("送信済みのGitHub操作やActions Runは別途照合されます。")
+        }
+    }
+
+    @MainActor private func perform(_ control: AgentCoordinator.Control?) {
+        guard !acting else { return }
+        acting = true
+        actionError = nil
+        let id = report.taskID
+        Task {
+            defer { acting = false }
+            do {
+                let coordinator = AgentCoordinator.application
+                if let control {
+                    try await coordinator.control(taskID: id, control)
+                } else {
+                    try await coordinator.startInvestigation(taskID: id)
+                }
+                await refresh()
+            } catch AgentCoordinatorError.busy {
+                actionError = "別の処理が進行中です。"
+            } catch AgentStateError.pendingAttempt {
+                actionError = "先に未確定の操作を照合してください。"
+            } catch {
+                actionError = "タスク操作を適用できませんでした。"
+            }
+        }
+    }
+
+    @MainActor private func refresh() async {
+        do {
+            report = try await AgentTaskStore.application.report(report.taskID)
+        } catch {
+            actionError = "タスクの状態を取得できませんでした。"
+        }
     }
 }
 
