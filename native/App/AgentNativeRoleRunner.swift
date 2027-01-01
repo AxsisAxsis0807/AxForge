@@ -113,6 +113,24 @@ extension AgentCoordinator {
         return try await executeNativeRole(request)
     }
 
+    private struct AuthorizedWorkInput: Encodable {
+        let requirements: [AgentInstruction.Requirement]
+        let sourceFiles: [AgentCoderSourceFile]
+    }
+
+    func executeNextAutonomousRole(taskID: UUID, writer: AgentGitWriter, sourcePaths: [String],
+                                   contextLimit: Int, maximumNewTokens: Int, maximumOutputBytes: Int) async throws
+        -> AgentBoundRoleResponse? {
+        let revision = try await writer.currentHEAD()
+        let input = try await autonomousRoleInput(taskID: taskID, writer: writer, revision: revision, paths: sourcePaths)
+        let payload = try JSONEncoder().encode(AuthorizedWorkInput(requirements: input.requirements,
+                                                                  sourceFiles: input.source))
+        return try await executeNextImplementationRole(taskID: taskID, revision: revision,
+                                                       source: String(decoding: payload, as: UTF8.self),
+                                                       contextLimit: contextLimit, maximumNewTokens: maximumNewTokens,
+                                                       maximumOutputBytes: maximumOutputBytes)
+    }
+
     func executeNextImplementationRole(taskID: UUID, revision: String, source: String,
                                        contextLimit: Int, maximumNewTokens: Int, maximumOutputBytes: Int) async throws
         -> AgentBoundRoleResponse? {

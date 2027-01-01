@@ -546,6 +546,12 @@ import Foundation
         require(newRevision?.role == .coder && newRevision?.proposals.isEmpty == true)
         var newPlanTask = try AgentTaskState(requirements: ["A"], limits: limits)
         try newPlanTask.configureRoleBudget(4)
+        let sourceRequirement = AgentInstruction.Requirement(id: "A", page: 1, firstLine: 1, lastLine: 1,
+                                                              original: "Add the file", description: "Add the file",
+                                                              mandatory: true, constraints: [], dependencies: [],
+                                                              paths: [change.path], verification: "Verify file")
+        try newPlanTask.bindInstruction(AgentInstruction(id: UUID(), pages: [.init(number: 1, text: "Add the file")],
+                                                        requirements: [sourceRequirement]))
         let originalAuthorization = AgentAutonomyAuthorization(
             target: AgentFindingTarget(repository: scope.repository, branch: scope.branch),
             directories: [], filePaths: [change.path], requirements: ["A"])
@@ -588,6 +594,14 @@ import Foundation
             try state.transition(to: .implementing)
             return try state.claimWork()
         }
+        let sourceFiles = try await coordinator.autonomousRoleInput(taskID: planTaskID, writer: reviewWriter,
+                                                                      revision: revision, paths: [change.path])
+        require(sourceFiles.source.first?.path == change.path && sourceFiles.source.first?.beforeSHA256 == nil)
+        do {
+            _ = try await coordinator.autonomousRoleInput(taskID: planTaskID, writer: reviewWriter,
+                                                          revision: revision, paths: ["native/Unapproved.swift"])
+            fatalError("Read a file outside initial authorization")
+        } catch AgentStateError.staleApproval {}
         _ = try await coordinator.executeRole(taskID: planTaskID, workID: firstID, role: .coder,
                                                revision: revision, phase: .implementing, requirements: ["A"]) {
             AgentBoundRoleResponse(role: .coder, taskID: planTaskID, workID: firstID, revision: revision,
@@ -622,7 +636,12 @@ import Foundation
         let sendsAfterMismatch = await reviewRemote.writes
         require(sendsAfterMismatch == 0)
         do {
-            try await coordinator.writeAutonomously(taskID: planTaskID, writer: reviewWriter, problem: "A",
+            try await coordinator.writeAutonomously(taskID: planTaskID, writer: reviewWriter, expectedPatchID: UUID(),
+                                                     problem: "A", attempt: .repair, impact: .withinApprovedRequirements)
+            fatalError("Accepted a substituted patch ID")
+        } catch AgentStateError.staleApproval {}
+        do {
+            try await coordinator.writeAutonomously(taskID: planTaskID, writer: reviewWriter, expectedPatchID: reviewed.id, problem: "A",
                                                      attempt: .repair, impact: .scopeExpansion)
             fatalError("Unapproved scope expansion")
         } catch AgentStateError.staleApproval {}
@@ -632,7 +651,7 @@ import Foundation
             fatalError("Legacy path bypassed initial authorization checks")
         } catch AgentStateError.staleApproval {}
         do {
-            try await coordinator.writeAutonomously(taskID: planTaskID, writer: reviewWriter, problem: "A",
+            try await coordinator.writeAutonomously(taskID: planTaskID, writer: reviewWriter, expectedPatchID: reviewed.id, problem: "A",
                                                      attempt: .repair, impact: .withinApprovedRequirements)
             fatalError("Expected mock lost response")
         } catch is URLError {}

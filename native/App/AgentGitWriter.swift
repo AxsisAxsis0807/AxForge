@@ -25,6 +25,12 @@ enum AgentGitWriteError: Error {
     case targetMismatch, baseMismatch, unresolved
 }
 
+struct AgentCoderSourceFile: Codable, Sendable {
+    let path: String
+    let beforeSHA256: String?
+    let text: String?
+}
+
 struct AgentGitWriter: Sendable {
     let scope: AgentGitScope
     let remote: any AgentGitWritingRemote
@@ -43,6 +49,32 @@ struct AgentGitWriter: Sendable {
                                                phase: .implementing, changes: changes)
         try await verify(operation, revision: expectedHEAD, before: true)
         return operation
+    }
+
+    func coderSources(paths: [String], expectedHEAD: String) async throws -> [AgentCoderSourceFile] {
+        guard !paths.isEmpty, paths.count <= 64, Set(paths).count == paths.count else {
+            throw AgentGitOperationError.invalidChange
+        }
+        let target = try await remote.target()
+        guard target.repository == scope.repository else { throw AgentGitWriteError.targetMismatch }
+        try scope.validateWrite(repository: target.repository, branch: scope.branch, defaultBranch: target.defaultBranch,
+                                expectedRevision: expectedHEAD, currentRevision: target.head,
+                                paths: paths, phase: .implementing)
+        var result: [AgentCoderSourceFile] = []
+        var bytes = 0
+        for path in paths {
+            try Task.checkCancellation()
+            guard let data = try await remote.file(path: path, revision: expectedHEAD) else {
+                result.append(AgentCoderSourceFile(path: path, beforeSHA256: nil, text: nil))
+                continue
+            }
+            guard data.count <= 1_000_000 - bytes, let content = String(data: data, encoding: .utf8) else {
+                throw AgentGitOperationError.invalidChange
+            }
+            bytes += data.count
+            result.append(AgentCoderSourceFile(path: path, beforeSHA256: AgentGitOperation.digest(data), text: content))
+        }
+        return result
     }
 
     func prepareProposedEdits(taskID: UUID, expectedHEAD: String,

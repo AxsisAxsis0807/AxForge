@@ -193,11 +193,12 @@ actor AgentCoordinator {
         }
     }
 
-    func writeAutonomously(taskID: UUID, writer: AgentGitWriter, problem: String,
+    func writeAutonomously(taskID: UUID, writer: AgentGitWriter, expectedPatchID: UUID, problem: String,
                            attempt: AgentAttempt, impact: AgentChangeImpact) async throws {
         guard attempt == .repair || attempt == .alternativeRepair else { throw AgentCoordinatorError.denied }
         let state = try await store.load(taskID)
-        guard let staged = state.patchReview?.patch, let changes = staged.diff else {
+        guard let staged = state.patchReview?.patch, staged.id == expectedPatchID, let changes = staged.diff,
+              writer.scope.repository == staged.repository, writer.scope.branch == staged.branch else {
             throw AgentStateError.staleApproval
         }
         // Reject an out-of-scope candidate before talking to GitHub.
@@ -205,7 +206,7 @@ actor AgentCoordinator {
         let plan = try await writer.prepare(taskID: taskID, expectedHEAD: staged.expectedHEAD, changes: changes)
         let repair = AgentRepairIdentity(problem: problem, change: plan.editIdentity ?? plan.changeIdentity)
         try await run(taskID: taskID, role: .git, operation: .writeBranch, attempt: attempt,
-                      repair: repair, plan: plan, automaticImpact: impact) { count in
+                      repair: repair, plan: plan, automaticImpact: impact, expectedReviewID: expectedPatchID) { count in
             let oid = try await writer.send(plan)
             return Self.gitOutcome(plan, kind: attempt, count: count, commit: oid)
         }
@@ -230,6 +231,30 @@ actor AgentCoordinator {
         try await store.update(taskID) { state in
             try state.stagePatchForReview(patch, coderAttemptID: coder.id)
         }
+    }
+
+    func autonomousRoleInput(taskID: UUID, writer: AgentGitWriter, revision: String,
+                             paths: [String]) async throws -> (source: [AgentCoderSourceFile], requirements: [AgentInstruction.Requirement]) {
+        let state = try await store.load(taskID)
+        guard let role = try state.nextImplementationRole(revision: revision),
+              let unit = state.workPlan?.units.first(where: { $0.id == state.activeWorkID }) else {
+            throw AgentStateError.invalidTransition
+        }
+        let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
+        let authorization = try state.validateAutonomousTarget(target)
+        guard unit.requirements.isSubset(of: authorization.requirements), let instruction = state.instruction else {
+            throw AgentStateError.staleApproval
+        }
+        let required = instruction.requirements.filter { unit.requirements.contains($0.id) }
+        guard Set(required.map(\.id)) == unit.requirements else { throw AgentStateError.missingEvidence }
+        if role != .coder { return ([], required) }
+        // Caller-selected paths are restricted by both the original instruction and initial authorization.
+        let declared = Set(required.flatMap(\.paths))
+        guard !paths.isEmpty, paths.allSatisfy({ declared.contains($0) && authorization.allows($0) }) else {
+            throw AgentStateError.staleApproval
+        }
+        let source = try await writer.coderSources(paths: paths, expectedHEAD: revision)
+        return (source, required)
     }
 
     func implementationRoleContext(taskID: UUID, revision: String) async throws
@@ -405,7 +430,8 @@ actor AgentCoordinator {
 
     private func run(taskID: UUID, role: AgentRole, operation: AgentOperation,
                      attempt: AgentAttempt, repair: AgentRepairIdentity?, plan: AgentGitOperation? = nil,
-                     automaticImpact: AgentChangeImpact? = nil, perform: @escaping @Sendable (Int) async throws -> AgentHistoryEntry) async throws {
+                     automaticImpact: AgentChangeImpact? = nil, expectedReviewID: UUID? = nil,
+                     perform: @escaping @Sendable (Int) async throws -> AgentHistoryEntry) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
         controlledTask = taskID
@@ -424,6 +450,9 @@ actor AgentCoordinator {
                state.activeWorkID == nil { throw AgentCoordinatorError.denied }
             if let plan {
                 if let automaticImpact {
+                    guard let expectedReviewID, state.currentPatchReview(revision: plan.expectedHEAD)?.patch.id == expectedReviewID else {
+                        throw AgentStateError.staleApproval
+                    }
                     try state.requireAutonomousWrite(plan, impact: automaticImpact)
                 } else if state.workPlan != nil {
                     try state.requireReviewedPatch(plan)
