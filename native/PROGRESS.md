@@ -310,3 +310,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - タスク詳細から一時停止・停止・再開可能状態への復帰・読み取り専用の原因究明への切り替えを、共有 Coordinator に接続した。停止には確認を表示し、外部処理の結果が未確定である場合は再開を無効化する。結果を照合中と断定せず、未確定と表示する。
 - 保存済みの原因情報と作業IDも表示する。操作は保存済み状態を変更し、推論ループやリモートキャンセルを開始しない。iPhoneでの操作、原因の自動調査・修正承認画面、チャット・フォルダ統合は未検証または未実装。
 - 復旧・順序付け初回の [Core 53102022548](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53102022548) は、旧形式のデコーダにもレビュー必須チェックが入りコンパイルで失敗した。チェックを構造化形式のデコーダに限定して再検証する。
+
+### 検証・次の作業
+
+- 実装HEAD `08e9ea2e2437df71a5debe3a2a46ea398d043aa9` の [Core 53102132751](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53102132751) は成功。別Storeからリースを保持する試行を復旧しないこと、解放済みの試行を中断として一度だけ保存すること、予算・作業IDを保持すること、Reviewerの否決でGuardianに進まないこと、異なるHEADの提案を再利用しないことを確認した。
+- 同じ実装HEADの [IPA 53102132725](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53102132725) は成功。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53102132725/artifacts/18385779326) を生成した。端末での強制終了、ロール推論、タスクボタンの操作は未検証。通常監査 0/5、最終監査 0/10。
+- 次は Planner の構造化計画を既存の作業キューへ接続し、Reviewer・Guardian の結果を同じHEADの具体的な修正差分に紐付ける。CI dispatch と実機分割推論・会話UIは引き続き未完了。固定モデル・量子化・Web版への変更はない。
