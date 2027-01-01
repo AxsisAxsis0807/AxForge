@@ -1,6 +1,6 @@
 import Foundation
 
-struct AgentNativeRoleRequest {
+struct AgentNativeRoleRequest: Sendable {
     let role: AgentRole
     let taskID: UUID
     let workID: UUID
@@ -83,6 +83,16 @@ enum AgentNativeRoleRunner {
         } catch {
             await inference.pause(requestID: id, reason: "Task role output interrupted.")
             throw error
+        }
+    }
+}
+
+extension AgentCoordinator {
+    func executeNativeRole(_ request: AgentNativeRoleRequest) async throws -> AgentBoundRoleResponse {
+        try await executeRole(taskID: request.taskID, workID: request.workID, role: request.role,
+                              revision: request.revision, phase: request.phase,
+                              requirements: request.requirements) {
+            try await AgentNativeRoleRunner.run(request)
         }
     }
 }

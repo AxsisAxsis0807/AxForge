@@ -441,6 +441,7 @@ import Foundation
         let retryCalls = await retryRemote.calls
         require(retryCalls == 1)
         var planned = try AgentTaskState(requirements: ["A", "B"], limits: limits)
+        try planned.configureRoleBudget(1)
         try planned.transition(to: .planning)
         let firstID = UUID()
         let secondID = UUID()
@@ -467,6 +468,24 @@ import Foundation
         try await store.create(planned)
         let next = try await otherStore.update(plannedID) { state in try state.claimWork() }
         require(next?.id == secondID)
+        let proposed = try await coordinator.executeRole(taskID: plannedID, workID: secondID, role: .coder,
+                                                         revision: revision, phase: .implementing, requirements: ["B"]) {
+            AgentBoundRoleResponse(role: .coder, taskID: plannedID, workID: secondID, revision: revision,
+                                   summary: "Proposal only", requirementIDs: ["B"], evidenceReferences: [],
+                                   findings: [], proposedActions: [.proposePatch], unresolved: [])
+        }
+        require(proposed.workID == secondID)
+        let recorded = try await otherStore.report(plannedID)
+        require(recorded.roleAttempts?.first?.result == .proposed)
+        do {
+            _ = try await reopened.executeRole(taskID: plannedID, workID: secondID, role: .coder,
+                                               revision: revision, phase: .implementing, requirements: ["B"]) {
+                fatalError("Model started after its durable budget was exhausted")
+            }
+            fatalError("Role budget did not block execution")
+        } catch AgentStateError.exhausted {}
+        let blockedRole = try await store.report(plannedID)
+        require(blockedRole.phase == .blocked && blockedRole.roleAttempts?.count == 1)
         print("Agent core checks passed")
     }
 }

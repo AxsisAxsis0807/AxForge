@@ -13,6 +13,7 @@ actor AgentCoordinator {
     private var interruptionRequested = false
     private var operationTask: Task<AgentHistoryEntry, Error>?
     private var observationTask: Task<AgentActionsObservation, Error>?
+    private var roleTask: Task<AgentBoundRoleResponse, Error>?
 
     init(store: AgentTaskStore) { self.store = store }
 
@@ -43,6 +44,7 @@ actor AgentCoordinator {
             interruptionRequested = true
             operationTask?.cancel()
             observationTask?.cancel()
+            roleTask?.cancel()
         }
         controlInProgress = true
         defer { controlInProgress = false }
@@ -157,6 +159,48 @@ actor AgentCoordinator {
         let observed = try await actions.observe(previous)
         try Task.checkCancellation()
         try await store.update(taskID) { state in try state.saveActions(observed) }
+    }
+
+    // Only a trusted host supplies the local model adapter and the already verified revision.
+    func executeRole(taskID: UUID, workID: UUID, role: AgentRole, revision: String, phase: AgentPhase,
+                     requirements: Set<String>,
+                     generate: @escaping @Sendable () async throws -> AgentBoundRoleResponse) async throws -> AgentBoundRoleResponse {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        controlledTask = taskID
+        defer {
+            roleTask = nil
+            controlledTask = nil
+            interruptionRequested = false
+            busy = false
+        }
+        try Task.checkCancellation()
+        let reservation = try await store.update(taskID) { state in
+            try state.reserveRole(role, workID: workID, revision: revision, expectedPhase: phase, requirementIDs: requirements)
+        }
+        do {
+            try Task.checkCancellation()
+            guard !interruptionRequested else { throw CancellationError() }
+            let work = Task { try await generate() }
+            roleTask = work
+            let proposal = try await withTaskCancellationHandler {
+                try await work.value
+            } onCancel: {
+                work.cancel()
+            }
+            try Task.checkCancellation()
+            guard !interruptionRequested else { throw CancellationError() }
+            try await store.update(taskID) { state in
+                try state.finishRole(reservation.id, result: .proposed, proposal: proposal)
+            }
+            return proposal
+        } catch {
+            let result: AgentRoleAttemptRecord.Result = error is CancellationError ? .interrupted : .rejected
+            try await store.update(taskID) { state in
+                try state.finishRole(reservation.id, result: result)
+            }
+            throw error
+        }
     }
 
     func verifyActions(taskID: UUID, actions: AgentActionsReader, runID: Int, workflow: Int,

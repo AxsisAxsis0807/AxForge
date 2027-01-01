@@ -16,6 +16,7 @@ struct AgentStopReport: Codable {
     let actionsObservations: [AgentActionsObservation]?
     let activeWorkID: UUID?
     let verifiedWork: [UUID: AgentWorkVerification]?
+    let roleAttempts: [AgentRoleAttemptRecord]?
 
     init(state: AgentTaskState) {
         taskID = state.id
@@ -32,6 +33,7 @@ struct AgentStopReport: Codable {
         actionsObservations = state.actionsObservations
         activeWorkID = state.activeWorkID
         verifiedWork = state.verifiedWork
+        roleAttempts = state.roleAttempts
     }
 }
 

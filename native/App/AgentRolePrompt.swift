@@ -55,7 +55,7 @@ enum AgentRolePrompt {
     }
 }
 
-struct AgentBoundRoleResponse: Codable {
+struct AgentBoundRoleResponse: Codable, Sendable {
     let role: AgentRole
     let taskID: UUID
     let workID: UUID
@@ -87,4 +87,14 @@ extension AgentRolePrompt {
         }
         return result
     }
+}
+
+struct AgentRoleAttemptRecord: Codable, Sendable {
+    enum Result: String, Codable, Sendable { case pending, proposed, interrupted, rejected }
+    let id: UUID
+    let role: AgentRole
+    let workID: UUID
+    let revision: String
+    var result: Result
+    var proposal: AgentBoundRoleResponse?
 }

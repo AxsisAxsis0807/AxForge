@@ -36,6 +36,8 @@ struct AgentTaskState: Codable {
     private(set) var workPlan: AgentWorkPlan?
     private(set) var activeWorkID: UUID?
     private(set) var verifiedWork: [UUID: AgentWorkVerification]?
+    private(set) var roleBudget: Int?
+    private(set) var roleAttempts: [AgentRoleAttemptRecord]?
     private(set) var approvedRepair: AgentRepairApproval?
     private(set) var approvedRepairTarget: AgentFindingTarget?
     private(set) var stopReason: String?
@@ -52,6 +54,7 @@ struct AgentTaskState: Codable {
     }
 
     private var hasPendingAttempt: Bool {
+        roleAttempts?.contains(where: { $0.result == .pending }) == true ||
         gitOperations?.contains(where: { $0.commit == nil }) == true ||
         actionsObservations?.contains(where: { $0.retries?.contains(where: { $0.observedAttempt == nil }) == true }) == true ||
         attempts.contains { kind, count in
@@ -113,6 +116,63 @@ struct AgentTaskState: Codable {
         evidence.removeAll()
         evidenceRevision = nil
         phase = .implementing
+    }
+
+    mutating func configureRoleBudget(_ limit: Int) throws {
+        guard phase == .queued, roleBudget == nil, limit > 0 else {
+            throw AgentStateError.invalidBudget
+        }
+        roleBudget = limit
+    }
+
+    mutating func reserveRole(_ role: AgentRole, workID: UUID, revision: String,
+                              expectedPhase: AgentPhase, requirementIDs: Set<String>) throws -> AgentRoleAttemptRecord {
+        guard !hasPendingAttempt, phase == expectedPhase, activeWorkID == workID,
+              let unit = workPlan?.units.first(where: { $0.id == workID }), unit.requirements == requirementIDs,
+              revision.utf8.count == 40,
+              revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw AgentStateError.invalidTransition
+        }
+        let allowed: Set<AgentRole>
+        switch phase {
+        case .implementing: allowed = [.coder, .reviewer, .guardian]
+        case .verifying: allowed = [.tester]
+        case .reviewing: allowed = [.reviewer, .guardian]
+        case .investigating: allowed = [.debugger]
+        default: allowed = []
+        }
+        guard allowed.contains(role), let roleBudget else { throw AgentStateError.invalidTransition }
+        var records = roleAttempts ?? []
+        guard records.count < roleBudget else {
+            phase = .blocked
+            stopReason = "Task role execution budget exhausted"
+            throw AgentStateError.exhausted
+        }
+        let record = AgentRoleAttemptRecord(id: UUID(), role: role, workID: workID, revision: revision, result: .pending)
+        records.append(record)
+        roleAttempts = records
+        return record
+    }
+
+    mutating func finishRole(_ attemptID: UUID, result: AgentRoleAttemptRecord.Result,
+                             proposal: AgentBoundRoleResponse? = nil) throws {
+        guard result != .pending, var records = roleAttempts,
+              let index = records.firstIndex(where: { $0.id == attemptID && $0.result == .pending }) else {
+            throw AgentStateError.invalidTransition
+        }
+        let previous = records[index]
+        if let proposal {
+            guard result == .proposed, activeWorkID == proposal.workID, proposal.workID == previous.workID,
+                  proposal.taskID == id, proposal.role == previous.role, proposal.revision == previous.revision,
+                  AgentPermission.allows(.read, role: previous.role, phase: phase) else {
+                throw AgentStateError.invalidTransition
+            }
+        } else if result == .proposed {
+            throw AgentStateError.missingEvidence
+        }
+        records[index].result = result
+        records[index].proposal = proposal
+        roleAttempts = records
     }
 
     mutating func transition(to next: AgentPhase) throws {
