@@ -411,3 +411,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 応答が失われた再試行は同じRunの試行番号だけをバックオフ付きで照合し、一定回数で画面へ制御を返す。新しい試行を確認する前に新規再試行を送らない。旧設定は再試行無効として復号する。
 - 任意の workflow_dispatch、実アカウントのActions書き込み、端末でのポーリング・再起動の実測は引き続き未完了または未検証。
 - [Core 53111682381](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111682381) は検証ソース転送の途中に省略文字が入り失敗。対象コミットの全変更ファイルをローカルの Git blob SHA と照合し、差異があった Core 検査ファイルを完全な内容で復元した。検証は復元後のHEADで取り直す。
+
+### 検証と再開地点
+
+- 修正ループの `272d970` は [Core 53111323065](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111323065) と [IPA 53111323095](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111323095) に合格。アプリ開始の `b43e28d` も [IPA 53111589519](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111589519) に合格した。
+- 実装・検証HEAD `0a7dec7420e7a62974ab02a0795140e3cf4a9e7d` の [Core 53111868848](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111868848) は成功。同じRunの失敗判定、修正回数と対象SHAの保持、接続設定の保存と個別ファイルの範囲チェックは模擬・ホスト検証。[IPA 53111868912](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111868912) は成功。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111868912/artifacts/18391195130) を生成した。
+- 次は、要件別CIマッピングと、任意dispatchの各許可・照合・重複防止を接続し、Phase Dに残る読み取り専用の原因分析ロールと失敗後の代替手法を検証する。Phase E〜I、iOS分割推論、チャット・作業作成、実GitHub・iPhone 16eでの連続運転、通常監査 0/5 と最終監査 0/10 は未完了または未検証。固定モデル・量子化・Web版への変更なし。配布は No-Go。
