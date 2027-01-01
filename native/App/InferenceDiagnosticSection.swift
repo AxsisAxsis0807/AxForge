@@ -184,13 +184,15 @@ struct InferenceDiagnosticSection: View {
         }
         do {
             let stream = await NativeInference.shared.generate(request, restoring: checkpoint)
-            result = AxForgeLifecycle.shared?.begin(request.id) ?? "Generating in foreground mode."
+            result = AxForgeLifecycle.shared?.begin(request.id, totalUnits: request.maxNewTokens,
+                                                     completedUnits: tokenCount) ?? "Generating in foreground mode."
             for try await event in stream {
                 switch event {
                 case .inputIDs(let ids): inputIDs = ids
                 case .token(let token, let count, let elapsed, _, let logit, let margin):
                     steps.append(Step(token: token, logit: logit, margin: margin))
                     tokenCount = max(tokenCount, count)
+                    AxForgeLifecycle.shared?.updateProgress(request.id, completedUnits: tokenCount)
                     if count == 1 { firstTokenSeconds = elapsed }
                 case .textDelta(let text): output += text
                 case .finished(let reason):

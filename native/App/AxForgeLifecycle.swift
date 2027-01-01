@@ -9,6 +9,9 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
     private var backgroundRequested = false
     private var active: UUID?
     private var expiring: UUID?
+    private var totalUnits: Int64 = 0
+    private var completedUnits: Int64 = 0
+    private var progress: Progress?
     private var completeProcessing: ((Bool) -> Void)?
 
     static private(set) weak var shared: AxForgeLifecycle?
@@ -23,7 +26,9 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
                         task.setTaskCompleted(success: false)
                         return
                     }
-                    task.progress.totalUnitCount = 1
+                    task.progress.totalUnitCount = self.totalUnits
+                    task.progress.completedUnitCount = self.completedUnits
+                    self.progress = task.progress
                     self.completeProcessing = { task.setTaskCompleted(success: $0) }
                     task.expirationHandler = {
                         Task { @MainActor [weak self] in
@@ -57,8 +62,10 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
         }
     }
 
-    func begin(_ id: UUID) -> String {
+    func begin(_ id: UUID, totalUnits: Int, completedUnits: Int) -> String {
         active = id
+        self.totalUnits = Int64(totalUnits)
+        self.completedUnits = Int64(completedUnits)
         backgroundRequested = false
         Task {
             _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
@@ -78,6 +85,12 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
         return "Generating in foreground mode. Continued processing is unavailable."
     }
 
+    func updateProgress(_ id: UUID, completedUnits: Int) {
+        guard active == id else { return }
+        self.completedUnits = max(self.completedUnits, Int64(completedUnits))
+        progress?.completedUnitCount = self.completedUnits
+    }
+
     func pauseForegroundFallback() {
         guard let id = active, !backgroundRequested else { return }
         Task { await NativeInference.shared.pause(requestID: id, reason: "Foreground mode ended when the app moved to the background.") }
@@ -89,8 +102,10 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
         if #available(iOS 26.0, *), registered {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
         }
+        if success { progress?.completedUnitCount = totalUnits }
         completeProcessing?(success)
         completeProcessing = nil
+        progress = nil
         if success {
             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id.uuidString])
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id.uuidString])
