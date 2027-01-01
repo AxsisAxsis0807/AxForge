@@ -291,3 +291,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - ロールごとの指示と対象タスク・作業ID・HEAD・参照IDを構造化し、共有の固定 NativeInference で実行する。コンテキスト超過は既存のトークナイザ検査で拒否し、出力サイズとJSONを検証する。ロール出力は提案として返し、外部操作を自動実行しない。
 - ロール実行には会話用チェックポイントを保存しない経路を追加した。既存の診断・バックグラウンド推論は従来の既定の保存経路を使う。ロール実行中断後の復旧は、将来のタスク側の永続実行記録から再実行する構成。キューとの結合、再生成の予算、RAG、iPhoneでの実動作は残る。
 - ロール実行の開始前に、作業ID・対象HEAD・ロール・予算を保存する。実行後は提案・中断・拒否を記録する。開始前に設定した全体予算を強制し、同じモデルへの実行を Coordinator で直列化する。強制終了で pending が残る場合の起動時復旧、Plannerからの自動実行順、ロール別再生成枠は未実装。
+
+### 検証チェックポイント
+
+- `9caaf5c` の Actions 再試行は [Core 53100552295](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100552295) と [IPA 53100552382](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100552382) に合格。
+- `c4b82e3` の作業キューは [Core 53100697656](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100697656) と [IPA 53100697664](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100697664) に合格。
+- ロール予算・提案履歴の実装HEADは `5a78bdc79d312e4b437ea0b8084ee4138174ff0b`。[Core 53100973289](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100973289) は成功。[IPA 53100973230](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100973230) は成功。[署名なし成果物](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100973230/artifacts/18385728125) を生成した。Core のロール生成は模擬入力。固定モデルによる構造化出力、会話用チェックポイントの端末回帰、実際のActions再試行は実環境未検証。
+- 再開地点は、保存済みのロール試行を強制終了後に照合して中断として確定する処理と、Planner・Guardian・Coderを実作業キューに順次接続する工程。Workflow dispatch、RAGのロール入力への統合、iOS分割推論、会話・操作画面、通常5周・最終10周は未完了。配布は No-Go。
