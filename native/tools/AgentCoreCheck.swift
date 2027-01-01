@@ -206,6 +206,30 @@ import Foundation
             let writes = await remote.writes
             require(writes == 1)
         }
+        let actions = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [8]) { path, _ in
+            if path.last == "jobs" {
+                precondition(path == ["actions", "runs", "3", "attempts", "2", "jobs"])
+                return Data("""
+                    {"total_count":1,"jobs":[{"id":4,"run_id":3,"head_sha":"\(revision)",
+                    "status":"completed","conclusion":"timed_out","steps":[]}]}
+                    """.utf8)
+            }
+            precondition(path == ["actions", "runs", "3"])
+            return Data("""
+                {"id":3,"workflow_id":8,"head_sha":"\(revision)","head_branch":"native/phase1",
+                "event":"push","status":"completed","conclusion":"timed_out","run_attempt":2}
+                """.utf8)
+        }
+        let jobs = try await actions.jobs(runID: 3, workflow: 8, revision: revision)
+        require(jobs.first?.conclusion == "timed_out")
+        do {
+            _ = try await actions.jobs(runID: 3, workflow: 8, revision: staleRevision)
+            fatalError("Accepted a run from an old commit")
+        } catch AgentActionsError.mismatchedRun {}
+        do {
+            _ = try await actions.run(id: 3, workflow: 9, revision: revision)
+            fatalError("Accepted a workflow outside the allowlist")
+        } catch AgentActionsError.denied {}
         print("Agent core checks passed")
     }
 }

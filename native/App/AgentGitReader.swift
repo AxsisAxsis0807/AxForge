@@ -24,7 +24,7 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         completionHandler(nil)
     }
 
-    private func get(_ segments: [String], query: [URLQueryItem] = []) async throws -> Data {
+    func get(_ segments: [String], query: [URLQueryItem] = []) async throws -> Data {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         guard segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { throw AgentGitReadError.invalidInput }
         var url = URLComponents()
