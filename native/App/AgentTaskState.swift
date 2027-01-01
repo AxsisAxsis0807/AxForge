@@ -35,6 +35,7 @@ struct AgentTaskState: Codable {
     private(set) var instruction: AgentInstruction?
     private(set) var workPlan: AgentWorkPlan?
     private(set) var autonomy: AgentAutonomyAuthorization?
+    private(set) var specificationApproval: AgentSpecificationApproval?
     private(set) var independentInvestigation: Bool?
     private(set) var patchReview: AgentPatchReview?
     private(set) var activeWorkID: UUID?
@@ -129,6 +130,36 @@ struct AgentTaskState: Codable {
             throw AgentStateError.staleApproval
         }
         try requireReviewedPatch(patch)
+    }
+
+    mutating func recordSpecificationApproval(_ approval: AgentSpecificationApproval) throws {
+        guard phase == .implementing, !hasPendingAttempt, let patch = patchReview?.patch,
+              patch.id == approval.patchID, patch.changeIdentity == approval.changeIdentity else {
+            throw AgentStateError.staleApproval
+        }
+        try validateSpecificationScope(patch)
+        try requireReviewedPatch(patch)
+        specificationApproval = approval
+    }
+
+    mutating func consumeSpecificationApproval(_ approvalID: UUID, patch: AgentGitOperation) throws {
+        guard let approval = specificationApproval, approval.id == approvalID,
+              patchReview?.patch.id == approval.patchID, patch.changeIdentity == approval.changeIdentity else {
+            throw AgentStateError.staleApproval
+        }
+        try validateSpecificationScope(patch)
+        try requireReviewedPatch(patch)
+        specificationApproval = nil
+    }
+
+    private func validateSpecificationScope(_ patch: AgentGitOperation) throws {
+        let target = AgentFindingTarget(repository: patch.repository, branch: patch.branch)
+        let authorization = try validateAutonomousTarget(target)
+        guard patch.changes.allSatisfy({ authorization.allows($0.path) }),
+              let unit = workPlan?.units.first(where: { $0.id == activeWorkID }),
+              unit.requirements.isSubset(of: authorization.requirements) else {
+            throw AgentStateError.staleApproval
+        }
     }
 
     private func requiresSpecificationApproval(_ path: String) -> Bool {

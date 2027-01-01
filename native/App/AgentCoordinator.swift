@@ -212,6 +212,28 @@ actor AgentCoordinator {
         }
     }
 
+    func recordUserSpecificationApproval(taskID: UUID, approval: AgentSpecificationApproval) async throws {
+        try await store.update(taskID) { state in try state.recordSpecificationApproval(approval) }
+    }
+
+    func writeWithSpecificationApproval(taskID: UUID, writer: AgentGitWriter, approvalID: UUID,
+                                        problem: String, attempt: AgentAttempt) async throws {
+        guard attempt == .repair || attempt == .alternativeRepair else { throw AgentCoordinatorError.denied }
+        let state = try await store.load(taskID)
+        guard let approval = state.specificationApproval, approval.id == approvalID,
+              let staged = state.patchReview?.patch, staged.id == approval.patchID, let changes = staged.diff,
+              writer.scope.repository == staged.repository, writer.scope.branch == staged.branch else {
+            throw AgentStateError.staleApproval
+        }
+        let plan = try await writer.prepare(taskID: taskID, expectedHEAD: staged.expectedHEAD, changes: changes)
+        let repair = AgentRepairIdentity(problem: problem, change: plan.editIdentity ?? plan.changeIdentity)
+        try await run(taskID: taskID, role: .git, operation: .writeBranch, attempt: attempt,
+                      repair: repair, plan: plan, specificationApprovalID: approvalID) { count in
+            let oid = try await writer.send(plan)
+            return Self.gitOutcome(plan, kind: attempt, count: count, commit: oid)
+        }
+    }
+
     func stagePatchForReview(taskID: UUID, writer: AgentGitWriter, expectedHEAD: String,
                              changes: [AgentGitFileChange]) async throws {
         let patch = try await writer.prepare(taskID: taskID, expectedHEAD: expectedHEAD, changes: changes)
@@ -431,7 +453,7 @@ actor AgentCoordinator {
     private func run(taskID: UUID, role: AgentRole, operation: AgentOperation,
                      attempt: AgentAttempt, repair: AgentRepairIdentity?, plan: AgentGitOperation? = nil,
                      automaticImpact: AgentChangeImpact? = nil, expectedReviewID: UUID? = nil,
-                     perform: @escaping @Sendable (Int) async throws -> AgentHistoryEntry) async throws {
+                     specificationApprovalID: UUID? = nil, perform: @escaping @Sendable (Int) async throws -> AgentHistoryEntry) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
         controlledTask = taskID
@@ -449,7 +471,9 @@ actor AgentCoordinator {
             if state.workPlan != nil, operation == .writeBranch || operation == .proposePatch,
                state.activeWorkID == nil { throw AgentCoordinatorError.denied }
             if let plan {
-                if let automaticImpact {
+                if let specificationApprovalID {
+                    try state.consumeSpecificationApproval(specificationApprovalID, patch: plan)
+                } else if let automaticImpact {
                     guard let expectedReviewID, state.currentPatchReview(revision: plan.expectedHEAD)?.patch.id == expectedReviewID else {
                         throw AgentStateError.staleApproval
                     }
@@ -462,7 +486,8 @@ actor AgentCoordinator {
                 }
                 // A task with initial automatic authorization cannot bypass that boundary by
                 // using the legacy write path. Independent repair uses its scoped approval.
-                if state.autonomy != nil, automaticImpact == nil, state.independentInvestigation != true {
+                if state.autonomy != nil, automaticImpact == nil, specificationApprovalID == nil,
+                   state.independentInvestigation != true {
                     throw AgentStateError.staleApproval
                 }
             }

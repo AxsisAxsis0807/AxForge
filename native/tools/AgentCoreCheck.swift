@@ -635,6 +635,28 @@ import Foundation
         } catch AgentStateError.staleApproval {}
         let sendsAfterMismatch = await reviewRemote.writes
         require(sendsAfterMismatch == 0)
+        let manualStore = AgentTaskStore(directory: directory.appendingPathComponent("manual"))
+        let manualCoordinator = AgentCoordinator(store: manualStore)
+        try await manualStore.create(try await store.load(planTaskID))
+        let badApproval = AgentSpecificationApproval(id: UUID(), patchID: reviewed.id, changeIdentity: "wrong")
+        do {
+            try await manualCoordinator.recordUserSpecificationApproval(taskID: planTaskID, approval: badApproval)
+            fatalError("Accepted an approval for different bytes")
+        } catch AgentStateError.staleApproval {}
+        let explicitApproval = AgentSpecificationApproval(id: UUID(), patchID: reviewed.id,
+                                                            changeIdentity: reviewed.changeIdentity)
+        try await manualCoordinator.recordUserSpecificationApproval(taskID: planTaskID, approval: explicitApproval)
+        let manualRemote = AgentGitTestRemote(initial: revision, updated: staleRevision, mode: .lostResponse)
+        let manualWriter = AgentGitWriter(scope: scope, remote: manualRemote)
+        do {
+            try await manualCoordinator.writeWithSpecificationApproval(taskID: planTaskID, writer: manualWriter,
+                                                                        approvalID: explicitApproval.id,
+                                                                        problem: "A", attempt: .repair)
+            fatalError("Expected mock lost response after approved write")
+        } catch is URLError {}
+        let manualWrites = await manualRemote.writes
+        let manualState = try await manualStore.load(planTaskID)
+        require(manualWrites == 1 && manualState.specificationApproval == nil)
         do {
             try await coordinator.writeAutonomously(taskID: planTaskID, writer: reviewWriter, expectedPatchID: UUID(),
                                                      problem: "A", attempt: .repair, impact: .withinApprovedRequirements)

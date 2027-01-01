@@ -63,3 +63,10 @@ struct AgentAutonomyAuthorization: Codable, Sendable {
 enum AgentChangeImpact: String, Codable, Sendable {
     case withinApprovedRequirements, majorSpecificationChange, scopeExpansion, uncertain
 }
+
+// The trusted UI supplies this only after explicit confirmation of the displayed patch.
+struct AgentSpecificationApproval: Codable, Sendable {
+    let id: UUID
+    let patchID: UUID
+    let changeIdentity: String
+}
