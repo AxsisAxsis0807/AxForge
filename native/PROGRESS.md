@@ -195,3 +195,5 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - Store の作成と更新にタスクID単位のファイルロックを追加。完了は専用 API で HEAD 解決結果と証跡を照合する。実際の GitHub 解決と外部操作の照合は Phase B/C の接続時に検証する。
 - 同じ変更識別子の再試行と、先行する問題記録がない代替修正を拒否。問題識別子と変更識別子は信頼するホストから受け取る。実質同一差分の正規化と外部操作アダプタによる識別子の生成は未統合。
 - 次は当該コミットの Core と IPA を照合し、Phase B の原子的コミット・操作台帳・切断時照合を接続。Phase C〜I、通常5周・最終10周、iPhone 16e 実機は未完了。配布は No-Go。
+
+- Core 53090194889 は操作クロージャに `@escaping` がなく型チェックで失敗。クロージャの宣言を修正し、修正コミットで再検証する。

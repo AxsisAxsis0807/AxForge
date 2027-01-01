@@ -61,7 +61,7 @@ actor AgentCoordinator {
 
     func execute(taskID: UUID, role: AgentRole, operation: AgentOperation,
                  attempt: AgentAttempt, repair: AgentRepairIdentity? = nil,
-                 perform: @Sendable () async throws -> AgentHistoryEntry) async throws {
+                 perform: @escaping @Sendable () async throws -> AgentHistoryEntry) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
         controlledTask = taskID
