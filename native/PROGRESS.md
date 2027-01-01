@@ -155,3 +155,7 @@
 - IPAの対象は 94d40d5167e1aa013b58d2ad8933e9f006802921。[Native IPA 53060629691](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53060629691) のジョブ 164304506802 は成功。署名なし [AxForgeNative-unsigned artifact 18369656668](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53060629691/artifacts/18369656668) に IPA と IPAのSHA-256ファイルを収録。実機試験にはこの成果物を使用する。
 - アトミック保存の往復と手動停止記録、合成 CPU 演算、固定Tokenizer全15ケース、Xcode 16.4 でのキャッシュ済み ORT の検証、Xcode 26.3 での iOS arm64 コンパイルとリンク、Bundle ID と plist の設定、IPA 展開・ZIP・SHA-256 検査に合格。ORTヘッダー、既存のCPUブリッジの変数初期化、画面方向にコンパイラ警告が残る。
 - 実機の再開地点は上記 IPA の SideInstaller 上書き。接続された iPhone がないため、署名とインストール、アプリ切り替え・画面ロック、5/15/30/60分、通知、強制終了復旧、手動停止、モデルと既存データの保持、生成結果の一致、メモリ・発熱は未検証。自動テストは iOS デーモンによる取得継続や実推論の再開を検証したものではない。
+
+## 実機登録失敗の修正候補 (2027-01-01)
+- 実機ログ: registration=false、1/16と8/16で中断、2回の復旧後16/16完了、通知成功、最大2947.97 MiB、thermal nominal。
+- Apple WWDC25 227に沿って開始時登録へ変更、完全一致識別子を追加、実行時Bundle ID・許可一覧・モードを記録。IPA検査に完全一致項目を追加。即時実行戦略は維持し、登録失敗と要求拒否を区別する。モデル・Webは変更しない。実機登録・開始・バックグラウンド継続は未確認。
