@@ -328,3 +328,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - Coder が提案する変更をパス・変更前SHA-256・変更後のUTF-8全文として検証する。ファイルの新規作成と削除を区別し、同一パスの重複やサイズ超過を拒否する。
 - 許可スコープと対象HEADを照合してから変更前ファイルを取得し、提案されたハッシュが一致した場合だけレビューに回す。取得中に新しい Coder 試行があれば古い提案のステージングを拒否する。承認後の書き込みにも既存の操作台帳と expectedHeadOid を適用する。
 - Core で変更前ハッシュの偽装拒否と、構造化 Coder 提案から作成した差分の送信経路を模擬検証する。固定モデルが実際の端末でこの形式を安定生成できるか、要求ごとのコード取得の自動化、再計画とUI統合は未検証または未実装。
+
+### 検証結果と再開地点
+
+- `e75c98e` の Planner・差分承認は [Core 53103252134](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103252134) と [IPA 53103252099](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103252099) に合格。
+- 実装HEAD `5b3e51b9d88ccb11bfe8348c986d19d72a5e0de1` の [Core 53103391536](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103391536) は成功。古いPlanner提案、偽の変更前ハッシュ、承認済み差分の変更を拒否し、承認された差分だけを模擬リモートへ一回送った。[IPA 53103391584](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103391584) は成功。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103391584/artifacts/18387337670) を生成した。
+- 次は信頼できるコード取得から Coder への組み立て、保存済み提案と具体的な差分のユーザー確認UI、修正を否決したときの再計画、続くTesterとActionsの自動接続。実iPhoneでの固定モデル構造化出力、実GitHub書き込み、自動実行の全体統合は未検証。通常監査 0/5、最終監査 0/10。
