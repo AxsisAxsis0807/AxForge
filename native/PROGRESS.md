@@ -371,3 +371,4 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 保存状態から次の工程を決定する。計画の生成・許可内での採用、依存順の作業取得、単一モデルのロール実行、差分レビュー、許可内の送信、対象SHAのpush Runと必須チェックによる検証を、一回一工程のホストAPIに接続した。コミット台帳に作業IDを保存し、送信後にアプリが中断しても次の検証対象を判別する。
 - 未確定の外部操作、否決したレビュー、重大変更、CIと最終監査の待ちを区別する。既に保存したCI証跡から再開できる。最終監査を自動的に合格とはしない。初回許可画面でロール実行上限も明示設定する。
 - アプリ画面からのドライバ開始、ポーリング、失敗からの自動再計画、複数ワークフローと final audit の連結は未統合。固定モデルを使う実シナリオ、実GitHub、iPhoneは未検証。
+- 初回許可・個別承認UIの [Core 53106628380](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53106628380) と [IPA 53106628376](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53106628376) は成功。工程ドライバの初回 [Core 53110329702](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53110329702) は検証コード内のローカル変数の二重宣言で失敗し、変数名を修正した。
