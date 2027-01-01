@@ -264,3 +264,11 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 既存診断画面とモデル操作を残し、ツールバーから保存済みタスクの一覧と詳細を開けるようにした。検証済み・未解決要件、GitHubの確定コミット・照合待ち、Actions状態、停止理由、折りたたみ式試行履歴を表示する。不正なチェックポイントの件数は明示する。
 - この画面は Application Support 内の AxForge/AgentTasks を読み取る。タスク作成・起動・停止ボタン、プロジェクト・会話・フォルダ・添付・RAG設定との統合は未実装。既存の会話データを移行していない。SwiftUI のコンパイルと実機の表示確認が必要。
 - Phase E の [Core 53095167532](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095167532) と Phase F 修正後の [Core 53095420524](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095420524) は成功。Phase G [固定 CPU 53095420506](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095420506) は実行中。Phase H の Core では破損チェックポイントを削除せずに一覧読み込みを継続することを確認する。
+
+### 検証結果と統合監査への再開地点
+
+- 実装HEAD `8b473dade6e703275f0221106189144ff9f56629` の [Agent Core 53095562921](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095562921) は成功。前の基盤変更からの差分には Web ソース・固定モデルリビジョン・量子化設定・既存データ形式の削除を含まない。
+- `994b0d6` の [固定 CPU 53095420506](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095420506) は成功。[数値成果物 18383743461](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095420506/artifacts/18383743461) に各ステップの logits と64状態の比較結果を収録。保持方式・逐次解放方式とも greedy 16 トークンが一致。数値報告の許容差合否は未設定。
+- Linux ホストの計測は全体 3,122,456 KiB / 10.215 秒、分割保持 3,156,008 KiB / 12.246 秒、分割逐次解放 2,804,748 KiB / 48.652 秒。全体比の逐次解放のピークRSSは約10.2%減、計測時間は約4.8倍。全体のハッシュ検証、スナップショット I/O、比較処理を含む。iPhone 16e の推論速度・ピーク値には転用しない。
+- 監査の事前確認で、必要な実装が残っていることを確認した。仕様追跡ではモデル駆動ワークフロー・Guardian のカバレッジ確認、状態管理では Actions dispatch・失敗分類・再試行、データ保全では既存ファイルを使った端末回帰、推論では iOS 分割と復旧、UIではチャット・フォルダ・操作ボタンの統合が未完了。事前確認を通常5周・最終10周として計上しない。
+- 次は [IPA 53095562862](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095562862) を確認し、Phase C の dispatch と再試行を検証する。続いて D/E/F を同一固定モデルの実行経路へ接続し、G の全体・分割経路の実機比較と H の操作画面を実装する。通常監査 0/5、最終監査 0/10。配布は No-Go。
