@@ -6,6 +6,16 @@ import UserNotifications
 final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
     private let identifier = "com.axsis.axforge.native.inference.current"
     private var registered = false
+    private static let logKey = "AxForgeExecutionLog"
+    static func log(_ message: String) {
+        let defaults = UserDefaults.standard
+        var lines = defaults.stringArray(forKey: logKey) ?? []
+        lines.append("\(ISO8601DateFormatter().string(from: Date())) \(message)")
+        defaults.set(Array(lines.suffix(200)), forKey: logKey)
+    }
+    static func executionLog() -> String {
+        (UserDefaults.standard.stringArray(forKey: logKey) ?? []).joined(separator: "\n")
+    }
     private var backgroundRequested = false
     private var active: UUID?
     private var expiring: UUID?
@@ -28,11 +38,13 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
                     }
                     task.progress.totalUnitCount = self.totalUnits
                     task.progress.completedUnitCount = self.completedUnits
+                    Self.log("Background task actually started: \(id)")
                     self.progress = task.progress
                     self.completeProcessing = { task.setTaskCompleted(success: $0) }
                     task.expirationHandler = {
                         Task { @MainActor [weak self] in
                             guard let self, self.active == id else { return }
+                            Self.log("Background expiration: \(id)")
                             self.expiring = id
                             await NativeInference.shared.pause(requestID: id, reason: "iOS ended background processing.")
                             if let saved = try? InferenceCheckpoint.read(), saved.request.id == id, saved.state == .paused {
@@ -45,6 +57,7 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
                 }
             }
         }
+        Self.log("Launch; background registration=\(registered)")
         restoreDownloads()
         return true
     }
@@ -63,12 +76,16 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
     }
 
     func begin(_ id: UUID, totalUnits: Int, completedUnits: Int) -> String {
+        Self.log("Begin \(id), saved tokens=\(completedUnits)/\(totalUnits)")
         active = id
         self.totalUnits = Int64(totalUnits)
         self.completedUnits = Int64(completedUnits)
         backgroundRequested = false
         Task {
-            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            do {
+                let allowed = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+                Self.log("Notification authorization: \(allowed)")
+            } catch { Self.log("Notification authorization error: \(error)") }
         }
         if #available(iOS 26.0, *), registered {
             let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: "AxForge",
@@ -77,11 +94,15 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
             do {
                 try BGTaskScheduler.shared.submit(request)
                 backgroundRequested = true
+                Self.log("Background request accepted; awaiting handler")
                 return "Generating… iOS background processing requested."
             } catch {
+                let ns = error as NSError
+                Self.log("Background submit rejected: \(ns.domain) code=\(ns.code) \(ns.localizedDescription)")
                 return "Generating in foreground mode. iOS declined background processing: \(error.localizedDescription)"
             }
         }
+        Self.log("Background unavailable; registered=\(registered)")
         return "Generating in foreground mode. Continued processing is unavailable."
     }
 
@@ -93,11 +114,19 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
 
     func pauseForegroundFallback() {
         guard let id = active, !backgroundRequested else { return }
-        Task { await NativeInference.shared.pause(requestID: id, reason: "Foreground mode ended when the app moved to the background.") }
+        Self.log("Foreground fallback interrupted at \(completedUnits)/\(totalUnits)")
+        Task {
+            await NativeInference.shared.pause(requestID: id, reason: "Foreground mode ended when the app moved to the background.")
+            if let saved = try? InferenceCheckpoint.read(), saved.request.id == id, saved.state == .paused {
+                Self.log("Paused checkpoint saved: \(saved.tokens.count) tokens")
+                notifyInterruption(id)
+            }
+        }
     }
 
     func finish(_ id: UUID, success: Bool) {
         guard active == id, expiring != id else { return }
+        Self.log("Finish \(id), success=\(success), tokens=\(completedUnits)")
         active = nil
         if #available(iOS 26.0, *), registered {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
@@ -117,6 +146,11 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
         content.title = "AxForge"
         content.body = "AxForgeの処理が中断されました。アプリを開くと保存済みの地点から再開します。"
         content.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id.uuidString, content: content, trigger: nil))
+        Task {
+            do {
+                try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id.uuidString, content: content, trigger: nil))
+                Self.log("Interruption notification submitted: \(id)")
+            } catch { Self.log("Notification submission failed: \(error)") }
+        }
     }
 }
