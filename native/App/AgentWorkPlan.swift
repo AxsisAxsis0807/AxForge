@@ -47,3 +47,19 @@ struct AgentPatchReview: Codable, Sendable {
         patch.changeIdentity == candidate.changeIdentity
     }
 }
+
+// Created by the trusted host once, from the user's initial task authorization.
+struct AgentAutonomyAuthorization: Codable, Sendable {
+    let target: AgentFindingTarget
+    let directories: Set<String>
+    let filePaths: Set<String>
+    let requirements: Set<String>
+
+    func allows(_ path: String) -> Bool {
+        filePaths.contains(path) || directories.contains { path.hasPrefix($0 + "/") }
+    }
+}
+
+enum AgentChangeImpact: String, Codable, Sendable {
+    case withinApprovedRequirements, majorSpecificationChange, scopeExpansion, uncertain
+}

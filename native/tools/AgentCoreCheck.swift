@@ -546,7 +546,19 @@ import Foundation
         require(newRevision?.role == .coder && newRevision?.proposals.isEmpty == true)
         var newPlanTask = try AgentTaskState(requirements: ["A"], limits: limits)
         try newPlanTask.configureRoleBudget(4)
+        let originalAuthorization = AgentAutonomyAuthorization(
+            target: AgentFindingTarget(repository: scope.repository, branch: scope.branch),
+            directories: [], filePaths: [change.path], requirements: ["A"])
+        try newPlanTask.authorizeAutonomy(originalAuthorization)
+        rejects {
+            try newPlanTask.authorizeAutonomy(AgentAutonomyAuthorization(
+                target: originalAuthorization.target, directories: ["native"], filePaths: [], requirements: ["A"]))
+        }
         try newPlanTask.transition(to: .planning)
+        var independent = newPlanTask
+        try independent.stop()
+        try independent.startIndependentInvestigation()
+        rejects { _ = try independent.validateAutonomousTarget(originalAuthorization.target) }
         let planTaskID = newPlanTask.id
         try await store.create(newPlanTask)
         _ = try await coordinator.executeRole(taskID: planTaskID, workID: planTaskID, role: .planner,
@@ -561,10 +573,17 @@ import Foundation
         let staleWriter = AgentGitWriter(scope: scope,
             remote: AgentGitTestRemote(initial: staleRevision, updated: revision, mode: .lostResponse))
         do {
-            try await coordinator.acceptPlannerProposal(taskID: planTaskID, attemptID: proposal.id, writer: staleWriter)
+            try await coordinator.acceptAutonomousPlannerProposal(taskID: planTaskID, attemptID: proposal.id,
+                                                                  writer: staleWriter, impact: .withinApprovedRequirements)
             fatalError("Accepted old Planner proposal")
         } catch AgentStateError.staleApproval {}
-        try await coordinator.acceptPlannerProposal(taskID: planTaskID, attemptID: proposal.id, writer: reviewWriter)
+        do {
+            try await coordinator.acceptAutonomousPlannerProposal(taskID: planTaskID, attemptID: proposal.id,
+                                                                  writer: reviewWriter, impact: .majorSpecificationChange)
+            fatalError("Major change accepted automatically")
+        } catch AgentStateError.staleApproval {}
+        try await coordinator.acceptAutonomousPlannerProposal(taskID: planTaskID, attemptID: proposal.id,
+                                                              writer: reviewWriter, impact: .withinApprovedRequirements)
         _ = try await store.update(planTaskID) { state in
             try state.transition(to: .implementing)
             return try state.claimWork()
@@ -603,8 +622,18 @@ import Foundation
         let sendsAfterMismatch = await reviewRemote.writes
         require(sendsAfterMismatch == 0)
         do {
+            try await coordinator.writeAutonomously(taskID: planTaskID, writer: reviewWriter, problem: "A",
+                                                     attempt: .repair, impact: .scopeExpansion)
+            fatalError("Unapproved scope expansion")
+        } catch AgentStateError.staleApproval {}
+        do {
             try await coordinator.write(taskID: planTaskID, writer: reviewWriter, expectedHEAD: revision,
                                         changes: [change], problem: "A", attempt: .repair)
+            fatalError("Legacy path bypassed initial authorization checks")
+        } catch AgentStateError.staleApproval {}
+        do {
+            try await coordinator.writeAutonomously(taskID: planTaskID, writer: reviewWriter, problem: "A",
+                                                     attempt: .repair, impact: .withinApprovedRequirements)
             fatalError("Expected mock lost response")
         } catch is URLError {}
         let sendsAfterApproval = await reviewRemote.writes

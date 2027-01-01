@@ -178,6 +178,39 @@ actor AgentCoordinator {
         }
     }
 
+    // Called by the deterministic host policy after initial user authorization.
+    func authorizeTaskAutonomy(taskID: UUID, userAuthorization: AgentAutonomyAuthorization) async throws {
+        try await store.update(taskID) { state in try state.authorizeAutonomy(userAuthorization) }
+    }
+
+    func acceptAutonomousPlannerProposal(taskID: UUID, attemptID: UUID, writer: AgentGitWriter,
+                                         impact: AgentChangeImpact) async throws {
+        let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
+        let revision = try await writer.currentHEAD()
+        try Task.checkCancellation()
+        try await store.update(taskID) { state in
+            try state.acceptAutonomousPlan(attemptID: attemptID, currentRevision: revision, target: target, impact: impact)
+        }
+    }
+
+    func writeAutonomously(taskID: UUID, writer: AgentGitWriter, problem: String,
+                           attempt: AgentAttempt, impact: AgentChangeImpact) async throws {
+        guard attempt == .repair || attempt == .alternativeRepair else { throw AgentCoordinatorError.denied }
+        let state = try await store.load(taskID)
+        guard let staged = state.patchReview?.patch, let changes = staged.diff else {
+            throw AgentStateError.staleApproval
+        }
+        // Reject an out-of-scope candidate before talking to GitHub.
+        try state.requireAutonomousWrite(staged, impact: impact)
+        let plan = try await writer.prepare(taskID: taskID, expectedHEAD: staged.expectedHEAD, changes: changes)
+        let repair = AgentRepairIdentity(problem: problem, change: plan.editIdentity ?? plan.changeIdentity)
+        try await run(taskID: taskID, role: .git, operation: .writeBranch, attempt: attempt,
+                      repair: repair, plan: plan, automaticImpact: impact) { count in
+            let oid = try await writer.send(plan)
+            return Self.gitOutcome(plan, kind: attempt, count: count, commit: oid)
+        }
+    }
+
     func stagePatchForReview(taskID: UUID, writer: AgentGitWriter, expectedHEAD: String,
                              changes: [AgentGitFileChange]) async throws {
         let patch = try await writer.prepare(taskID: taskID, expectedHEAD: expectedHEAD, changes: changes)
@@ -372,7 +405,7 @@ actor AgentCoordinator {
 
     private func run(taskID: UUID, role: AgentRole, operation: AgentOperation,
                      attempt: AgentAttempt, repair: AgentRepairIdentity?, plan: AgentGitOperation? = nil,
-                     perform: @escaping @Sendable (Int) async throws -> AgentHistoryEntry) async throws {
+                     automaticImpact: AgentChangeImpact? = nil, perform: @escaping @Sendable (Int) async throws -> AgentHistoryEntry) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
         controlledTask = taskID
@@ -389,8 +422,20 @@ actor AgentCoordinator {
             }
             if state.workPlan != nil, operation == .writeBranch || operation == .proposePatch,
                state.activeWorkID == nil { throw AgentCoordinatorError.denied }
-            if state.workPlan != nil, let plan {
-                try state.requireReviewedPatch(plan)
+            if let plan {
+                if let automaticImpact {
+                    try state.requireAutonomousWrite(plan, impact: automaticImpact)
+                } else if state.workPlan != nil {
+                    try state.requireReviewedPatch(plan)
+                }
+                if state.independentInvestigation == true, state.approvedRepairTarget == nil {
+                    throw AgentStateError.staleApproval
+                }
+                // A task with initial automatic authorization cannot bypass that boundary by
+                // using the legacy write path. Independent repair uses its scoped approval.
+                if state.autonomy != nil, automaticImpact == nil, state.independentInvestigation != true {
+                    throw AgentStateError.staleApproval
+                }
             }
             if let plan, let target = state.approvedRepairTarget {
                 guard target.repository == plan.repository, target.branch == plan.branch,

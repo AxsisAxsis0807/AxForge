@@ -334,3 +334,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - `e75c98e` の Planner・差分承認は [Core 53103252134](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103252134) と [IPA 53103252099](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103252099) に合格。
 - 実装HEAD `5b3e51b9d88ccb11bfe8348c986d19d72a5e0de1` の [Core 53103391536](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103391536) は成功。古いPlanner提案、偽の変更前ハッシュ、承認済み差分の変更を拒否し、承認された差分だけを模擬リモートへ一回送った。[IPA 53103391584](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103391584) は成功。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53103391584/artifacts/18387337670) を生成した。
 - 次は信頼できるコード取得から Coder への組み立て、保存済み提案と具体的な差分のユーザー確認UI、修正を否決したときの再計画、続くTesterとActionsの自動接続。実iPhoneでの固定モデル構造化出力、実GitHub書き込み、自動実行の全体統合は未検証。通常監査 0/5、最終監査 0/10。
+
+### Phase D 初回許可に基づく通常モードの自動承認
+
+- 基準 `f538880`。通常の自律開発では、ホストがユーザーの初回許可からリポジトリ・作業ブランチ・対象ディレクトリまたはファイル・必須要件をタスクに一度だけ結び付ける。
+- Planner 提案は、対象の実HEAD、保存済みの計画、必須要件、初回許可、ホストによる変更区分が一致すれば、作業単位ごとの手動承認なしで採用する。書き込みはステージ済み差分の対象・内容、Reviewer と Guardian の承認、初回許可、変更区分を送信前チェックポイント内で再照合する。
+- 範囲外・重大な仕様変更・判定不能を自動承認しない。仕様書および主要な権限・モデル保全ファイルはパスでも検出する。独立原因究明からの修正は従来のリポジトリ・ブランチ・原因全文・HEADに紐付く明示承認を必要とする。範囲や重大変更の例外には明示的な別の許可が必要で、この差分はそれをモデル出力から作成しない。
+- Core で通常モードの自動計画採用、範囲拡張の拒否、重大変更の拒否、従来の書き込み経路からの迂回拒否、承認済み差分だけの送信を模擬確認する。ユーザーが初回許可を設定するUI、ホストの変更区分判定の全体統合、プラン→修正→テストの連続実行、実GitHubと実機は未検証または未実装。Phase C dispatch と通常・最終監査は未完了。配布は No-Go。

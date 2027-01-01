@@ -34,6 +34,8 @@ struct AgentTaskState: Codable {
     private(set) var actionsObservations: [AgentActionsObservation]?
     private(set) var instruction: AgentInstruction?
     private(set) var workPlan: AgentWorkPlan?
+    private(set) var autonomy: AgentAutonomyAuthorization?
+    private(set) var independentInvestigation: Bool?
     private(set) var patchReview: AgentPatchReview?
     private(set) var activeWorkID: UUID?
     private(set) var verifiedWork: [UUID: AgentWorkVerification]?
@@ -72,6 +74,11 @@ struct AgentTaskState: Codable {
     }
 
     mutating func installWorkPlan(_ plan: AgentWorkPlan) throws {
+        guard autonomy == nil else { throw AgentStateError.staleApproval }
+        try storeWorkPlan(plan)
+    }
+
+    private mutating func storeWorkPlan(_ plan: AgentWorkPlan) throws {
         guard phase == .planning, !hasPendingAttempt, workPlan == nil else {
             throw AgentStateError.invalidTransition
         }
@@ -80,11 +87,75 @@ struct AgentTaskState: Codable {
         workPlan = plan
     }
 
+    mutating func authorizeAutonomy(_ authorization: AgentAutonomyAuthorization) throws {
+        let known = Set(instruction?.requirements.map(\.id) ?? Array(requirements))
+        guard phase == .queued, autonomy == nil, requirements.isSubset(of: authorization.requirements),
+              authorization.requirements.isSubset(of: known),
+              !authorization.target.repository.isEmpty, !authorization.target.branch.isEmpty,
+              !["main", "master"].contains(authorization.target.branch),
+              !authorization.directories.isEmpty || !authorization.filePaths.isEmpty else {
+            throw AgentStateError.invalidTransition
+        }
+        autonomy = authorization
+    }
+
+    func validateAutonomousTarget(_ target: AgentFindingTarget) throws -> AgentAutonomyAuthorization {
+        guard independentInvestigation != true, let autonomy,
+              autonomy.target == target, requirements.isSubset(of: autonomy.requirements) else {
+            throw AgentStateError.staleApproval
+        }
+        return autonomy
+    }
+
+    mutating func acceptAutonomousPlan(attemptID: UUID, currentRevision: String, target: AgentFindingTarget,
+                                      impact: AgentChangeImpact) throws {
+        let authorization = try validateAutonomousTarget(target)
+        guard impact == .withinApprovedRequirements,
+              (instruction?.requirements.filter { authorization.requirements.contains($0.id) }.flatMap(\.paths) ?? [])
+                .allSatisfy(authorization.allows) else {
+            throw AgentStateError.staleApproval
+        }
+        try installPlannerProposal(attemptID: attemptID, currentRevision: currentRevision,
+                                   authorizedRequirements: authorization.requirements)
+    }
+
+    func requireAutonomousWrite(_ patch: AgentGitOperation, impact: AgentChangeImpact) throws {
+        let target = AgentFindingTarget(repository: patch.repository, branch: patch.branch)
+        let authorization = try validateAutonomousTarget(target)
+        guard impact == .withinApprovedRequirements,
+              patch.changes.allSatisfy({ authorization.allows($0.path) && !requiresSpecificationApproval($0.path) }),
+              let unit = workPlan?.units.first(where: { $0.id == activeWorkID }),
+              unit.requirements.isSubset(of: authorization.requirements) else {
+            throw AgentStateError.staleApproval
+        }
+        try requireReviewedPatch(patch)
+    }
+
+    private func requiresSpecificationApproval(_ path: String) -> Bool {
+        let filename = path.split(separator: "/").last?.uppercased() ?? ""
+        // Product constraints and agent authorization policy require a separate user decision.
+        if ["AGENTS.MD", "AGENT_EXECUTION_SPEC.MD", "NATIVE_REQUIREMENTS.MD",
+            "NATIVE_INFERENCE_CONTRACT.MD"].contains(filename) { return true }
+        return ["native/App/AgentPermission.swift", "native/App/AgentGitScope.swift",
+                "native/App/AgentGitWriter.swift", "native/App/AgentTaskState.swift",
+                "native/App/AgentWorkPlan.swift", "native/App/AgentCoordinator.swift",
+                "native/App/ModelStore.swift"].contains(path)
+    }
+
     mutating func approvePlannerProposal(attemptID: UUID, currentRevision: String) throws {
+        try installPlannerProposal(attemptID: attemptID, currentRevision: currentRevision)
+    }
+
+    private mutating func installPlannerProposal(attemptID: UUID, currentRevision: String,
+                                                  authorizedRequirements: Set<String>? = nil) throws {
         guard let attempt = roleAttempts?.first(where: { $0.id == attemptID && $0.role == .planner }),
               attempt.result == .proposed, attempt.revision == currentRevision,
               let plan = attempt.proposal?.workPlan else { throw AgentStateError.staleApproval }
-        try installWorkPlan(plan)
+        if let authorizedRequirements,
+           !plan.units.allSatisfy({ $0.requirements.isSubset(of: authorizedRequirements) }) {
+            throw AgentStateError.staleApproval
+        }
+        try storeWorkPlan(plan)
     }
 
     mutating func claimWork() throws -> AgentWorkPlan.Unit? {
@@ -372,6 +443,7 @@ struct AgentTaskState: Codable {
     mutating func startIndependentInvestigation() throws {
         guard phase == .blocked || phase == .stopped else { throw AgentStateError.invalidTransition }
         guard !hasPendingAttempt else { throw AgentStateError.pendingAttempt }
+        independentInvestigation = true
         approvedRepair = nil
         approvedRepairTarget = nil
         evidence.removeAll()
