@@ -12,6 +12,9 @@ targets:
       - path: App/Fixtures
         type: group
         buildPhase: resources
+      - path: ../src/inference/threeStage/qwenRecipe.json
+        type: file
+        buildPhase: resources
     dependencies:
       - framework: Vendor/onnxruntime.framework
         embed: true

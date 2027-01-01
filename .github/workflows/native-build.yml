@@ -72,6 +72,10 @@ jobs:
           xcode=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort | tail -1)
           test -n "$xcode"
           echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+      - name: Verify native partition workspace
+        run: |
+          swiftc -parse-as-library native/App/NativePartitionWorkspace.swift native/tools/partition-host/main.swift -o "$RUNNER_TEMP/partition-workspace-check"
+          "$RUNNER_TEMP/partition-workspace-check" src/inference/threeStage/qwenRecipe.json
       - name: Generate project
         run: |
           brew install xcodegen
@@ -105,6 +109,7 @@ jobs:
           unzip -tq AxForgeNative.ipa
           verified=$(mktemp -d)
           unzip -q AxForgeNative.ipa -d "$verified"
+          cmp ../src/inference/threeStage/qwenRecipe.json "$verified/Payload/AxForgeNative.app/qwenRecipe.json"
           app="$verified/Payload/AxForgeNative.app"
           cmp ../native/Vendor/onnxruntime.framework/onnxruntime "$app/Frameworks/onnxruntime.framework/onnxruntime"
           for notice in ORT-LICENSE ORT-ThirdPartyNotices.txt; do
