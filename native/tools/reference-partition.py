@@ -3,6 +3,8 @@ import argparse
 import json
 import runpy
 import tempfile
+import time
+import resource
 from pathlib import Path
 import numpy as np
 import onnxruntime as ort
@@ -11,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 oracle = runpy.run_path(str(ROOT / "native/tools/reference-cpu.py"))
 recipe = runpy.run_path(str(ROOT / "native/tools/reconstruct_partitions.py"))
 
-def run(directory, ids, limit):
+def run(directory, ids, limit, sequential=False):
     plan = json.loads((ROOT / "src/inference/threeStage/qwenRecipe.json").read_text())
     source = (directory / plan["source_graph"]).read_bytes()
     if recipe["digest"](source) != oracle["FILES"][oracle["DECODER"]][1]:
@@ -28,9 +30,11 @@ def run(directory, ids, limit):
                 if not link.exists():
                     link.symlink_to((directory / "onnx" / location).resolve(strict=True))
         embedding = ort.InferenceSession(str(directory / oracle["EMBED"]), providers=provider)
-        sessions = [ort.InferenceSession(str(root / f"stage-{s['stage']}.onnx"), providers=provider) for s in plan["stages"]]
+        paths = [root / f"stage-{s['stage']}.onnx" for s in plan["stages"]]
+        sessions = [] if sequential else [ort.InferenceSession(str(p), providers=provider) for p in paths]
         state, mapping = {}, {}
-        for session in sessions:
+        for index, path in enumerate(paths):
+            session = ort.InferenceSession(str(path), providers=provider) if sequential else sessions[index]
             for item in session.get_inputs():
                 name = item.name
                 if name.startswith("past_key_values."):
@@ -44,6 +48,7 @@ def run(directory, ids, limit):
                 if name in state or item.type != "tensor(float16)":
                     raise ValueError("Invalid state: " + name)
                 state[name], mapping[name] = np.zeros(shape, np.float16), output
+            del session
         assert len(state) == 64
         past, steps = 0, []
         for _ in range(limit):
@@ -52,10 +57,12 @@ def run(directory, ids, limit):
             values = dict(state, inputs_embeds=embeds, attention_mask=np.ones((1,total), np.int64),
                           position_ids=np.tile(np.arange(past,total,dtype=np.int64),(3,1,1)),
                           num_logits_to_keep=np.asarray(1,np.int64))
-            for session in sessions:
+            for index, path in enumerate(paths):
+                session = ort.InferenceSession(str(path), providers=provider) if sequential else sessions[index]
                 names = [v.name for v in session.get_outputs()]
                 feeds = {v.name: values[v.name] for v in session.get_inputs()}
                 values.update(zip(names, session.run(names, feeds), strict=True))
+                del session
             next_state = {}
             for name, output in mapping.items():
                 value = values[output]
@@ -77,10 +84,13 @@ def main():
     p.add_argument("directory", type=Path)
     p.add_argument("input_ids", type=Path)
     p.add_argument("--limit", type=int, default=16)
+    p.add_argument("--sequential", action="store_true")
     a = p.parse_args()
     ids = json.loads(a.input_ids.read_text())
     baseline = oracle["run"](a.directory, ids, a.limit)
-    candidate = run(a.directory, ids, a.limit)
+    started = time.monotonic()
+    candidate = run(a.directory, ids, a.limit, a.sequential)
+    print(json.dumps({"candidate_seconds": time.monotonic()-started, "process_peak_rss_linux_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, "sequential": a.sequential}))
     print(json.dumps({"baseline":baseline,"partition":candidate}, indent=2))
     if [s["token"] for s in baseline] != [s["token"] for s in candidate]:
         raise SystemExit("Partition greedy token mismatch")
