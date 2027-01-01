@@ -511,3 +511,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - Webの固定レシピを変更せずiOSアプリへ同梱し、バイト同一性をIPA検査に追加する。固定のレシピ・元グラフ・各ステージのSHA-256と出力数を確認し、範囲外オフセットと破損を拒否する。
 - 検証済みモデルの貸し出しを保持した呼び出し元で使える、一時分割ワークスペースを追加した。外部ウェイトは同じinodeのハードリンクで参照し、元ファイルを保持する。検査失敗またはワークスペース解放時は一時領域だけを除去する。今のiOS推論経路ではまだこのワークスペースを使わない。
 - ホスト検査に実レシピの固定値確認、合成グラフの再構築、範囲エラー、一時領域の後始末、元ウェイトの保持を追加。ORTへの分割セッション接続、64状態の所有権と寿命の検証、iOSでの比較計測と実機は保留。
+
+### 検証と再開地点
+
+- 知識ライブラリ `d3e8fdf` の [IPA 53143343264](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53143343264/artifacts/18402892724) は成功。入出力・無効化の端末操作は未検証。
+- 実トークン制御 `3409f40` の [Core 53143469263](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53143469263) と [IPA 53143469252](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53143469252/artifacts/18403381521) は成功。上限内、必須のみなら収まる、必須のみでも超過するケースをホストで確認。固定モデルの実端末動作と知識検索効果は保留。
+- 分割準備の実装HEAD `4df1d2345bef0887a306942a0bc2199956282cb5` で、Webの固定レシピとモデル・グラフの値、3段階、65出力（logitsと64状態）を静的確認した。[Native IPA 53143780966](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53143780966) は成功。一時ワークスペースのホスト検査と同梱レシピのバイト一致に合格。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53143780966/artifacts/18402583664) を生成した。
+- 次は、既存の全体ORT経路を維持したまま、新しいワークスペースと分割セッションを接続する。64状態の寿命、入力・出力を同一プロンプトで比較し、端末のピークメモリと停止・復旧を検証する。実GitHub・iPhone16eは未検証、通常監査0/5、最終監査0/10。配布は No-Go。
