@@ -5,6 +5,35 @@ actor AgentApplicationAutonomy {
 
     private var runningTask: UUID?
 
+    private func investigationWriter(taskID: UUID) async throws -> AgentGitWriter {
+        let state = try await AgentTaskStore.application.load(taskID)
+        guard let authorization = state.autonomy,
+              let token = try await AgentGitCredentials().load(repository: authorization.target.repository) else {
+            throw AgentStateError.missingEvidence
+        }
+        let scope = AgentGitScope(repository: authorization.target.repository, branch: authorization.target.branch,
+                                  allowedDirectories: authorization.directories.sorted(),
+                                  allowedFiles: authorization.filePaths.sorted())
+        return AgentGitWriter(scope: scope, remote: try AgentGitHubWriteRemote(scope: scope, token: token))
+    }
+
+    func gatherIndependentCandidate(taskID: UUID) async throws {
+        guard runningTask == nil else { throw AgentCoordinatorError.busy }
+        runningTask = taskID
+        defer { runningTask = nil }
+        let writer = try await investigationWriter(taskID: taskID)
+        try await AgentCoordinator.application.saveIndependentCandidate(taskID: taskID, writer: writer)
+    }
+
+    func approveIndependentRepair(taskID: UUID, finding: AgentFinding) async throws {
+        guard runningTask == nil else { throw AgentCoordinatorError.busy }
+        runningTask = taskID
+        defer { runningTask = nil }
+        let writer = try await investigationWriter(taskID: taskID)
+        try await AgentCoordinator.application.approveRepair(taskID: taskID, finding: finding,
+            approval: AgentRepairApproval(finding: finding, taskID: taskID), writer: writer)
+    }
+
     func reconcileDispatch(taskID: UUID) async throws -> Bool {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID

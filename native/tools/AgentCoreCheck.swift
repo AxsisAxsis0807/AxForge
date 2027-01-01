@@ -743,9 +743,12 @@ import Foundation
                                                                      workflow: 80, actions: failedCI)
         let failureChecks = await failedCI.failedChecks(in: failedObservation, requirements: ["A": .init(job: "build", step: "Check")])
         require(failureChecks.count == 1)
+        let observedDiagnostic = AgentFailureDiagnostic.extract("native/App.swift:1:1: error: fixture error",
+                                                                allowedPaths: [change.path])
         try await afterRestart.replanAfterAutonomousFailure(taskID: planTaskID, operationID: pendingWrite.id,
                                                             observationID: failedObservation.id, revision: staleRevision,
-                                                            target: autonomousTarget, failures: failureChecks)
+                                                            target: autonomousTarget, failures: failureChecks,
+                                                            diagnostics: observedDiagnostic)
         let plannedRepair = try await store.load(planTaskID)
         require(plannedRepair.repairContext?.runID == 71 && plannedRepair.repairContext?.failures.first?.step == 2)
         require(plannedRepair.patchReview == nil && plannedRepair.attempts[.repair] == 1)
@@ -840,7 +843,135 @@ import Foundation
         let handoff = try await store.report(id).portableHandoff
         require(handoff.contains(id.uuidString) && handoff.contains("R1"))
         require(handoff.contains("src/a.swift:1") && !handoff.contains("example"))
+        try await checkIndependentRepair(checkpoint: plannedRepair, scope: scope, revision: staleRevision,
+                                         path: change.path, directory: directory.appendingPathComponent("independent"))
         print("Agent core checks passed")
+    }
+}
+
+private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitScope, revision: String,
+                                    path: String, directory: URL) async throws {
+    let store = AgentTaskStore(directory: directory)
+    let coordinator = AgentCoordinator(store: store)
+    let newRevision = String(repeating: "c", count: 40)
+    let remote = AgentIndependentRemote(revision: revision, newRevision: newRevision, path: path)
+    let writer = AgentGitWriter(scope: scope, remote: remote)
+    let id = checkpoint.id
+    try await store.create(checkpoint)
+    try await coordinator.control(taskID: id, .stop)
+    try await coordinator.startInvestigation(taskID: id)
+    try await coordinator.saveIndependentCandidate(taskID: id, writer: writer)
+    let investigation = try await store.load(id)
+    guard let finding = investigation.findings.last, let work = investigation.activeWorkID else {
+        fatalError("Missing reviewed candidate")
+    }
+    precondition(investigation.phase == .repairApproval && finding.excerpt == "new")
+    let repairedFile = AgentGitFileChange(path: path, before: Data("new".utf8), after: Data("repaired".utf8))
+    do {
+        try await coordinator.write(taskID: id, writer: writer, expectedHEAD: revision, changes: [repairedFile],
+                                    problem: "independent", attempt: .repair)
+        fatalError("Wrote before explicit approval")
+    } catch AgentCoordinatorError.denied {}
+    let approval = AgentRepairApproval(finding: finding, taskID: id)
+    let wrongRemote = AgentIndependentRemote(revision: newRevision, newRevision: revision, path: path)
+    let wrongWriter = AgentGitWriter(scope: scope, remote: wrongRemote)
+    do {
+        try await coordinator.approveRepair(taskID: id, finding: finding, approval: approval, writer: wrongWriter)
+        fatalError("Accepted a stale finding")
+    } catch AgentStateError.staleApproval {}
+    try await coordinator.approveRepair(taskID: id, finding: finding, approval: approval, writer: writer)
+    let target = AgentFindingTarget(repository: scope.repository, branch: scope.branch)
+    let afterApproval = try await coordinator.inspectAutonomousTask(taskID: id, revision: revision, target: target)
+    precondition(afterApproval.step == .runRole(.coder) && afterApproval.independent)
+    _ = try await coordinator.executeRole(taskID: id, workID: work, role: .coder, revision: revision,
+                                          phase: .implementing, requirements: ["A"], followSchedule: true) {
+        AgentBoundRoleResponse(role: .coder, taskID: id, workID: work, revision: revision,
+                               summary: "Focused repair", requirementIDs: ["A"], evidenceReferences: [], findings: [],
+                               proposedActions: [.proposePatch], unresolved: [])
+    }
+    try await coordinator.stagePatchForReview(taskID: id, writer: writer, expectedHEAD: revision, changes: [repairedFile])
+    let staged = try await store.load(id)
+    guard let patch = staged.patchReview?.patch else { fatalError("Missing patch") }
+    for role: AgentRole in [.reviewer, .guardian] {
+        _ = try await coordinator.executeRole(taskID: id, workID: work, role: role, revision: revision,
+                                              phase: .implementing, requirements: ["A"], followSchedule: true, patchID: patch.id) {
+            AgentBoundRoleResponse(role: role, taskID: id, workID: work, revision: revision,
+                                   summary: "Reviewed", requirementIDs: ["A"], evidenceReferences: [],
+                                   findings: [], proposedActions: [], unresolved: [], reviewAccepted: true)
+        }
+    }
+    try await coordinator.write(taskID: id, writer: writer, expectedHEAD: revision, changes: [repairedFile],
+                                problem: "independent", attempt: .repair)
+    let repaired = try await store.load(id)
+    guard let operation = repaired.gitOperations?.last, operation.commit == newRevision else {
+        fatalError("Missing confirmed repair revision")
+    }
+    let next = try await coordinator.inspectAutonomousTask(taskID: id, revision: newRevision, target: target)
+    precondition(next.step == .startVerification(operation.id))
+    try await coordinator.advanceAutonomousCheckpoint(taskID: id, step: next.step, revision: newRevision, target: target)
+    let verifying = try await coordinator.inspectAutonomousTask(taskID: id, revision: newRevision, target: target)
+    precondition(verifying.step == .verify(operation.id) && !verifying.evidenceReady)
+    let repairedCI = AgentActionsReader(branch: scope.branch, allowedWorkflows: [80]) { path, _ in
+        let run = """
+            {"id":72,"workflow_id":80,"head_sha":"\(newRevision)","head_branch":"native/phase1",
+            "event":"push","status":"completed","conclusion":"success","run_attempt":1}
+            """
+        switch path.last {
+        case "runs": return Data("{\"total_count\":1,\"workflow_runs\":[\(run)]}".utf8)
+        case "72": return Data(run.utf8)
+        case "jobs": return Data("""
+            {"total_count":1,"jobs":[{"id":52,"run_id":72,"head_sha":"\(newRevision)","name":"build",
+            "status":"completed","conclusion":"success",
+            "steps":[{"name":"Check","number":2,"status":"completed","conclusion":"success"}]}]}
+            """.utf8)
+        case "artifacts": return Data(#"{"total_count":0,"artifacts":[]}"#.utf8)
+        default: fatalError("Unexpected repair verification endpoint")
+        }
+    }
+    let observation = try await coordinator.refreshActions(taskID: id, operationID: operation.id, workflow: 80, actions: repairedCI)
+    precondition(observation.run?.head_sha == newRevision && observation.run?.id == 72)
+    try await coordinator.verifyActions(taskID: id, actions: repairedCI, runID: 72, workflow: 80, revision: newRevision,
+                                        requirements: ["A": .init(job: "build", step: "Check")], finalAudit: false)
+    try await coordinator.advanceAfterAutonomousVerification(taskID: id, operationID: operation.id,
+                                                             revision: newRevision, target: target, required: ["A"])
+    try await coordinator.advanceAutonomousCheckpoint(taskID: id, step: .finishWork, revision: newRevision, target: target)
+    let audited = try await coordinator.inspectAutonomousTask(taskID: id, revision: newRevision, target: target)
+    precondition(audited.step == .readyForFinalAudit)
+
+}
+
+private actor AgentIndependentRemote: AgentGitWritingRemote {
+    let revision: String
+    let newRevision: String
+    let path: String
+    private var operation: AgentGitOperation?
+
+    init(revision: String, newRevision: String, path: String) {
+        self.revision = revision
+        self.newRevision = newRevision
+        self.path = path
+    }
+
+    func target() -> AgentGitTarget {
+        AgentGitTarget(repository: "owner/repository", defaultBranch: "main",
+                       head: operation == nil ? revision : newRevision, canWrite: true)
+    }
+
+    func file(path: String, revision: String) -> Data? {
+        guard path == self.path else { return nil }
+        if revision == self.revision { return Data("new".utf8) }
+        return revision == newRevision ? operation?.diff?.first?.after : nil
+    }
+
+    func create(_ operation: AgentGitOperation) -> String {
+        self.operation = operation
+        return newRevision
+    }
+
+    func commits() -> [AgentGitRemoteCommit] {
+        guard let operation else { return [] }
+        return [AgentGitRemoteCommit(oid: newRevision, message: operation.marker, parents: [revision],
+                                     changedFiles: operation.changes.count)]
     }
 }
 

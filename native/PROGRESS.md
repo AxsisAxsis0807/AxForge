@@ -474,3 +474,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - Phase D 実装 `19320af` の [Core 53123206216](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53123206216) と [IPA 53123206254](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53123206254) は成功。失敗証跡を引き継ぐ修正Planner、範囲逸脱の拒否、同じ作業単位への復帰を模擬確認した。
 - Phase E 最新実装 `ce150e306f6df797ce0ed319bce26172a11ef255` の [Core 53123486122](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53123486122) は成功。[IPA 53123486157](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53123486157) はランナー待ち。実機での共有操作は保留。
 - 次はPhase Eの独立原因究明開始から候補の保存・検証済み修正までを接続し、誤承認と再試行の回帰を検証する。その後Phase Fのロール別RAGと必須ルールの失敗時停止、Phase G/HのiOS統合へ進む。通常監査0/5、最終監査0/10、配布はNo-Go。
+
+### Phase E 独立原因究明から承認付き修正へ
+
+- 基準 `97a8f88`。停止・ブロックから開始した読み取り専用の独立調査に、保存済み失敗Runのコンパイラ診断と同じSHAのソース行を照合する候補保存を追加した。根本原因は仮説として扱う。対応する診断がない場合、違うHEAD、範囲外のソースを候補へ流さない。
+- 原因候補の内容・パス・HEADを表示して明示承認を受ける。承認によって読み取り専用の調査状態を抜けた後も、元の許可範囲、候補と同じファイル、Reviewer/Guardianによる差分承認を必須とする。承認前や別HEADへの書き込みを拒否する。
+- 確定した修正コミットを同じCI検証経路へ返す。独立調査後の再失敗では自動で次の修正を開始しない。Coreで模擬候補保存・承認拒否・承認後の書き込みと検証工程遷移を確認する。今回の候補生成は記録済みコンパイラ位置に限り、独立した再現・複数原因の自動発掘、実GitHub、実iPhoneは未検証。

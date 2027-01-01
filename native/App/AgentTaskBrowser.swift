@@ -61,6 +61,8 @@ private struct AgentTaskReportView: View {
     @State private var runningAutonomy = false
     @State private var executionMessage: String?
     @State private var showHandoff = false
+    @State private var findingToApprove: AgentFinding?
+    @State private var confirmIndependent = false
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -177,6 +179,12 @@ private struct AgentTaskReportView: View {
                     }
                 }
             }
+            if report.independentInvestigation == true && report.phase == .investigating {
+                Section("独立原因究明") {
+                    Button("失敗証跡から原因候補を取得") { independentAction(nil) }
+                        .disabled(acting || runningAutonomy)
+                }
+            }
             if !report.findings.isEmpty {
                 Section("原因究明") {
                     ForEach(report.findings, id: \.id) { finding in
@@ -185,6 +193,14 @@ private struct AgentTaskReportView: View {
                             if let details = finding.details {
                                 Text(details.explanation).textSelection(.enabled)
                                 Text(details.unresolved.joined(separator: "\n")).foregroundStyle(.secondary)
+                            }
+                            if report.independentInvestigation == true && report.phase == .repairApproval &&
+                                finding.confidence != .uncertain {
+                                Button("この候補の修正を承認") {
+                                    findingToApprove = finding
+                                    confirmIndependent = true
+                                }
+                                .disabled(acting)
                             }
                         }
                     }
@@ -255,10 +271,39 @@ private struct AgentTaskReportView: View {
             }
         }
         .refreshable { await refresh() }
+        .confirmationDialog("独立調査の修正を許可しますか？", isPresented: $confirmIndependent, titleVisibility: .visible) {
+            if let findingToApprove {
+                Button("表示した候補を承認") { independentAction(findingToApprove) }
+            }
+        } message: {
+            if let findingToApprove {
+                Text(findingToApprove.path + " @ " + findingToApprove.revision)
+            }
+        }
         .confirmationDialog("このタスクを停止しますか？", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("タスクを停止", role: .destructive) { perform(.stop) }
         } message: {
             Text("送信済みのGitHub操作やActions Runは別途照合されます。")
+        }
+    }
+
+    @MainActor private func independentAction(_ finding: AgentFinding?) {
+        guard !acting, !runningAutonomy else { return }
+        let id = report.taskID
+        acting = true
+        actionError = nil
+        Task {
+            defer { acting = false }
+            do {
+                if let finding {
+                    try await AgentApplicationAutonomy.shared.approveIndependentRepair(taskID: id, finding: finding)
+                } else {
+                    try await AgentApplicationAutonomy.shared.gatherIndependentCandidate(taskID: id)
+                }
+                await refresh()
+            } catch {
+                actionError = "原因情報・対象HEAD・保存済みの失敗証跡を確認してください。"
+            }
         }
     }
 
@@ -296,7 +341,7 @@ private struct AgentTaskReportView: View {
             case .quiescent(.waitingForReview):
                 executionMessage = "レビューで承認されなかったため、書き込みを停止しました。"
             case .quiescent(.readyForFinalAudit):
-                executionMessage = "作業の検証が完了しました。最終監査が必要です。"
+                executionMessage = "検証結果を保存しました。残りの作業と最終監査を確認してください。"
             default:
                 executionMessage = "保存した工程で実行を中断しました。"
             }

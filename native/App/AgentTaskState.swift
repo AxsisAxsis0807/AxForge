@@ -41,6 +41,7 @@ struct AgentTaskState: Codable {
     private(set) var faults: [AgentTaskFault]?
     private(set) var specificationApproval: AgentSpecificationApproval?
     private(set) var independentInvestigation: Bool?
+    private(set) var independentRoleStart: Int?
     private(set) var patchReview: AgentPatchReview?
     private(set) var activeWorkID: UUID?
     private(set) var verifiedWork: [UUID: AgentWorkVerification]?
@@ -140,7 +141,7 @@ struct AgentTaskState: Codable {
     }
 
     func nextAutonomousStep(revision: String, target: AgentFindingTarget) throws -> AgentAutonomousStep {
-        _ = try validateAutonomousTarget(target)
+        _ = try validateExecutionTarget(target, revision: revision)
         guard [.queued, .planning, .implementing, .verifying, .reviewing, .investigating].contains(phase) else { return .inactive }
         if hasPendingAttempt { return .waitingForReconciliation }
         let currentOperation = gitOperations?.last {
@@ -182,6 +183,7 @@ struct AgentTaskState: Codable {
             if activeWorkID != nil {
                 return currentOperation != nil ? .finishWork : .waitingForReconciliation
             }
+            if independentInvestigation == true { return .readyForFinalAudit }
             let finished = Set(verifiedWork?.keys.map { $0 } ?? [])
             return workPlan?.next(after: finished) != nil ? .nextWork : .readyForFinalAudit
         default:
@@ -269,6 +271,28 @@ struct AgentTaskState: Codable {
             throw AgentStateError.invalidTransition
         }
         autonomy = authorization
+    }
+
+    func validateExecutionTarget(_ target: AgentFindingTarget, revision: String) throws -> AgentAutonomyAuthorization {
+        if independentInvestigation != true { return try validateAutonomousTarget(target) }
+        guard let autonomy, autonomy.target == target, approvedRepairTarget == target,
+              let approval = approvedRepair,
+              findings.contains(where: { $0.id == approval.findingID && $0.revision == approval.revision }),
+              approval.revision == revision || gitOperations?.contains(where: {
+                  $0.repository == target.repository && $0.branch == target.branch &&
+                  $0.expectedHEAD == approval.revision && $0.commit == revision
+              }) == true else { throw AgentStateError.staleApproval }
+        return autonomy
+    }
+
+    func validateIndependentWrite(_ patch: AgentGitOperation) throws {
+        let target = AgentFindingTarget(repository: patch.repository, branch: patch.branch)
+        let scope = try validateExecutionTarget(target, revision: patch.expectedHEAD)
+        guard let approval = approvedRepair, approval.revision == patch.expectedHEAD,
+              let finding = findings.first(where: { $0.id == approval.findingID }),
+              patch.changes.allSatisfy({ $0.path == finding.path && scope.allows($0.path) &&
+                  !requiresSpecificationApproval($0.path) }) else { throw AgentStateError.staleApproval }
+        try requireReviewedPatch(patch)
     }
 
     func validateAutonomousTarget(_ target: AgentFindingTarget) throws -> AgentAutonomyAuthorization {
@@ -409,7 +433,9 @@ struct AgentTaskState: Codable {
     }
 
     func latestCoder(workID: UUID, revision: String) -> AgentRoleAttemptRecord? {
-        roleAttempts?.last { $0.workID == workID && $0.revision == revision && $0.role == .coder && $0.result == .proposed }
+        (roleAttempts ?? []).dropFirst(independentInvestigation == true ? (independentRoleStart ?? 0) : 0).last {
+            $0.workID == workID && $0.revision == revision && $0.role == .coder && $0.result == .proposed
+        }
     }
 
     func currentPatchReview(revision: String) -> AgentPatchReview? {
@@ -428,7 +454,7 @@ struct AgentTaskState: Codable {
               coderAttemptID == nil || coderAttemptID == coder.id else {
             throw AgentStateError.invalidTransition
         }
-        if let context = repairContext, context.workID == workID, context.revision == patch.expectedHEAD {
+        if independentInvestigation != true, let context = repairContext, context.workID == workID, context.revision == patch.expectedHEAD {
             guard let repair = repairPlan(for: context),
                   Set(patch.changes.map(\.path)).isSubset(of: Set(repair.paths)) else {
                 throw AgentStateError.staleApproval
@@ -683,11 +709,47 @@ struct AgentTaskState: Codable {
         guard phase == .blocked || phase == .stopped else { throw AgentStateError.invalidTransition }
         guard !hasPendingAttempt else { throw AgentStateError.pendingAttempt }
         independentInvestigation = true
+        independentRoleStart = roleAttempts?.count ?? 0
+        patchReview = nil
+        specificationApproval = nil
         approvedRepair = nil
         approvedRepairTarget = nil
         evidence.removeAll()
         evidenceRevision = nil
         phase = .investigating
+    }
+
+    func independentDiagnosticContext(target: AgentFindingTarget, revision: String) throws -> AgentRepairContext {
+        guard phase == .investigating, independentInvestigation == true, !hasPendingAttempt,
+              let authorization = autonomy, authorization.target == target,
+              let context = repairContext, context.revision == revision, context.workID == activeWorkID else {
+            throw AgentStateError.missingEvidence
+        }
+        return context
+    }
+
+    mutating func saveIndependentCandidate(target: AgentFindingTarget, revision: String,
+                                          diagnostic: AgentFailureDiagnostic, sourceLine: String) throws {
+        let context = try independentDiagnosticContext(target: target, revision: revision)
+        guard context.diagnostics?.contains(diagnostic) == true, autonomy?.allows(diagnostic.path) == true,
+              diagnostic.category == "compiler error",
+              !sourceLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AgentStateError.missingEvidence
+        }
+        let refs = context.evidenceReferences.sorted()
+        let details = AgentFindingDetails(
+            target: target, symptom: "Compiler reported an error on the selected revision",
+            expected: "The required check compiles the changed source", actual: "The required check failed",
+            explanation: "The compiler location matches the file and line in the pinned source. The root cause is still a hypothesis.",
+            reproduction: "Re-run the configured required check on this revision",
+            opposingEvidence: [], directEvidence: [], impact: diagnostic.path,
+            repairOptions: ["Propose a focused change at the reported location"],
+            unresolved: ["No independent reproduction of the root cause"])
+        let finding = AgentFinding(id: UUID(), revision: revision, path: diagnostic.path,
+                                   firstLine: diagnostic.line, lastLine: diagnostic.line, excerpt: sourceLine,
+                                   evidence: refs, confidence: .high, details: details)
+        try recordFinding(finding)
+        try transition(to: .repairApproval)
     }
 
     mutating func approveRepair(_ approval: AgentRepairApproval, finding: AgentFinding, currentRevision: String,
@@ -697,6 +759,10 @@ struct AgentTaskState: Codable {
             throw AgentStateError.staleApproval
         }
         guard findings.contains(finding) else { throw AgentStateError.staleApproval }
+        if independentInvestigation == true {
+            guard autonomy?.target == currentTarget, autonomy?.allows(finding.path) == true,
+                  repairContext?.workID == activeWorkID, activeWorkID != nil else { throw AgentStateError.staleApproval }
+        }
         approvedRepair = approval
         approvedRepairTarget = currentTarget
         evidence.removeAll()
@@ -822,7 +888,10 @@ struct AgentTaskState: Codable {
         do {
             let required = [details.target.repository, details.target.branch, details.symptom, details.expected,
                             details.actual, details.explanation, details.reproduction, details.impact]
-            let references = Set(history.filter { $0.revision == finding.revision }.flatMap(\.evidence))
+            var references = Set(history.filter { $0.revision == finding.revision }.flatMap(\.evidence))
+            if let repairContext, repairContext.revision == finding.revision {
+                references.formUnion(repairContext.evidenceReferences)
+            }
             guard required.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
                   Set(finding.evidence + details.directEvidence + details.opposingEvidence).isSubset(of: references),
                   finding.confidence != .confirmed || !details.directEvidence.isEmpty else {

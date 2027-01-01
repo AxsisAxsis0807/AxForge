@@ -192,12 +192,12 @@ actor AgentCoordinator {
     }
 
     func inspectAutonomousTask(taskID: UUID, revision: String, target: AgentFindingTarget) async throws
-        -> (step: AgentAutonomousStep, workID: UUID?, requirements: Set<String>, evidenceReady: Bool) {
+        -> (step: AgentAutonomousStep, workID: UUID?, requirements: Set<String>, evidenceReady: Bool, independent: Bool) {
         let state = try await store.load(taskID)
         let requirements = state.workPlan?.units.first { $0.id == state.activeWorkID }?.requirements ?? []
         let evidenceReady = !requirements.isEmpty && state.evidenceRevision == revision &&
             requirements.isSubset(of: Set(state.evidence.keys))
-        return (try state.nextAutonomousStep(revision: revision, target: target), state.activeWorkID, requirements, evidenceReady)
+        return (try state.nextAutonomousStep(revision: revision, target: target), state.activeWorkID, requirements, evidenceReady, state.independentInvestigation == true)
     }
 
     func autonomousPlannerCandidate(taskID: UUID, attemptID: UUID) async throws -> AgentWorkPlan {
@@ -328,7 +328,11 @@ actor AgentCoordinator {
         guard state.phase == .implementing, let workID = state.activeWorkID,
               let coder = state.latestCoder(workID: workID, revision: expectedHEAD),
               let edits = coder.proposal?.edits else { throw AgentStateError.missingEvidence }
-        if let context = state.repairContext, context.workID == workID, context.revision == expectedHEAD {
+        if state.independentInvestigation == true {
+            guard let approval = state.approvedRepair, approval.revision == expectedHEAD,
+                  let finding = state.findings.first(where: { $0.id == approval.findingID }),
+                  edits.allSatisfy({ $0.path == finding.path }) else { throw AgentStateError.staleApproval }
+        } else if let context = state.repairContext, context.workID == workID, context.revision == expectedHEAD {
             guard let plan = state.repairPlan(for: context), Set(edits.map(\.path)).isSubset(of: Set(plan.paths)) else {
                 throw AgentStateError.staleApproval
             }
@@ -377,7 +381,7 @@ actor AgentCoordinator {
             throw AgentStateError.invalidTransition
         }
         let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
-        let authorization = try state.validateAutonomousTarget(target)
+        let authorization = try state.validateExecutionTarget(target, revision: revision)
         guard unit.requirements.isSubset(of: authorization.requirements), let instruction = state.instruction else {
             throw AgentStateError.staleApproval
         }
@@ -388,7 +392,13 @@ actor AgentCoordinator {
         if role != .coder { return ([], required, state.repairContext, diagnosis, plan) }
         // Caller-selected paths are restricted by both the original instruction and initial authorization.
         let declared = Set(required.flatMap(\.paths))
-        let selected = paths.filter { declared.contains($0) && (plan?.paths.contains($0) ?? true) }
+        let approvedPath = state.approvedRepair.flatMap { approval in
+            state.findings.first(where: { $0.id == approval.findingID })?.path
+        }
+        let selected = paths.filter {
+            declared.contains($0) &&
+                (state.independentInvestigation == true ? $0 == approvedPath : (plan?.paths.contains($0) ?? true))
+        }
         guard !selected.isEmpty, selected.allSatisfy(authorization.allows) else {
             throw AgentStateError.staleApproval
         }
@@ -572,6 +582,24 @@ actor AgentCoordinator {
         }
     }
 
+    func saveIndependentCandidate(taskID: UUID, writer: AgentGitWriter) async throws {
+        let state = try await store.load(taskID)
+        let revision = try await writer.currentHEAD()
+        let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
+        let context = try state.independentDiagnosticContext(target: target, revision: revision)
+        guard let diagnostic = context.diagnostics?.first(where: {
+            $0.category == "compiler error" && state.autonomy?.allows($0.path) == true
+        }), let file = try await writer.coderSources(paths: [diagnostic.path], expectedHEAD: revision).first,
+              let text = file.text else { throw AgentStateError.missingEvidence }
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        guard (1...lines.count).contains(diagnostic.line) else { throw AgentStateError.missingEvidence }
+        let line = lines[diagnostic.line - 1]
+        try Task.checkCancellation()
+        try await store.update(taskID) { state in
+            try state.saveIndependentCandidate(target: target, revision: revision, diagnostic: diagnostic, sourceLine: line)
+        }
+    }
+
     func approveRepair(taskID: UUID, finding: AgentFinding, approval: AgentRepairApproval,
                        writer: AgentGitWriter) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
@@ -640,7 +668,9 @@ actor AgentCoordinator {
             if state.workPlan != nil, operation == .writeBranch || operation == .proposePatch,
                state.activeWorkID == nil { throw AgentCoordinatorError.denied }
             if let plan {
-                if let specificationApprovalID {
+                if state.independentInvestigation == true {
+                    try state.validateIndependentWrite(plan)
+                } else if let specificationApprovalID {
                     try state.consumeSpecificationApproval(specificationApprovalID, patch: plan)
                 } else if let automaticImpact {
                     guard let expectedReviewID, state.currentPatchReview(revision: plan.expectedHEAD)?.patch.id == expectedReviewID else {

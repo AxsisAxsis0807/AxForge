@@ -92,8 +92,14 @@ extension AgentCoordinator {
                 let patch = try await autonomousPatchCandidate(taskID: taskID, patchID: patchID)
                 let impact = policy.assessPatch(patch)
                 guard impact == .withinApprovedRequirements else { return .requiresUserDecision }
-                try await writeAutonomously(taskID: taskID, writer: writer, expectedPatchID: patchID,
-                                            problem: workID.uuidString, attempt: .repair, impact: impact)
+                if state.independent {
+                    guard let changes = patch.diff else { throw AgentStateError.missingEvidence }
+                    try await write(taskID: taskID, writer: writer, expectedHEAD: revision, changes: changes,
+                                    problem: workID.uuidString, attempt: .repair)
+                } else {
+                    try await writeAutonomously(taskID: taskID, writer: writer, expectedPatchID: patchID,
+                                                problem: workID.uuidString, attempt: .repair, impact: impact)
+                }
             case .verify(let operationID):
                 component = .actions
                 if !state.evidenceReady {
@@ -116,6 +122,7 @@ extension AgentCoordinator {
                         throw AgentStateError.missingEvidence
                     }
                     if run.conclusion != "success" {
+                        if state.independent { return .actionsFailed }
                         if policy.retryStartupFailures, run.conclusion == "startup_failure" {
                             do {
                                 try await retryActions(taskID: taskID, observationID: observation.id, actions: actions)
