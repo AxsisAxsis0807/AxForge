@@ -1,0 +1,21 @@
+name: Native agent core checks
+on:
+  push:
+    branches: [native/phase1]
+    paths:
+      - 'native/App/Agent*.swift'
+      - 'native/tools/AgentCoreCheck.swift'
+      - '.github/workflows/native-agent-core.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run isolated core
+        run: |
+          swiftc native/App/AgentTaskState.swift native/App/AgentTaskStore.swift native/App/AgentPermission.swift native/tools/AgentCoreCheck.swift -o "$RUNNER_TEMP/agent-core-check"
+          "$RUNNER_TEMP/agent-core-check"
