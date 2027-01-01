@@ -8,7 +8,7 @@ on:
       - '.github/workflows/native-build.yml'
   workflow_dispatch:
 concurrency:
-  group: native-ipa-${{ github.ref }}
+  group: native-ipa-ios26-${{ github.ref }}
   cancel-in-progress: false
 permissions:
   contents: read
@@ -18,11 +18,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Select Xcode with the continued processing SDK
-        run: |
-          xcode=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort | tail -1)
-          test -n "$xcode"
-          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
       - name: Verify atomic checkpoint round trip and durable stop
         run: |
           swiftc -framework JavaScriptCore native/App/NativeTokenizer.swift native/App/InferenceCheckpoint.swift native/tools/checkpoint-host/main.swift -o "$RUNNER_TEMP/checkpoint-check"
@@ -72,6 +67,11 @@ jobs:
         with:
           path: native/Vendor
           key: ${{ steps.ort-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Select Xcode with the continued processing SDK
+        run: |
+          xcode=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort | tail -1)
+          test -n "$xcode"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
       - name: Generate project
         run: |
           brew install xcodegen
