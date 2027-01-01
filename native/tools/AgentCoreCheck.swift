@@ -314,6 +314,22 @@ import Foundation
         let verified = try await store.load(verifyingID)
         require(verified.attempts[.audit] == 2 && verified.history.count == 2)
         require(verified.evidence["R4"] == "actions/run/3/attempt/2/job/4/step/1")
+        // The existing Git fixture is confirmed in the store. Discover the push Run only once.
+        try await store.update(concurrentID) { state in try state.transition(to: .verifying) }
+        let transport = AgentActionsObservationFixture(revision: staleRevision)
+        let monitor = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [8]) { path, query in
+            try await transport.get(path, query: query)
+        }
+        let waiting = try await coordinator.refreshActions(taskID: concurrentID, operationID: operation.id,
+                                                           workflow: 8, actions: monitor)
+        require(waiting.run?.id == 47 && waiting.run?.status == "queued")
+        let reopened = AgentCoordinator(store: otherStore)
+        let refreshed = try await reopened.refreshActions(taskID: concurrentID, operationID: operation.id,
+                                                            workflow: 8, actions: monitor)
+        let discoveries = await transport.discoveries
+        require(refreshed.id == waiting.id && refreshed.run?.status == "completed" && discoveries == 1)
+        let monitoringReport = try await otherStore.report(concurrentID)
+        require(monitoringReport.actionsObservations?.first?.artifacts?.first?.id == 6)
         print("Agent core checks passed")
     }
 }
@@ -352,5 +368,35 @@ private actor AgentGitTestRemote: AgentGitWritingRemote {
         guard let applied else { return [] }
         return [AgentGitRemoteCommit(oid: updated, message: applied.marker,
                                      parents: [initial], changedFiles: applied.changes.count)]
+    }
+}
+
+private actor AgentActionsObservationFixture {
+    let revision: String
+    private(set) var discoveries = 0
+
+    init(revision: String) { self.revision = revision }
+
+    func get(_ path: [String], query: [URLQueryItem]) throws -> Data {
+        switch path.last {
+        case "runs":
+            discoveries += 1
+            precondition(query.contains { $0.name == "head_sha" && $0.value == revision })
+            return Data("""
+                {"total_count":1,"workflow_runs":[{"id":47,"workflow_id":8,"head_sha":"\(revision)",
+                "head_branch":"native/phase1","event":"push","status":"queued","run_attempt":1}]}
+                """.utf8)
+        case "47":
+            return Data("""
+                {"id":47,"workflow_id":8,"head_sha":"\(revision)","head_branch":"native/phase1",
+                "event":"push","status":"completed","conclusion":"success","run_attempt":1}
+                """.utf8)
+        case "jobs":
+            return Data(#"{"total_count":0,"jobs":[]}"#.utf8)
+        case "artifacts":
+            return Data(#"{"total_count":1,"artifacts":[{"id":6,"name":"output","size_in_bytes":8,"expired":false}]}"#.utf8)
+        default:
+            fatalError("Unexpected Actions endpoint")
+        }
     }
 }

@@ -227,3 +227,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 
 - 対象 SHA の成功 Run から、ホストが各必須要件に対応付けたジョブとステップの成功を検証する。Run・試行・ジョブ・ステップの参照を保存し、不足・重複・未成功の検査を拒否する。旧コミットの Run は採用しない。
 - 限定範囲の実装。実運用では要件とチェックの対応表、push の Run 監視、既知の一時障害の再試行、完了間際の実API試験を接続する。Phase D〜I の進捗は未完了。次にこの変更の Core と IPA を確認する。
+
+### Phase C push Run の永続監視
+
+- 基準は `003fbed3ff9418d0527fc9afee3c09942fb20cf8`。[Agent Core 53091437749](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53091437749) と [署名なし IPA 53091437758](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53091437758/artifacts/18382871118) は成功。
+- 確定したGit操作と許可済みワークフローを対象に監視IDを確保する。対象SHAのpush Runを一意に特定した後は同じRun IDを使用し、進捗・試行番号・Job・Step・成果物の情報を保存する。複数候補は自動選択しない。停止・一時停止はローカル監視をキャンセルし、リモート実行は継続する。模擬APIで、別Store・Coordinatorからの再開時にも発見を繰り返さないことを確認する。
+- ワークフローが存在しない場合のdispatch、応答消失時のdispatch照合、一時障害の分類と永続再試行、ブラウザ検証の構造化、実API試験は残る。Phase C〜I と監査は未完了、iPhone 16e 実機は未検証。配布は No-Go。

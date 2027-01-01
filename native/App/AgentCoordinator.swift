@@ -12,6 +12,7 @@ actor AgentCoordinator {
     private var controlInProgress = false
     private var interruptionRequested = false
     private var operationTask: Task<AgentHistoryEntry, Error>?
+    private var observationTask: Task<AgentActionsObservation, Error>?
 
     init(store: AgentTaskStore) { self.store = store }
 
@@ -38,6 +39,7 @@ actor AgentCoordinator {
             guard controlledTask == taskID, control != .resume else { throw AgentCoordinatorError.busy }
             interruptionRequested = true
             operationTask?.cancel()
+            observationTask?.cancel()
         }
         controlInProgress = true
         defer { controlInProgress = false }
@@ -64,6 +66,43 @@ actor AgentCoordinator {
 
     func complete(taskID: UUID, writer: AgentGitWriter) async throws {
         try await complete(taskID: taskID) { try await writer.currentHEAD() }
+    }
+
+    // One refresh. The host can repeat while the task is active without dispatching another Run.
+    func refreshActions(taskID: UUID, operationID: UUID, workflow: Int,
+                        actions: AgentActionsReader) async throws -> AgentActionsObservation {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        controlledTask = taskID
+        defer {
+            observationTask = nil
+            controlledTask = nil
+            interruptionRequested = false
+            busy = false
+        }
+        let checkpoint = try await store.update(taskID) { state in
+            try state.observeActions(operationID: operationID, workflow: workflow)
+        }
+        try Task.checkCancellation()
+        guard !interruptionRequested else { throw CancellationError() }
+        let work = Task {
+            try Task.checkCancellation()
+            let observation = try await actions.observe(checkpoint)
+            try await store.update(taskID) { state in try state.saveActions(observation) }
+            try Task.checkCancellation()
+            if observation.run?.status == "completed" {
+                let final = try await actions.collect(observation)
+                try await store.update(taskID) { state in try state.saveActions(final) }
+                return final
+            }
+            return observation
+        }
+        observationTask = work
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 
     func verifyActions(taskID: UUID, actions: AgentActionsReader, runID: Int, workflow: Int,

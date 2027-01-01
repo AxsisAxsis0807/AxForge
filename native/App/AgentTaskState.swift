@@ -31,6 +31,7 @@ struct AgentTaskState: Codable {
     private(set) var evidenceRevision: String?
     private var repairs: [AgentRepairIdentity]?
     private(set) var gitOperations: [AgentGitOperation]?
+    private(set) var actionsObservations: [AgentActionsObservation]?
     private(set) var stopReason: String?
     private(set) var resumePhase: AgentPhase?
 
@@ -180,6 +181,46 @@ struct AgentTaskState: Codable {
         }
         try records[index].confirm(commit: commit)
         gitOperations = records
+    }
+
+    mutating func observeActions(operationID: UUID, workflow: Int) throws -> AgentActionsObservation {
+        guard phase == .verifying || phase == .reviewing, workflow > 0,
+              let git = gitOperations?.first(where: { $0.id == operationID }),
+              let revision = git.commit else { throw AgentStateError.invalidTransition }
+        var observations = actionsObservations ?? []
+        if let previous = observations.first(where: {
+            $0.workflow == workflow && $0.revision == revision &&
+            $0.repository == git.repository && $0.branch == git.branch
+        }) { return previous }
+        let observation = AgentActionsObservation(id: UUID(), taskID: id, gitOperationID: operationID,
+                                                  repository: git.repository, branch: git.branch,
+                                                  revision: revision, workflow: workflow)
+        observations.append(observation)
+        actionsObservations = observations
+        return observation
+    }
+
+    mutating func saveActions(_ observation: AgentActionsObservation) throws {
+        guard var observations = actionsObservations,
+              let index = observations.firstIndex(where: { $0.id == observation.id }),
+              observation.taskID == id else { throw AgentStateError.invalidTransition }
+        let previous = observations[index]
+        guard previous.gitOperationID == observation.gitOperationID,
+              previous.repository == observation.repository, previous.branch == observation.branch,
+              previous.revision == observation.revision, previous.workflow == observation.workflow,
+              previous.run == nil || previous.run?.id == observation.run?.id,
+              (previous.run?.run_attempt ?? 0) <= (observation.run?.run_attempt ?? 0) else {
+            throw AgentStateError.invalidTransition
+        }
+        if previous.run?.run_attempt == observation.run?.run_attempt, previous.run?.status == "completed",
+           observation.run?.status != "completed" { throw AgentStateError.invalidTransition }
+        var merged = observation
+        if previous.run?.run_attempt == observation.run?.run_attempt {
+            merged.jobs = observation.jobs ?? previous.jobs
+            merged.artifacts = observation.artifacts ?? previous.artifacts
+        }
+        observations[index] = merged
+        actionsObservations = observations
     }
 
     mutating func recordFinding(_ finding: AgentFinding) throws {

@@ -5,7 +5,7 @@ enum AgentActionsError: Error {
 }
 
 actor AgentActionsReader {
-    struct Run: Decodable, Sendable {
+    struct Run: Codable, Sendable {
         let id: Int
         let workflow_id: Int
         let head_sha: String
@@ -14,16 +14,18 @@ actor AgentActionsReader {
         let status: String
         let conclusion: String?
         let run_attempt: Int
+        let run_started_at: String?
+        let updated_at: String?
     }
 
-    struct Step: Decodable, Sendable {
+    struct Step: Codable, Sendable {
         let name: String
         let number: Int
         let status: String
         let conclusion: String?
     }
 
-    struct Job: Decodable, Sendable {
+    struct Job: Codable, Sendable {
         let id: Int
         let run_id: Int
         let name: String
@@ -33,7 +35,7 @@ actor AgentActionsReader {
         let steps: [Step]?
     }
 
-    struct Artifact: Decodable, Sendable {
+    struct Artifact: Codable, Sendable {
         let id: Int
         let name: String
         let size_in_bytes: Int
@@ -48,23 +50,66 @@ actor AgentActionsReader {
     private let get: Get
     private let log: (@Sendable (Int) async throws -> String)?
     private let branch: String
+    private let repository: String
     private let allowedWorkflows: Set<Int>
 
     init(scope: AgentGitScope, allowedWorkflows: Set<Int>, token: String) throws {
         let reader = try AgentGitReader(repository: scope.repository, token: token)
-        self.init(branch: scope.branch, allowedWorkflows: allowedWorkflows, log: { id in
+        self.init(repository: scope.repository, branch: scope.branch, allowedWorkflows: allowedWorkflows, log: { id in
             try await reader.jobLog(id: id)
         }) { path, query in
             try await reader.get(path, query: query)
         }
     }
 
-    init(branch: String, allowedWorkflows: Set<Int>, log: (@Sendable (Int) async throws -> String)? = nil,
+    init(repository: String = "owner/repository", branch: String, allowedWorkflows: Set<Int>, log: (@Sendable (Int) async throws -> String)? = nil,
          get: @escaping Get) {
         self.get = get
         self.log = log
         self.branch = branch
+        self.repository = repository
         self.allowedWorkflows = allowedWorkflows
+    }
+
+    func observe(_ observation: AgentActionsObservation) async throws -> AgentActionsObservation {
+        guard observation.repository == repository, observation.branch == branch else {
+            throw AgentActionsError.denied
+        }
+        var updated = observation
+        let selected: Run
+        if let id = observation.run?.id {
+            selected = try await run(id: id, workflow: observation.workflow, revision: observation.revision)
+        } else {
+            let candidates = try await runs(workflow: observation.workflow, revision: observation.revision)
+                .filter { $0.event == "push" }
+            guard !candidates.isEmpty else { return updated }
+            guard candidates.count == 1, let first = candidates.first else {
+                throw AgentActionsError.mismatchedRun
+            }
+            selected = first
+        }
+        updated.run = selected
+        if selected.run_attempt != observation.run?.run_attempt {
+            updated.jobs = nil
+            updated.artifacts = nil
+        }
+        return updated
+    }
+
+    func collect(_ observation: AgentActionsObservation) async throws -> AgentActionsObservation {
+        guard observation.repository == repository, observation.branch == branch,
+              let selected = observation.run, selected.status == "completed" else {
+            throw AgentActionsError.denied
+        }
+        var updated = observation
+        updated.jobs = try await jobs(for: selected, revision: observation.revision)
+        updated.artifacts = try await artifacts(runID: selected.id, workflow: observation.workflow,
+                                                revision: observation.revision)
+        let final = try await run(id: selected.id, workflow: observation.workflow, revision: observation.revision)
+        guard final.run_attempt == selected.run_attempt, final.status == "completed" else {
+            throw AgentActionsError.mismatchedRun
+        }
+        return updated
     }
 
     func runs(workflow: Int, revision: String) async throws -> [Run] {
@@ -154,9 +199,23 @@ actor AgentActionsReader {
     }
 
     private func validate(_ result: Run, workflow: Int, revision: String) throws -> Run {
-        guard result.workflow_id == workflow, result.head_sha == revision, result.head_branch == branch else {
+        guard result.id > 0, result.run_attempt > 0, result.workflow_id == workflow,
+              result.head_sha == revision, result.head_branch == branch else {
             throw AgentActionsError.mismatchedRun
         }
         return result
     }
+}
+
+struct AgentActionsObservation: Codable, Sendable {
+    let id: UUID
+    let taskID: UUID
+    let gitOperationID: UUID
+    let repository: String
+    let branch: String
+    let revision: String
+    let workflow: Int
+    var run: AgentActionsReader.Run?
+    var jobs: [AgentActionsReader.Job]?
+    var artifacts: [AgentActionsReader.Artifact]?
 }
