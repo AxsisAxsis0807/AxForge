@@ -88,11 +88,11 @@ struct InferenceDiagnosticSection: View {
             if scenePhase == .active { await recover() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            stopForResourcePressure()
+            stopForResourcePressure(reason: "memory warning")
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
             if ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
-                stopForResourcePressure()
+                stopForResourcePressure(reason: "thermal warning")
             } else if scenePhase == .active {
                 Task { await recover() }
             }
@@ -249,11 +249,12 @@ struct InferenceDiagnosticSection: View {
         }
     }
 
-    private func stopForResourcePressure() {
+    private func stopForResourcePressure(reason: String) {
+        AxForgeLifecycle.log("Resource pressure: \(reason); scene=\(scenePhase); thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
         Task {
             if await NativeInference.shared.handleResourcePressure() {
                 ready = false
-                result = "Sessions released after a memory or thermal warning. Any stopped output is incomplete."
+                result = "Sessions released after \(reason). Any stopped output is incomplete."
                 metrics = (try? await NativeInference.shared.measurements()) ?? []
             }
         }
