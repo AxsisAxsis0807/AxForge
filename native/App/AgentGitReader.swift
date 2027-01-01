@@ -1,0 +1,66 @@
+import Foundation
+
+enum AgentGitReadError: Error {
+    case invalidInput, invalidResponse, httpStatus(Int), oversized
+}
+
+final class AgentGitReader: NSObject, URLSessionTaskDelegate {
+    private let token: String
+    private let repository: String
+
+    init(repository: String, token: String) throws {
+        let parts = repository.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) } }), !token.isEmpty else {
+            throw AgentGitReadError.invalidInput
+        }
+        self.repository = repository
+        self.token = token
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    private func get(_ segments: [String], query: [URLQueryItem] = []) async throws -> Data {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        guard segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { throw AgentGitReadError.invalidInput }
+        var url = URLComponents()
+        url.scheme = "https"
+        url.host = "api.github.com"
+        url.percentEncodedPath = "/repos/" + repository + "/" + segments.map { $0.addingPercentEncoding(withAllowedCharacters: allowed)! }.joined(separator: "/")
+        url.queryItems = query.isEmpty ? nil : query
+        guard let endpoint = url.url else { throw AgentGitReadError.invalidInput }
+        var request = URLRequest(url: endpoint)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw AgentGitReadError.invalidResponse }
+        guard http.statusCode == 200 else { throw AgentGitReadError.httpStatus(http.statusCode) }
+        guard data.count <= 2_000_000 else { throw AgentGitReadError.oversized }
+        return data
+    }
+
+    struct Commit: Decodable { let sha: String }
+    struct File: Decodable { let sha: String; let content: String; let encoding: String }
+
+    func head(branch: String) async throws -> String {
+        let result = try JSONDecoder().decode(Commit.self, from: await get(["commits", branch]))
+        return result.sha
+    }
+
+    func read(path: String, revision: String) async throws -> Data {
+        guard revision.utf8.count == 40, revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw AgentGitReadError.invalidInput }
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        let result = try JSONDecoder().decode(File.self, from: await get(["contents"] + segments, query: [URLQueryItem(name: "ref", value: revision)]))
+        guard result.encoding == "base64", let data = Data(base64Encoded: result.content.replacingOccurrences(of: "\n", with: "")) else { throw AgentGitReadError.invalidResponse }
+        return data
+    }
+}
