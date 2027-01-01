@@ -152,3 +152,19 @@ struct AgentRoleKnowledgeContext: Codable, Sendable {
             .contains { lower.contains($0) }
     }
 }
+
+enum AgentTokenBudget {
+    static func select(preferred: [Int64], contextLimit: Int, maximumNewTokens: Int,
+                       fallback: () throws -> [Int64]?) throws -> [Int64] {
+        guard maximumNewTokens > 0, maximumNewTokens <= contextLimit else {
+            throw AgentKnowledgeError.budgetExceeded
+        }
+        // Same context bound as the fixed inference worker.
+        let capacity = contextLimit - maximumNewTokens + 1
+        if !preferred.isEmpty, preferred.count <= capacity { return preferred }
+        guard let requiredOnly = try fallback(), !requiredOnly.isEmpty, requiredOnly.count <= capacity else {
+            throw AgentKnowledgeError.budgetExceeded
+        }
+        return requiredOnly
+    }
+}

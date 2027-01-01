@@ -27,7 +27,7 @@ enum AgentNativeRoleRunner {
         let evidenceReferences: [String]
         let allowedActions: [AgentOperation]
         let document: String
-        let knowledge: AgentRoleKnowledgeContext
+        var knowledge: AgentRoleKnowledgeContext
     }
 
     static func run(_ request: AgentNativeRoleRequest, knowledge: AgentRoleKnowledgeContext) async throws -> AgentBoundRoleResponse {
@@ -38,22 +38,31 @@ enum AgentNativeRoleRunner {
             throw AgentRolePromptError.invalidResponse
         }
         let operations: [AgentOperation] = [.read, .localReadOnlyTest, .proposePatch, .writeBranch, .triggerCI]
-        let input = Input(role: request.role.rawValue, phase: request.phase.rawValue, taskID: request.taskID, workID: request.workID,
+        var input = Input(role: request.role.rawValue, phase: request.phase.rawValue, taskID: request.taskID, workID: request.workID,
                           revision: request.revision, requirementIDs: request.requirements.sorted(),
                           evidenceReferences: request.evidence.sorted(),
                           allowedActions: operations.filter {
                               AgentPermission.allows($0, role: request.role, phase: request.phase)
                           }, document: request.document, knowledge: knowledge)
-        let payload = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
+        let system = ModelMessage(role: .system, content: AgentRolePrompt.boundInstruction(for: request.role))
+        func messages(_ input: Input) throws -> [ModelMessage] {
+            let payload = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
+            return [system, ModelMessage(role: .user, content: payload)]
+        }
         let id = UUID()
-        let generation = GenerationRequest(id: id, messages: [
-            ModelMessage(role: .system, content: AgentRolePrompt.boundInstruction(for: request.role)),
-            ModelMessage(role: .user, content: payload)
-        ], maxNewTokens: request.maximumNewTokens, contextLimit: request.contextLimit)
+        let generation = GenerationRequest(id: id, messages: try messages(input),
+                                           maxNewTokens: request.maximumNewTokens, contextLimit: request.contextLimit)
+        let fallback: [ModelMessage]?
+        if knowledge.optional.isEmpty {
+            fallback = nil
+        } else {
+            input.knowledge = AgentRoleKnowledgeContext(mandatory: knowledge.mandatory, optional: [])
+            fallback = try messages(input)
+        }
 
         try Task.checkCancellation()
         let inference = NativeInference.shared
-        let events = await inference.generate(generation, persistsCheckpoint: false)
+        let events = await inference.generate(generation, persistsCheckpoint: false, mandatoryOnlyMessages: fallback)
         var output = ""
         var outputBytes = 0
         do {

@@ -869,6 +869,19 @@ import Foundation
         let hints = try AgentRoleKnowledgeContext.optionalContext(index: isolated, query: "Add the file",
                                                                   project: scope.repository, role: .coder)
         require(hints.map(\.id) == ["public"])
+        let fitting = try AgentTokenBudget.select(preferred: [11, 12, 13], contextLimit: 4, maximumNewTokens: 2) {
+            fatalError("Fitting optional context was unnecessarily decoded again")
+        }
+        require(fitting == [11, 12, 13])
+        let shrunk = try AgentTokenBudget.select(preferred: [11, 12, 13, 14], contextLimit: 4, maximumNewTokens: 2) {
+            [11, 12]
+        }
+        require(shrunk == [11, 12])
+        rejects {
+            _ = try AgentTokenBudget.select(preferred: [11, 12, 13, 14], contextLimit: 4, maximumNewTokens: 2) {
+                [11, 12, 13, 14]
+            }
+        }
         print("Agent core checks passed")
     }
 }

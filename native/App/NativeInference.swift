@@ -70,7 +70,7 @@ actor NativeInference {
     }
 
     func generate(_ request: GenerationRequest, restoring saved: InferenceCheckpoint? = nil,
-                  persistsCheckpoint: Bool = true) -> AsyncThrowingStream<GenerationEvent, Error> {
+                  persistsCheckpoint: Bool = true, mandatoryOnlyMessages: [ModelMessage]? = nil) -> AsyncThrowingStream<GenerationEvent, Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: GenerationEvent.self)
         guard case .ready = status else {
             continuation.finish(throwing: InferenceFailure(detail: "Load the model and wait for it to be ready."))
@@ -78,6 +78,7 @@ actor NativeInference {
         }
         guard request.maxNewTokens > 0, request.maxNewTokens <= request.contextLimit,
               (1...262_144).contains(request.contextLimit), !request.messages.isEmpty,
+              mandatoryOnlyMessages == nil || (!persistsCheckpoint && saved == nil),
               saved == nil || (persistsCheckpoint && saved?.request.id == request.id) else {
             continuation.finish(throwing: InferenceFailure(detail: "The requested input or context limit is invalid."))
             return stream
@@ -100,7 +101,7 @@ actor NativeInference {
         status = .generating(request.id)
         let task = Task {
             let reason = await worker.generate(checkpoint, control: control, persistsCheckpoint: persistsCheckpoint,
-                                               continuation: continuation)
+                                               mandatoryOnlyMessages: mandatoryOnlyMessages, continuation: continuation)
             active = nil
             if case .releasing = status {} else { status = .ready }
             continuation.yield(.finished(reason))
@@ -250,13 +251,15 @@ private final class CPUExecutor: @unchecked Sendable {
     }
 
     func generate(_ checkpoint: InferenceCheckpoint, control: RunControl, persistsCheckpoint: Bool,
+                  mandatoryOnlyMessages: [ModelMessage]?,
                   continuation: AsyncThrowingStream<GenerationEvent, Error>.Continuation) async -> GenerationFinish {
         await withCheckedContinuation { completion in
             queue.async {
                 var record = checkpoint
                 let outcome: GenerationFinish
                 do {
-                    outcome = try self.run(&record, control, continuation, persistsCheckpoint: persistsCheckpoint)
+                    outcome = try self.run(&record, control, continuation, persistsCheckpoint: persistsCheckpoint,
+                                           mandatoryOnlyMessages: mandatoryOnlyMessages)
                 } catch is CancellationError {
                     record.state = .paused
                     record.error = control.reason ?? "Generation was interrupted."
@@ -278,14 +281,21 @@ private final class CPUExecutor: @unchecked Sendable {
 
     private func run(_ record: inout InferenceCheckpoint, _ control: RunControl,
                      _ continuation: AsyncThrowingStream<GenerationEvent, Error>.Continuation,
-                     persistsCheckpoint: Bool) throws -> GenerationFinish {
+                     persistsCheckpoint: Bool, mandatoryOnlyMessages: [ModelMessage]?) throws -> GenerationFinish {
         let request = record.request
         guard let tokenizer else { throw InferenceFailure(detail: "Tokenizer is not loaded.") }
         let started = ProcessInfo.processInfo.systemUptime
         try control.check()
-        let formatted = try tokenizer.format(request.messages)
-        let input = try tokenizer.encode(formatted)
-        guard !input.isEmpty, input.count <= request.contextLimit - request.maxNewTokens + 1 else {
+        let preferred = try tokenizer.encode(tokenizer.format(request.messages))
+        let input: [Int64]
+        do {
+            input = try AgentTokenBudget.select(preferred: preferred, contextLimit: request.contextLimit,
+                                                maximumNewTokens: request.maxNewTokens) {
+                try control.check()
+                guard let mandatoryOnlyMessages else { return nil }
+                return try tokenizer.encode(tokenizer.format(mandatoryOnlyMessages))
+            }
+        } catch AgentKnowledgeError.budgetExceeded {
             throw InferenceFailure(detail: "Input and generation exceed the explicitly requested context limit.")
         }
         if request.includeInputIDs { continuation.yield(.inputIDs(input)) }
