@@ -95,9 +95,12 @@ struct AgentTaskState: Codable {
 
     mutating func recordFault(component: AgentTaskFault.Component, kind: AgentTaskFault.Kind) {
         let pendingGit = (gitOperations ?? []).filter { $0.commit == nil }.map(\.id)
-        let pendingCI = (actionsObservations ?? []).flatMap { $0.retries ?? [] }
-            .filter { $0.observedAttempt == nil }.map(\.id) +
-            (actionsObservations ?? []).filter { $0.run == nil }.compactMap { $0.dispatchIntent?.id }
+        let observations = actionsObservations ?? []
+        let pendingRetries = observations.flatMap { $0.retries ?? [] }
+            .filter { $0.observedAttempt == nil }.map(\.id)
+        let pendingDispatches = observations.filter { $0.run == nil }
+            .compactMap { $0.dispatchIntent?.id }
+        let pendingCI = pendingRetries + pendingDispatches
         let pendingRoles = (roleAttempts ?? []).filter { $0.result == .pending }.map(\.id)
         let recovery: AgentTaskFault.Recovery
         if !pendingGit.isEmpty || !pendingCI.isEmpty { recovery = .reconcileRemote }
