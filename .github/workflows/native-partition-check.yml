@@ -1,0 +1,30 @@
+name: Native partition graph check
+on:
+  push:
+    branches: [native/phase1]
+    paths:
+      - '.github/workflows/native-partition-check.yml'
+      - 'native/tools/reconstruct_partitions.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reconstruct:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch only pinned decoder graph
+        run: |
+          mkdir -p "$RUNNER_TEMP/model/onnx"
+          curl --fail --location --retry 2 --max-time 120 'https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/resolve/bb072268d0912bdc5cf4f41c8c6f53a03fd68624/onnx/decoder_model_merged_q4f16.onnx' -o "$RUNNER_TEMP/model/onnx/decoder_model_merged_q4f16.onnx"
+          test "$(wc -c < "$RUNNER_TEMP/model/onnx/decoder_model_merged_q4f16.onnx")" -eq 933554
+      - name: Reconstruct and verify all three graphs
+        run: |
+          python native/tools/reconstruct_partitions.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/partitions"
+          test "$(find "$RUNNER_TEMP/partitions" -name '*.onnx' | wc -l)" -eq 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-verified-partition-graphs
+          path: ${{ runner.temp }}/partitions/
+          if-no-files-found: error
