@@ -176,7 +176,8 @@ struct AgentTaskState: Codable {
         case .investigating:
             guard let repairContext, repairContext.revision == revision,
                   repairContext.workID == activeWorkID else { return .inactive }
-            return repairDiagnosis(for: repairContext) != nil ? .resumeAfterDiagnosis : .diagnose
+            guard repairDiagnosis(for: repairContext) != nil else { return .diagnose }
+            return repairPlan(for: repairContext) != nil ? .resumeAfterDiagnosis : .planRepair
         case .reviewing:
             if activeWorkID != nil {
                 return currentOperation != nil ? .finishWork : .waitingForReconciliation
@@ -243,6 +244,14 @@ struct AgentTaskState: Codable {
             $0.result == .proposed && $0.proposal?.evidenceReferences.contains(where: context.evidenceReferences.contains) == true &&
             $0.proposal?.findings.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) == true
         }?.proposal
+    }
+
+    func repairPlan(for context: AgentRepairContext) -> AgentRepairPlan? {
+        (roleAttempts ?? []).last {
+            $0.role == .planner && $0.workID == context.workID && $0.revision == context.revision &&
+            $0.result == .proposed &&
+            $0.proposal?.evidenceReferences.contains(where: context.evidenceReferences.contains) == true
+        }?.proposal?.repairPlan
     }
 
     mutating func resumeAfterRepairDiagnosis(revision: String, target: AgentFindingTarget) throws {
@@ -419,6 +428,12 @@ struct AgentTaskState: Codable {
               coderAttemptID == nil || coderAttemptID == coder.id else {
             throw AgentStateError.invalidTransition
         }
+        if let context = repairContext, context.workID == workID, context.revision == patch.expectedHEAD {
+            guard let repair = repairPlan(for: context),
+                  Set(patch.changes.map(\.path)).isSubset(of: Set(repair.paths)) else {
+                throw AgentStateError.staleApproval
+            }
+        }
         if let review = currentPatchReview(revision: patch.expectedHEAD), review.matches(patch) { return }
         patchReview = AgentPatchReview(workID: workID, coderAttemptID: coder.id, patch: patch)
     }
@@ -468,7 +483,7 @@ struct AgentTaskState: Codable {
               revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw AgentStateError.invalidTransition
         }
-        if role == .planner {
+        if role == .planner && expectedPhase == .planning {
             guard workID == id, workPlan == nil, requirementIDs == requirements, patchID == nil else {
                 throw AgentStateError.invalidTransition
             }
@@ -490,7 +505,13 @@ struct AgentTaskState: Codable {
         case .implementing: allowed = [.coder, .reviewer, .guardian]
         case .verifying: allowed = [.tester]
         case .reviewing: allowed = [.reviewer, .guardian]
-        case .investigating: allowed = [.debugger]
+        case .investigating:
+            if role == .planner {
+                guard independentInvestigation != true, let context = repairContext,
+                      repairDiagnosis(for: context) != nil, repairPlan(for: context) == nil,
+                      context.revision == revision else { throw AgentStateError.invalidTransition }
+            }
+            allowed = [.debugger, .planner]
         default: allowed = []
         }
         guard allowed.contains(role), let roleBudget else { throw AgentStateError.invalidTransition }
@@ -515,7 +536,7 @@ struct AgentTaskState: Codable {
         let previous = records[index]
         if let proposal {
             guard result == .proposed, proposal.workID == previous.workID,
-                  (previous.role == .planner ? phase == .planning && proposal.workID == id : activeWorkID == proposal.workID),
+                  (previous.role == .planner && phase == .planning ? proposal.workID == id : activeWorkID == proposal.workID),
                   proposal.taskID == id, proposal.role == previous.role, proposal.revision == previous.revision,
                   AgentPermission.allows(.read, role: previous.role, phase: phase) else {
                 throw AgentStateError.invalidTransition
@@ -533,9 +554,20 @@ struct AgentTaskState: Codable {
                       proposal.reviewAccepted != nil else { throw AgentStateError.staleApproval }
             }
             if previous.role == .planner {
-                guard let plan = proposal.workPlan else { throw AgentStateError.missingEvidence }
-                let known = Set(instruction?.requirements.map(\.id) ?? Array(requirements))
-                try plan.validate(required: requirements, known: known)
+                if phase == .planning {
+                    guard let plan = proposal.workPlan else { throw AgentStateError.missingEvidence }
+                    let known = Set(instruction?.requirements.map(\.id) ?? Array(requirements))
+                    try plan.validate(required: requirements, known: known)
+                } else {
+                    guard phase == .investigating, independentInvestigation != true,
+                          let context = repairContext, let plan = proposal.repairPlan, plan.isValid,
+                          let authorization = autonomy, let unit = workPlan?.units.first(where: { $0.id == context.workID }),
+                          Set(proposal.requirementIDs) == unit.requirements,
+                          proposal.evidenceReferences.contains(where: context.evidenceReferences.contains),
+                          plan.paths.allSatisfy(authorization.allows) else { throw AgentStateError.staleApproval }
+                    let declared = Set(instruction?.requirements.filter { unit.requirements.contains($0.id) }.flatMap(\.paths) ?? [])
+                    guard Set(plan.paths).isSubset(of: declared) else { throw AgentStateError.staleApproval }
+                }
             }
         } else if result == .proposed {
             throw AgentStateError.missingEvidence

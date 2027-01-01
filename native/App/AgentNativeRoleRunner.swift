@@ -19,6 +19,7 @@ struct AgentNativeRoleRequest: Sendable {
 enum AgentNativeRoleRunner {
     private struct Input: Encodable {
         let role: String
+        let phase: String
         let taskID: UUID
         let workID: UUID
         let revision: String
@@ -36,7 +37,7 @@ enum AgentNativeRoleRunner {
             throw AgentRolePromptError.invalidResponse
         }
         let operations: [AgentOperation] = [.read, .localReadOnlyTest, .proposePatch, .writeBranch, .triggerCI]
-        let input = Input(role: request.role.rawValue, taskID: request.taskID, workID: request.workID,
+        let input = Input(role: request.role.rawValue, phase: request.phase.rawValue, taskID: request.taskID, workID: request.workID,
                           revision: request.revision, requirementIDs: request.requirements.sorted(),
                           evidenceReferences: request.evidence.sorted(),
                           allowedActions: operations.filter {
@@ -118,6 +119,7 @@ extension AgentCoordinator {
         let sourceFiles: [AgentCoderSourceFile]
         let repair: AgentRepairContext?
         let diagnosis: AgentBoundRoleResponse?
+        let repairPlan: AgentRepairPlan?
     }
 
     private struct DebuggerInput: Encodable {
@@ -125,6 +127,27 @@ extension AgentCoordinator {
         let previousFailures: [AgentRepairContext]
         let requirements: [AgentInstruction.Requirement]
         let sourceFiles: [AgentCoderSourceFile]
+    }
+
+    private struct RepairPlannerInput: Encodable {
+        let failure: AgentRepairContext
+        let diagnosis: AgentBoundRoleResponse
+        let requirements: [AgentInstruction.Requirement]
+    }
+
+    func executeAutonomousRepairPlanner(taskID: UUID, writer: AgentGitWriter, revision: String,
+                                        contextLimit: Int, maximumNewTokens: Int, maximumOutputBytes: Int) async throws {
+        let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
+        let (context, diagnosis, requirements) = try await autonomousRepairPlannerInput(taskID: taskID, target: target,
+                                                                                         revision: revision)
+        let payload = try JSONEncoder().encode(RepairPlannerInput(failure: context, diagnosis: diagnosis,
+                                                                  requirements: requirements))
+        let request = AgentNativeRoleRequest(role: .planner, taskID: taskID, workID: context.workID,
+                                             revision: revision, phase: .investigating,
+                                             requirements: Set(requirements.map(\.id)), evidence: context.evidenceReferences,
+                                             document: String(decoding: payload, as: UTF8.self), contextLimit: contextLimit,
+                                             maximumNewTokens: maximumNewTokens, maximumOutputBytes: maximumOutputBytes)
+        _ = try await executeNativeRole(request)
     }
 
     func executeAutonomousDebugger(taskID: UUID, writer: AgentGitWriter, revision: String,
@@ -147,7 +170,8 @@ extension AgentCoordinator {
         let revision = try await writer.currentHEAD()
         let input = try await autonomousRoleInput(taskID: taskID, writer: writer, revision: revision, paths: sourcePaths)
         let payload = try JSONEncoder().encode(AuthorizedWorkInput(requirements: input.requirements,
-                                                                  sourceFiles: input.source, repair: input.repair, diagnosis: input.diagnosis))
+                                                                  sourceFiles: input.source, repair: input.repair, diagnosis: input.diagnosis,
+                                                                  repairPlan: input.plan))
         return try await executeNextImplementationRole(taskID: taskID, revision: revision,
                                                        source: String(decoding: payload, as: UTF8.self),
                                                        contextLimit: contextLimit, maximumNewTokens: maximumNewTokens,

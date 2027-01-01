@@ -94,7 +94,7 @@ struct AgentSpecificationApproval: Codable, Sendable {
 enum AgentAutonomousStep: Equatable, Sendable {
     case startPlanning, proposePlan, acceptPlan(UUID), startImplementation, claimWork
     case runRole(AgentRole), stageCoder, write(UUID), startVerification(UUID), verify(UUID)
-    case diagnose, resumeAfterDiagnosis, finishWork, nextWork, readyForFinalAudit
+    case diagnose, planRepair, resumeAfterDiagnosis, finishWork, nextWork, readyForFinalAudit
     case waitingForReconciliation, waitingForReview, inactive
 }
 
@@ -120,6 +120,20 @@ struct AgentRepairContext: Codable, Sendable {
 
     var evidenceReferences: Set<String> {
         Set(failures.map { "actions/run/\(runID)/attempt/\(runAttempt)/job/\($0.jobID)/step/\($0.step)" })
+    }
+}
+
+struct AgentRepairPlan: Codable, Sendable {
+    let hypothesis: String
+    let approach: String
+    let paths: [String]
+    let checks: [String]
+
+    var isValid: Bool {
+        let text = [hypothesis, approach] + checks
+        return !paths.isEmpty && paths.count == Set(paths).count && !checks.isEmpty &&
+            paths.allSatisfy(AgentGitScope.validPath) &&
+            text.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 }
 

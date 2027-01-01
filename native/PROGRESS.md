@@ -448,3 +448,11 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 基準 `d2ea192`。既存push Runを探してから、明示許可したdispatch専用ワークフローだけを候補にする。GitHub上のリポジトリ、対象ブランチ、期待HEAD、Workflow ID・パスと、既定・作業両ブランチの完全一致した定義を照合する。操作IDは送信前に同じCI観測へ保存し、ランタイムでもSHA一致までチェックアウト・検証を行わない。
 - 応答消失後は同じSHAとdisplay titleの操作IDに一致するRunだけを確定する。照合が未完了の状態では再送しない。通常のpush・リトライ機能を維持。対象定義例は `native/tools/guarded-dispatch.example.yml`。信頼する管理者が既定・作業ブランチへ設置し保護する必要があり、今回の作業は既定ブランチに書き込んでいない。
 - Coreでは応答消失、関係ないdispatch Runの拒否、再送の拒否、正しいRunの後日取得を模擬検証する。実際のセットアップ、GitHub上でのdispatch、ブランチ保護条件の実運用、端末は未検証。現時点で Phase C は実環境確認が残る。
+
+### Phase D Debugger から Planner への再計画
+
+- CI失敗を保存し、読み取り専用のDebuggerが対象SHAの既知の証跡を参照した後、同じ作業単位で Planner の修正計画を作る。原因候補、修正方法、対象パス、再検証項目を保持する。元の作業計画・要件・許可範囲を置き換えない。
+- Planner 提案は実際の失敗証跡と既存要件IDに結び付いていることを確認し、対象候補を初回許可と要件で宣言されたパスに制限する。別パスへの差分の差し替えもレビュー前に拒否。次のCoderに対象原文、原因候補、修正計画を引き継ぎ、既存の差分レビュー・SHA照合・再検証を維持する。
+- 模擬テストは Debugger → Planner → Coder の順、Plannerの範囲拡張拒否、同じ失敗証跡への紐付けを対象とする。実モデルの原因判定・修復品質、実GitHub、iPhone16eの連続運転と監査は保留。
+- 直前の障害分離実装 `ed4f6f3` の [IPA 53118596823](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53118596823) は成功。dispatch 初回 [Core 53122734011](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53122734011) は、未確定操作IDを連結する式の型推論でコンパイル失敗。配列処理を分けた `63a9a86` で再検証する。
+- 一時停止・停止中の詳細画面から、未確定dispatchを読み取りだけで再照合できるようにした。Runを確認してもユーザー停止を解除したり新しいdispatchを送ったりしない。

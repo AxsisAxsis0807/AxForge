@@ -37,7 +37,8 @@ enum AgentRolePrompt {
          role, taskID, workID, revision, summary, requirementIDs, evidenceReferences, findings, proposedActions, unresolved.
          Reviewer and Guardian must also return reviewAccepted as true or false.
          When Coder proposes proposePatch, include edits with path, beforeSHA256 (null for a new file), and replacement (full UTF-8 text; null to delete).
-         Planner must return workPlan with units, each containing id (a UUID), title, requirements (IDs), and dependencies (unit UUIDs).
+         Planner must return workPlan with units (id, title, requirements, dependencies) during initial planning.
+         In CI repair planning, return repairPlan with hypothesis, approach, paths, and checks; reference the supplied failure evidence.
          Copy the role, taskID, workID and revision exactly. Use only the supplied requirement IDs and evidence references.
          Propose only operations from the supplied list. Proposals never grant permissions. Use empty arrays where appropriate.
         """
@@ -72,6 +73,7 @@ struct AgentBoundRoleResponse: Codable, Sendable {
     var reviewAccepted: Bool? = nil
     var workPlan: AgentWorkPlan? = nil
     var edits: [AgentProposedEdit]? = nil
+    var repairPlan: AgentRepairPlan? = nil
 }
 
 struct AgentProposedEdit: Codable, Sendable {
@@ -112,7 +114,8 @@ extension AgentRolePrompt {
               requirements.isSubset(of: allowedRequirements),
               Set(result.evidenceReferences).isSubset(of: knownEvidence),
               (role == .reviewer || role == .guardian) == (result.reviewAccepted != nil),
-              (role == .planner) == (result.workPlan != nil),
+              (role == .planner && phase == .planning) == (result.workPlan != nil),
+              (role == .planner && phase == .investigating) == (result.repairPlan != nil),
               result.proposedActions.allSatisfy({ AgentPermission.allows($0, role: role, phase: phase) }) else {
             throw AgentRolePromptError.invalidResponse
         }

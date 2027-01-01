@@ -94,6 +94,10 @@ private struct AgentTaskReportView: View {
                     if supportsPause {
                         Button("一時停止") { perform(.pause) }
                     }
+                    if report.actionsObservations?.contains(where: { $0.dispatchIntent != nil && $0.run == nil }) == true {
+                        Button("起動結果をもう一度照合") { reconcileDispatch() }
+                            .disabled(runningAutonomy)
+                    }
                     if report.phase == .paused {
                         Button("再開可能な状態に戻す") { perform(.resume) }
                             .disabled(hasUnresolvedOperation)
@@ -233,6 +237,23 @@ private struct AgentTaskReportView: View {
             Button("タスクを停止", role: .destructive) { perform(.stop) }
         } message: {
             Text("送信済みのGitHub操作やActions Runは別途照合されます。")
+        }
+    }
+
+    @MainActor private func reconcileDispatch() {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        let id = report.taskID
+        Task {
+            defer { acting = false }
+            do {
+                let found = try await AgentApplicationAutonomy.shared.reconcileDispatch(taskID: id)
+                executionMessage = found ? "対象Runを確認しました。" : "対象Runはまだ確認できません。"
+                await refresh()
+            } catch {
+                actionError = "起動結果を確認できませんでした。接続と設定を確認してください。"
+            }
         }
     }
 

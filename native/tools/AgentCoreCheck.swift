@@ -547,7 +547,7 @@ import Foundation
         var repairLimits = limits
         repairLimits[.repair] = 2
         var newPlanTask = try AgentTaskState(requirements: ["A"], limits: repairLimits)
-        try newPlanTask.configureRoleBudget(6)
+        try newPlanTask.configureRoleBudget(8)
         let sourceRequirement = AgentInstruction.Requirement(id: "A", page: 1, firstLine: 1, lastLine: 1,
                                                               original: "Add the file", description: "Add the file",
                                                               mandatory: true, constraints: [], dependencies: [],
@@ -773,6 +773,28 @@ import Foundation
                                    summary: "Investigate input validation", requirementIDs: ["A"],
                                    evidenceReferences: [diagnosisRef], findings: ["Check input handling"],
                                    proposedActions: [.read], unresolved: ["Reproduce"])
+        }
+        let planningStep = try await afterRestart.inspectAutonomousTask(taskID: planTaskID, revision: staleRevision,
+                                                                        target: autonomousTarget).step
+        require(planningStep == .planRepair)
+        do {
+            _ = try await afterRestart.executeRole(taskID: planTaskID, workID: firstID, role: .planner,
+                                                  revision: staleRevision, phase: .investigating, requirements: ["A"]) {
+                AgentBoundRoleResponse(role: .planner, taskID: planTaskID, workID: firstID, revision: staleRevision,
+                                       summary: "Scope expansion", requirementIDs: ["A"], evidenceReferences: [diagnosisRef],
+                                       findings: [], proposedActions: [], unresolved: [],
+                                       repairPlan: AgentRepairPlan(hypothesis: "Input", approach: "Change build infrastructure",
+                                                                  paths: [".github/workflows/build.yml"], checks: ["Check"]))
+            }
+            fatalError("Accepted a repair plan outside the approved scope")
+        } catch AgentStateError.staleApproval {}
+        _ = try await afterRestart.executeRole(taskID: planTaskID, workID: firstID, role: .planner,
+                                               revision: staleRevision, phase: .investigating, requirements: ["A"]) {
+            AgentBoundRoleResponse(role: .planner, taskID: planTaskID, workID: firstID, revision: staleRevision,
+                                   summary: "Repair input validation", requirementIDs: ["A"], evidenceReferences: [diagnosisRef],
+                                   findings: [], proposedActions: [], unresolved: [],
+                                   repairPlan: AgentRepairPlan(hypothesis: "Input", approach: "Validate inputs at the boundary",
+                                                              paths: [change.path], checks: ["Check required workflow"]))
         }
         try await afterRestart.advanceAutonomousCheckpoint(taskID: planTaskID, step: .resumeAfterDiagnosis,
                                                             revision: staleRevision, target: autonomousTarget)

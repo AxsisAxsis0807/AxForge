@@ -5,6 +5,27 @@ actor AgentApplicationAutonomy {
 
     private var runningTask: UUID?
 
+    func reconcileDispatch(taskID: UUID) async throws -> Bool {
+        guard runningTask == nil else { throw AgentCoordinatorError.busy }
+        runningTask = taskID
+        defer { runningTask = nil }
+        let state = try await AgentTaskStore.application.load(taskID)
+        guard let authorization = state.autonomy, let settings = state.executionSettings,
+              let observation = state.actionsObservations?.first(where: { $0.dispatchIntent != nil && $0.run == nil }),
+              observation.workflow == settings.workflow,
+              let token = try await AgentGitCredentials().load(repository: authorization.target.repository) else {
+            throw AgentStateError.missingEvidence
+        }
+        let scope = AgentGitScope(repository: authorization.target.repository, branch: authorization.target.branch,
+                                  allowedDirectories: authorization.directories.sorted(),
+                                  allowedFiles: authorization.filePaths.sorted())
+        let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [settings.workflow], token: token)
+        try await AgentCoordinator.application.reconcileActionsDispatch(taskID: taskID, observationID: observation.id,
+                                                                        actions: actions)
+        let refreshed = try await AgentTaskStore.application.load(taskID)
+        return refreshed.actionsObservations?.first(where: { $0.id == observation.id })?.run != nil
+    }
+
     func run(taskID: UUID) async throws -> AgentAutonomousAdvance {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID
