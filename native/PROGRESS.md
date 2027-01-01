@@ -488,3 +488,15 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 保留。実モデルでの検索効果・文脈上限、任意知識の資格情報検知精度、知識管理UI、外部共有形式の相互運用、実機検証。
 - 模擬テストで、必須原文欠落時の拒否、破損した任意ストアの非上書き、必須要件を維持した継続、別プロジェクト・認証マーカーを含む項目の除外を確認する。
 - Phase E `c829d9e` の [Core 53126200647](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53126200647) は成功。模擬候補を保存し、承認前・古いHEADの操作を拒否し、明示承認後の差分を新しい確定コミットに反映して、同じSHAの成功Runと必須Stepから証跡を保存した。通常監査・最終監査の合格には進めない。
+
+### 検証と再開地点
+
+- 既存の引き継ぎUI `ce150e3` の [IPA 53123486157](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53123486157/artifacts/18395940442) は成功した。
+- Phase E実装 `c829d9ed93ddd5ca4de7d343d0dd61c9dba01f21` の [IPA 53126200662](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53126200662/artifacts/18396112409) は成功。候補→承認→差分レビュー→確定コミット→必須CIチェックはCoreの模擬経路まで。実際に端末での候補・承認画面操作や実GitHubでの書き込みは未検証。
+- Phase F実装 `d62ca1eac4f5a53262e4dce4eb4dffcfab8b9b6c` の [Core 53126557124](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53126557124) と [IPA 53126557137](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53126557137) は成功。
+- 次は Phase F の知識管理と実トークン予算での任意文脈の制御、Phase G の iOS 分割セッションと同一プロンプトでの比較。実環境dispatch、独立原因の再現、RAGの実モデルでの効果、実機、通常監査0/5、最終監査0/10は保留。配布は No-Go。
+
+### Phase F ローカル知識ライブラリ
+
+- タスク一覧から独立してローカル知識を閲覧し、検証状態・無効状態を確認できるようにした。明示操作でのJSONアーカイブ入出力と無効化を既存Storeに接続した。取り込みはサイズ制限を適用し、未検証扱いを維持する。障害メッセージを画面内に限定し、タスク・会話・モデルを変更しない。
+- UIの実機操作、複数種類のファイルプロバイダ、外部フォーマットとの相互運用、ローカルモデルでの検索効果測定は保留。Phase G以降の残項目と通常・最終監査は未完了。

@@ -6,6 +6,7 @@ struct AgentTaskBrowser: View {
     @State private var reports: [AgentStopReport] = []
     @State private var unreadable = 0
     @State private var loadFailed = false
+    @State private var showKnowledge = false
 
     private let store = AgentTaskStore.application
 
@@ -32,7 +33,11 @@ struct AgentTaskBrowser: View {
                 }
             }
             .navigationTitle("タスク")
-            .toolbar { Button("閉じる") { dismiss() } }
+            .toolbar {
+                Button("閉じる") { dismiss() }
+                Button("ローカル知識") { showKnowledge = true }
+            }
+            .sheet(isPresented: $showKnowledge) { AgentKnowledgeLibraryView() }
             .task { await reload() }
             .refreshable { await reload() }
         }
