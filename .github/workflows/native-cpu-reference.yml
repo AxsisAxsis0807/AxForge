@@ -2,7 +2,7 @@ name: Native fixed CPU reference
 on:
   push:
     branches: [native/phase1]
-    paths: ['.github/workflows/native-cpu-reference.yml']
+    paths: ['.github/workflows/native-cpu-reference.yml', 'native/tools/reference-partition.py']
   workflow_dispatch:
     inputs:
       full_reference:
@@ -58,7 +58,7 @@ jobs:
                       print(f"{path} {start}-{end}: HTTP {response.status}, range size verified")
           PYTHON
   fixed-reference:
-    if: github.event_name == 'workflow_dispatch' && inputs.full_reference
+    if: github.event_name == 'push' || inputs.full_reference
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -137,6 +137,10 @@ jobs:
           if len(result["steps"]) != 16:
               raise ValueError(f"Reference produced {len(result['steps'])} of 16 required tokens")
           PY
+      - name: Compare partition CPU inference
+        run: |
+          python -u native/tools/reference-partition.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json" --limit 16 > "$RUNNER_TEMP/reference/partition.json.txt"
+          cat "$RUNNER_TEMP/reference/partition.json.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: native-fixed-cpu-reference
