@@ -1,5 +1,6 @@
 """Compare sequential CPU partitions with the unchanged full CPU reference."""
 import argparse
+import os
 import json
 import runpy
 import tempfile
@@ -19,7 +20,7 @@ def run(directory, ids, limit, sequential=False):
     if recipe["digest"](source) != oracle["FILES"][oracle["DECODER"]][1]:
         raise ValueError("Source mismatch")
     provider = ["CPUExecutionProvider"]
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=directory / "onnx") as tmp:
         root = Path(tmp)
         for stage in plan["stages"]:
             (root / f"stage-{stage['stage']}.onnx").write_bytes(recipe["reconstruct"](source, stage))
@@ -28,7 +29,10 @@ def run(directory, ids, limit, sequential=False):
                     raise ValueError("Unexpected external path")
                 link = root / location
                 if not link.exists():
-                    link.symlink_to((directory / "onnx" / location).resolve(strict=True))
+                    source_weight = (directory / "onnx" / location).resolve(strict=True)
+                    os.link(source_weight, link)
+                    if not os.path.samefile(source_weight, link) or link.is_symlink():
+                        raise ValueError("External weight hardlink verification failed")
         embedding = ort.InferenceSession(str(directory / oracle["EMBED"]), providers=provider)
         paths = [root / f"stage-{s['stage']}.onnx" for s in plan["stages"]]
         sessions = [] if sequential else [ort.InferenceSession(str(p), providers=provider) for p in paths]
