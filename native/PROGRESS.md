@@ -536,3 +536,6 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 部分出力の破棄、キャンセル、64状態とlogitsの検査、既存チェックポイントの再生経路を共有する。逐次方式はロード直後・実行後・解放後のフットプリントとステージ所要時間を記録する。専用の一時領域は次回ロード時に回収し、回収失敗は分割ロードに閉じ込める。
 - 同一入力でのiOSの全テンソル数値差計測は実装残。次は固定CPU参照と同条件の比較診断。iPhone 16eでの逐次モードの実推論、速度、ピーク、停止・復旧、長時間運転は未検証。Phase H/Iは未完了。通常監査0/5、最終監査0/10、No-Go。
 - 逐次実装 `3fe50dd4820b71b757e393b87ad804981aa1a2d7` の [Native IPA 53147329814](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53147329814) で基本検証を開始した。回収テストには独立した仮ディレクトリを使用し、残留ハードリンクが消え、元の保存データがバイト一致することを検査する。
+- 回収テストを含む実装コミット `269f98f318f4ad63618940edb3b4886d34e7d091`。[Native IPA 53147443046](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53147443046) は記録時点で `pending`、先行ビルド [53147329814](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53147329814) は `queued`。
+- 固定レシピの静的照合で、3段すべての出力型はFLOAT16・FLOAT・INT32、最大rankは4でコピー処理の範囲内。65最終出力が揃い、10境界テンソルの解放時点がレシピの最終消費段と一致した。
+- 次回は上記Runの結論とIPAを確認し、`ORTBridge.m` のトークン確定直前で同一入力のlogits・64状態を採取できる比較診断を接続する。現時点の端末向け最新確認済みIPAは先行保持方式の `18404731273`。
