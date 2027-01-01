@@ -21,6 +21,9 @@ actor AgentCoordinator {
         busy = true
         defer { busy = false }
         try await store.update(taskID) { state in
+            guard state.gitOperations?.contains(where: { $0.commit == nil }) != true else {
+                throw AgentCoordinatorError.reconciliationRequired
+            }
             try state.recordOutcome(outcome)
         }
     }
@@ -59,9 +62,56 @@ actor AgentCoordinator {
         }
     }
 
+    func complete(taskID: UUID, writer: AgentGitWriter) async throws {
+        try await complete(taskID: taskID) { try await writer.currentHEAD() }
+    }
+
     func execute(taskID: UUID, role: AgentRole, operation: AgentOperation,
                  attempt: AgentAttempt, repair: AgentRepairIdentity? = nil,
                  perform: @escaping @Sendable () async throws -> AgentHistoryEntry) async throws {
+        guard operation != .writeBranch else { throw AgentCoordinatorError.denied }
+        try await run(taskID: taskID, role: role, operation: operation, attempt: attempt, repair: repair) { _ in
+            try await perform()
+        }
+    }
+
+    func write(taskID: UUID, writer: AgentGitWriter, expectedHEAD: String, changes: [AgentGitFileChange],
+               problem: String, attempt: AgentAttempt) async throws {
+        guard attempt == .repair || attempt == .alternativeRepair else { throw AgentCoordinatorError.denied }
+        let plan = try await writer.prepare(taskID: taskID, expectedHEAD: expectedHEAD, changes: changes)
+        let repair = AgentRepairIdentity(problem: problem, change: plan.changeIdentity)
+        try await run(taskID: taskID, role: .git, operation: .writeBranch, attempt: attempt,
+                      repair: repair, plan: plan) { count in
+            let oid = try await writer.send(plan)
+            return Self.gitOutcome(plan, kind: attempt, count: count, commit: oid)
+        }
+    }
+
+    func reconcileGit(taskID: UUID, operationID: UUID, writer: AgentGitWriter) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        let state = try await store.load(taskID)
+        guard let plan = state.gitOperations?.first(where: { $0.id == operationID && $0.commit == nil }),
+              let kind = plan.attemptKind, let count = plan.attemptNumber else {
+            throw AgentCoordinatorError.reconciliationRequired
+        }
+        let oid = try await writer.reconcile(plan)
+        try await store.update(taskID) { state in
+            try state.confirmGitOperation(plan.id, commit: oid)
+            try state.recordOutcome(Self.gitOutcome(plan, kind: kind, count: count, commit: oid))
+        }
+    }
+
+    private static func gitOutcome(_ plan: AgentGitOperation, kind: AgentAttempt, count: Int,
+                                   commit: String) -> AgentHistoryEntry {
+        AgentHistoryEntry(kind: kind, attempt: count, revision: commit, summary: "GitHub commit verified",
+                          outcome: "committed", evidence: [plan.marker])
+    }
+
+    private func run(taskID: UUID, role: AgentRole, operation: AgentOperation,
+                     attempt: AgentAttempt, repair: AgentRepairIdentity?, plan: AgentGitOperation? = nil,
+                     perform: @escaping @Sendable (Int) async throws -> AgentHistoryEntry) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
         controlledTask = taskID
@@ -72,18 +122,24 @@ actor AgentCoordinator {
             busy = false
         }
         try Task.checkCancellation()
-        try await store.update(taskID) { state in
+        let count = try await store.update(taskID) { state in
             guard AgentPermission.allows(operation, role: role, phase: state.phase) else {
                 throw AgentCoordinatorError.denied
             }
             try state.beginAttempt(attempt, repair: repair)
+            let count = state.attempts[attempt, default: 0]
+            if var plan {
+                try plan.bindAttempt(attempt, count: count)
+                try state.reserveGitOperation(plan)
+            }
+            return count
         }
         // A cancellation after this checkpoint leaves a pending attempt for reconciliation.
         try Task.checkCancellation()
         guard !interruptionRequested else { throw CancellationError() }
         let work = Task {
             try Task.checkCancellation()
-            return try await perform()
+            return try await perform(count)
         }
         operationTask = work
         let outcome = try await withTaskCancellationHandler {
@@ -91,8 +147,9 @@ actor AgentCoordinator {
         } onCancel: {
             work.cancel()
         }
-        guard outcome.kind == attempt else { throw AgentCoordinatorError.reconciliationRequired }
+        guard outcome.kind == attempt, outcome.attempt == count else { throw AgentCoordinatorError.reconciliationRequired }
         try await store.update(taskID) { state in
+            if let plan { try state.confirmGitOperation(plan.id, commit: outcome.revision) }
             try state.recordOutcome(outcome)
         }
     }

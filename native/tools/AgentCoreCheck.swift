@@ -100,7 +100,7 @@ import Foundation
         let (started, signal) = AsyncStream<Void>.makeStream()
         let running = Task {
             defer { signal.finish() }
-            try await coordinator.execute(taskID: concurrentID, role: .git, operation: .writeBranch,
+            try await coordinator.execute(taskID: concurrentID, role: .coder, operation: .proposePatch,
                                           attempt: .repair, repair: identity) {
                 signal.yield(())
                 try await Task.sleep(nanoseconds: 20_000_000_000)
@@ -165,6 +165,84 @@ import Foundation
         }
         let confirmed = try await store.report(concurrentID)
         require(confirmed.gitOperations?.first?.commit == staleRevision)
+        for mode: AgentGitTestRemote.Mode in [.lostResponse, .race] {
+            var writing = try AgentTaskState(requirements: ["R3"], limits: limits)
+            try writing.transition(to: .planning)
+            try writing.transition(to: .implementing)
+            try await store.create(writing)
+            let remote = AgentGitTestRemote(initial: revision, updated: staleRevision, mode: mode)
+            let writer = AgentGitWriter(scope: scope, remote: remote)
+            do {
+                try await coordinator.write(taskID: writing.id, writer: writer, expectedHEAD: staleRevision,
+                                            changes: [change], problem: "R3", attempt: .repair)
+                fatalError("Stale HEAD allowed")
+            } catch AgentGitScopeError.staleRevision {}
+            let writesBefore = await remote.writes
+            require(writesBefore == 0)
+            do {
+                try await coordinator.write(taskID: writing.id, writer: writer, expectedHEAD: revision,
+                                            changes: [change], problem: "R3", attempt: .repair)
+                fatalError("Expected interrupted write")
+            } catch is URLError {} catch AgentGitScopeError.staleRevision {}
+            let checkpoint = try await otherStore.load(writing.id)
+            guard let operation = checkpoint.gitOperations?.first else { fatalError("Missing reservation") }
+            require(operation.diff?.first?.after == change.after && operation.commit == nil)
+            if mode == .lostResponse {
+                try await coordinator.reconcileGit(taskID: writing.id, operationID: operation.id, writer: writer)
+                let resolved = try await store.load(writing.id)
+                require(resolved.history.first?.revision == staleRevision &&
+                        resolved.gitOperations?.first?.commit == staleRevision)
+            } else {
+                do {
+                    try await coordinator.reconcileGit(taskID: writing.id, operationID: operation.id, writer: writer)
+                    fatalError("Missing commit reconciled")
+                } catch AgentGitWriteError.unresolved {}
+            }
+            do {
+                try await coordinator.write(taskID: writing.id, writer: writer, expectedHEAD: revision,
+                                            changes: [change], problem: "R3", attempt: .repair)
+                fatalError("Repeated write allowed")
+            } catch AgentGitScopeError.staleRevision {} catch AgentStateError.pendingAttempt {}
+            let writes = await remote.writes
+            require(writes == 1)
+        }
         print("Agent core checks passed")
+    }
+}
+
+private actor AgentGitTestRemote: AgentGitWritingRemote {
+    enum Mode { case lostResponse, race }
+    let initial: String
+    let updated: String
+    let mode: Mode
+    private var applied: AgentGitOperation?
+    private(set) var writes = 0
+
+    init(initial: String, updated: String, mode: Mode) {
+        self.initial = initial
+        self.updated = updated
+        self.mode = mode
+    }
+
+    func target() -> AgentGitTarget {
+        AgentGitTarget(repository: "owner/repository", defaultBranch: "main",
+                       head: applied == nil ? initial : updated, canWrite: true)
+    }
+
+    func file(path: String, revision: String) -> Data? {
+        applied?.diff?.first(where: { $0.path == path && revision == updated })?.after
+    }
+
+    func create(_ operation: AgentGitOperation) throws -> String {
+        writes += 1
+        if mode == .race { throw AgentGitScopeError.staleRevision }
+        applied = operation
+        throw URLError(.networkConnectionLost)
+    }
+
+    func commits() -> [AgentGitRemoteCommit] {
+        guard let applied else { return [] }
+        return [AgentGitRemoteCommit(oid: updated, message: applied.marker,
+                                     parents: [initial], changedFiles: applied.changes.count)]
     }
 }

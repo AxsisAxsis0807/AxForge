@@ -33,7 +33,32 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         url.percentEncodedPath = "/repos/" + repository + "/" + segments.map { $0.addingPercentEncoding(withAllowedCharacters: allowed)! }.joined(separator: "/")
         url.queryItems = query.isEmpty ? nil : query
         guard let endpoint = url.url else { throw AgentGitReadError.invalidInput }
-        var request = URLRequest(url: endpoint)
+        return try await request(url: endpoint)
+    }
+
+    func graphQL<T: Decodable>(_ query: String, variables: [String: Any], as type: T.Type) async throws -> T {
+        let body = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables])
+        let data = try await request(url: URL(string: "https://api.github.com/graphql")!, body: body)
+        let result = try JSONDecoder().decode(GraphQLResponse<T>.self, from: data)
+        guard result.errors?.isEmpty != false, let value = result.data else {
+            throw AgentGitReadError.invalidResponse
+        }
+        return value
+    }
+
+    private struct GraphQLResponse<T: Decodable>: Decodable {
+        struct Failure: Decodable { let message: String }
+        let data: T?
+        let errors: [Failure]?
+    }
+
+    private func request(url: URL, body: Data? = nil) async throws -> Data {
+        var request = URLRequest(url: url)
+        if let body {
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")

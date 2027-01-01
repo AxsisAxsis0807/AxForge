@@ -5,7 +5,7 @@ enum AgentGitOperationError: Error {
     case invalidChange, duplicateOperation, unknownOperation, invalidCommit
 }
 
-struct AgentGitFileChange: Sendable {
+struct AgentGitFileChange: Codable, Sendable {
     let path: String
     let before: Data?
     let after: Data?
@@ -25,7 +25,18 @@ struct AgentGitOperation: Codable, Sendable {
     let expectedHEAD: String
     let changes: [FileIdentity]
     let changeIdentity: String
+    let diff: [AgentGitFileChange]?
     private(set) var commit: String?
+    private(set) var attemptKind: AgentAttempt?
+    private(set) var attemptNumber: Int?
+
+    mutating func bindAttempt(_ kind: AgentAttempt, count: Int) throws {
+        guard attemptKind == nil, attemptNumber == nil, count > 0 else {
+            throw AgentGitOperationError.invalidChange
+        }
+        attemptKind = kind
+        attemptNumber = count
+    }
 
     init(id: UUID = UUID(), taskID: UUID, scope: AgentGitScope, defaultBranch: String,
          expectedHEAD: String, observedHEAD: String, phase: AgentPhase,
@@ -52,6 +63,7 @@ struct AgentGitOperation: Codable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         self.changes = identities
+        diff = changes.sorted { $0.path < $1.path }
         changeIdentity = Self.digest(try encoder.encode(identities))
     }
 
@@ -67,7 +79,7 @@ struct AgentGitOperation: Codable, Sendable {
         value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    private static func digest(_ data: Data) -> String {
+    static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
