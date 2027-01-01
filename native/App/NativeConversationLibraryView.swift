@@ -1,0 +1,288 @@
+import PDFKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct NativeConversationLibraryView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var library: NativeConversationLibrary?
+    @State private var folder: UUID?
+    @State private var conversation: UUID?
+    @State private var folderName = ""
+    @State private var message = ""
+    @State private var transient = ""
+    @State private var error = ""
+    @State private var importing = false
+    @State private var generation: Task<Void, Never>?
+
+    private var file: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("AxForgeConversations/library.json")
+    }
+
+    private var selected: NativeConversationLibrary.Conversation? {
+        library?.conversations.first { $0.id == conversation }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let selected {
+                    conversationView(selected)
+                } else if let library {
+                    libraryView(library)
+                } else {
+                    ContentUnavailableView("会話ライブラリを開けません", systemImage: "folder")
+                }
+            }
+            .navigationTitle(selected?.title ?? library?.folders.first { $0.id == folder }?.name ?? "会話")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(selected == nil && folder == nil ? "閉じる" : "戻る") {
+                        if selected != nil { conversation = nil }
+                        else if let folder { self.folder = library?.folders.first { $0.id == folder }?.parent }
+                        else { dismiss() }
+                    }
+                    .disabled(generation != nil)
+                }
+            }
+            .safeAreaInset(edge: .top) {
+                if !error.isEmpty { Text(error).font(.footnote).padding(8).background(.regularMaterial) }
+            }
+            .task {
+                do { library = try NativeConversationLibrary.load(from: file) }
+                catch { self.error = error.localizedDescription }
+            }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.pdf, .plainText]) { result in
+                importFile(result)
+            }
+        }
+        .interactiveDismissDisabled(generation != nil)
+    }
+
+    private func libraryView(_ library: NativeConversationLibrary) -> some View {
+        List {
+            Section("フォルダ") {
+                ForEach(library.folders.filter { $0.parent == folder }) { child in
+                    Button(child.name, systemImage: "folder") { folder = child.id }
+                        .swipeActions {
+                            Button("空のフォルダを削除", role: .destructive) {
+                                update { try $0.removeEmptyFolder(child.id) }
+                            }
+                        }
+                }
+                TextField("フォルダ名", text: $folderName)
+                Button("フォルダを追加") {
+                    if update({ try $0.addFolder(name: folderName, parent: folder) }) { folderName = "" }
+                }
+                .disabled(folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if let folder {
+                    Menu("フォルダを移動") {
+                        Button("ルート") { moveFolder(folder, to: nil) }
+                        ForEach(library.folders.filter { $0.id != folder }) { parent in
+                            Button(folderPath(parent.id)) { moveFolder(folder, to: parent.id) }
+                        }
+                    }
+                    Button("フォルダ名を変更") {
+                        update {
+                            guard let index = $0.folders.firstIndex(where: { $0.id == folder }) else { return }
+                            $0.folders[index].name = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                    .disabled(folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            Section("会話") {
+                Button("新規会話", systemImage: "square.and.pencil") {
+                    let id = UUID()
+                    if update({ $0.conversations.append(.init(id: id, folder: folder, title: "新規会話")) }) {
+                        conversation = id
+                    }
+                }
+                ForEach(library.conversations.filter { $0.folder == folder }) { item in
+                    Button(item.title) { conversation = item.id }
+                }
+            }
+        }
+    }
+
+    private func conversationView(_ selected: NativeConversationLibrary.Conversation) -> some View {
+        List {
+            ForEach(selected.entries) { entry in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.assistant ? "AxForge" : "ユーザー").font(.caption).foregroundStyle(.secondary)
+                    Text(entry.text).textSelection(.enabled)
+                    if entry.incomplete { Text("中断または未完了").font(.caption) }
+                }
+            }
+            if !transient.isEmpty { Text(transient).textSelection(.enabled) }
+            ForEach(selected.attachments) { attachment in
+                DisclosureGroup(attachment.name) {
+                    Button("添付から外す") {
+                        update {
+                            guard let index = $0.conversations.firstIndex(where: { $0.id == selected.id }) else { return }
+                            $0.conversations[index].attachments.removeAll { $0.id == attachment.id }
+                        }
+                    }.disabled(generation != nil)
+                    ForEach(attachment.pages, id: \.number) { page in
+                        DisclosureGroup("ページ \(page.number)") {
+                            if let text = page.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Text(text).textSelection(.enabled)
+                            } else {
+                                Text("テキストを抽出できませんでした。")
+                            }
+                        }
+                    }
+                }
+            }
+            TextField("メッセージ", text: $message, axis: .vertical).lineLimit(2...8)
+            if let generation {
+                Button("停止") { generation.cancel() }
+            } else {
+                Button("送信") { send(selected) }
+                    .disabled(!transient.isEmpty || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("PDFまたはテキストを添付", systemImage: "paperclip") { importing = true }
+                Menu("会話を移動") {
+                    Button("ルート") { move(selected.id, to: nil) }
+                    ForEach(library?.folders ?? []) { target in
+                        Button(folderPath(target.id)) { move(selected.id, to: target.id) }
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func update(_ edit: (inout NativeConversationLibrary) throws -> Void) -> Bool {
+        guard var next = library else { return false }
+        do {
+            try edit(&next)
+            try next.save(to: file)
+            library = next
+            error = ""
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    private func folderPath(_ id: UUID) -> String {
+        var names: [String] = []
+        var current: UUID? = id
+        while let candidate = current, let item = library?.folders.first(where: { $0.id == candidate }) {
+            names.append(item.name)
+            current = item.parent
+        }
+        return names.reversed().joined(separator: " / ")
+    }
+
+    private func move(_ id: UUID, to folder: UUID?) {
+        update {
+            if let index = $0.conversations.firstIndex(where: { $0.id == id }) {
+                $0.conversations[index].folder = folder
+            }
+        }
+    }
+
+    private func moveFolder(_ id: UUID, to parent: UUID?) {
+        update {
+            if let index = $0.folders.firstIndex(where: { $0.id == id }) {
+                $0.folders[index].parent = parent
+            }
+        }
+    }
+
+    private func importFile(_ result: Result<URL, Error>) {
+        guard let id = conversation else { return }
+        do {
+            let url = try result.get()
+            let granted = url.startAccessingSecurityScopedResource()
+            defer { if granted { url.stopAccessingSecurityScopedResource() } }
+            let limit = 8 * 1024 * 1024
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var data = Data()
+            while data.count <= limit {
+                guard let chunk = try handle.read(upToCount: min(65536, limit + 1 - data.count)), !chunk.isEmpty else { break }
+                data.append(chunk)
+            }
+            guard data.count <= limit else { throw InferenceFailure(detail: "添付文書は8 MiBまで読み込めます。") }
+            let pages: [AgentInstruction.Page]
+            if url.pathExtension.lowercased() == "pdf" {
+                guard let pdf = PDFDocument(data: data), (1...1000).contains(pdf.pageCount), !pdf.isLocked else {
+                    throw InferenceFailure(detail: "PDFを開けませんでした。")
+                }
+                pages = AgentInstruction.extractPages(from: pdf)
+            } else {
+                guard let text = String(data: data, encoding: .utf8) else {
+                    throw InferenceFailure(detail: "UTF-8テキストを読み込めませんでした。")
+                }
+                pages = [.init(number: 1, text: text)]
+            }
+            let attachment = NativeConversationLibrary.Attachment(id: UUID(), name: url.lastPathComponent, pages: pages)
+            update {
+                if let index = $0.conversations.firstIndex(where: { $0.id == id }) {
+                    $0.conversations[index].attachments.append(attachment)
+                }
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func send(_ selected: NativeConversationLibrary.Conversation) {
+        let text = message
+        let user = NativeConversationLibrary.Entry(id: UUID(), assistant: false, text: text, incomplete: false)
+        let assistant = NativeConversationLibrary.Entry(id: UUID(), assistant: true, text: "", incomplete: true)
+        let pages = selected.attachments.flatMap(\.pages)
+        guard pages.allSatisfy({ $0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }) else {
+            error = "読み取れない添付ページがあります。"
+            return
+        }
+        let documents = selected.attachments.flatMap { attachment in
+            attachment.pages.map { "添付文書: \(attachment.name) / ページ \($0.number)\n\($0.text ?? "")" }
+        }
+        let history = (selected.entries + [user]).filter { !$0.incomplete }.map {
+            ModelMessage(role: $0.assistant ? .assistant : .user, content: $0.text)
+        }
+        var messages = history
+        if !documents.isEmpty {
+            messages[messages.count - 1] = ModelMessage(role: .user,
+                content: documents.joined(separator: "\n\n") + "\n\n" + text)
+        }
+        let request = GenerationRequest(id: UUID(), messages: messages, maxNewTokens: 128, contextLimit: 4096)
+        guard update({
+            guard let index = $0.conversations.firstIndex(where: { $0.id == selected.id }) else { return }
+            if $0.conversations[index].entries.isEmpty { $0.conversations[index].title = String(text.prefix(40)) }
+            $0.conversations[index].entries.append(contentsOf: [user, assistant])
+        }) else { return }
+        message = ""
+        transient = ""
+        generation = Task { @MainActor in
+            defer { generation = nil }
+            var finished = false
+            var failure: String?
+            do {
+                let inference = NativeInference.shared
+                if case .ready = await inference.status {} else { try await inference.load() }
+                try Task.checkCancellation()
+                let stream = await inference.generate(request, persistsCheckpoint: false)
+                for try await event in stream {
+                    switch event {
+                    case .textDelta(let text): transient += text
+                    case .finished(.limit), .finished(.eos): finished = true
+                    case .finished(.failed(let detail)): failure = detail
+                    default: break
+                    }
+                }
+            } catch is CancellationError {
+            } catch { failure = error.localizedDescription }
+            if update({
+                guard let index = $0.conversations.firstIndex(where: { $0.id == selected.id }),
+                      let entry = $0.conversations[index].entries.firstIndex(where: { $0.id == assistant.id }) else { return }
+                $0.conversations[index].entries[entry].text = transient
+                $0.conversations[index].entries[entry].incomplete = !finished
+            }) { transient = "" }
+            if let failure { error = failure }
+        }
+    }
+}

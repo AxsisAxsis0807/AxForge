@@ -32,6 +32,7 @@ struct DiagnosticView: View {
     @State private var comparisonReport = ""
     @State private var comparisonStatus = ""
     @State private var report = "Not tested"
+    @State private var showConversations = false
     @State private var showTasks = false
     @State private var pending = Set<ORTTest>()
     @State private var running: ORTTest?
@@ -155,9 +156,11 @@ struct DiagnosticView: View {
             .navigationTitle("AxForge Native")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
+                    Button("会話", systemImage: "bubble.left.and.bubble.right") { showConversations = true }
                     Button("タスク", systemImage: "list.bullet.rectangle") { showTasks = true }
                 }
             }
+            .sheet(isPresented: $showConversations) { NativeConversationLibraryView() }
             .sheet(isPresented: $showTasks) { AgentTaskBrowser() }
         }
     }
