@@ -5,6 +5,7 @@
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
         <string>com.axsis.axforge.native.inference.*</string>
+        <string>com.axsis.axforge.native.inference.current</string>
     </array>
     <key>UIBackgroundModes</key>
     <array>
