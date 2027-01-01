@@ -26,7 +26,11 @@ struct AgentStopReport: Codable {
     }
 }
 
-// Local checkpoint primitive. The orchestrator must await save before any side effect.
+enum AgentTaskStoreError: Error {
+    case alreadyExists
+}
+
+// Use a single store per checkpoint directory. Read/modify/write never suspends.
 actor AgentTaskStore {
     private let directory: URL
     init(directory: URL) { self.directory = directory }
@@ -35,7 +39,28 @@ actor AgentTaskStore {
         directory.appendingPathComponent(id.uuidString).appendingPathExtension("json")
     }
 
-    func save(_ state: AgentTaskState) throws {
+    func create(_ state: AgentTaskState) throws {
+        guard !FileManager.default.fileExists(atPath: location(state.id).path) else {
+            throw AgentTaskStoreError.alreadyExists
+        }
+        try persist(state)
+    }
+
+    func update<T: Sendable>(_ id: UUID,
+                             _ mutate: @Sendable (inout AgentTaskState) throws -> T) throws -> T {
+        var state = try load(id)
+        do {
+            let result = try mutate(&state)
+            try persist(state)
+            return result
+        } catch AgentStateError.exhausted {
+            // Exhaustion intentionally records the blocked state and stop reason.
+            try persist(state)
+            throw AgentStateError.exhausted
+        }
+    }
+
+    private func persist(_ state: AgentTaskState) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(state)
         try data.write(to: location(state.id), options: .atomic)

@@ -174,3 +174,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - Run 53074875655 failed before inference: ORT rejected external data symlinks escaping the temporary graph directory.
 - Commit bace3c2fdc5a1f1a607f1958b68b08f9202d23d8 creates temporary graphs beside the original ONNX files and verified hardlinks to weights, with no weight duplication or security bypass. Retry run 53076504334 in progress at inspection; parity and RSS not yet established.
 - Agent core run 53076364871 succeeded (compilation and existing checks, not full integration). Allocator IPA run 53073603466 build job cancelled; no compiler failure established. Device memory validation pending.
+
+## Phase A 再開チェックポイント
+
+- 基準 HEAD は `996c43820163c55047e27e8b9e9aa7edb7641e8c`。前回の承認内容照合、Reader の受信制限、Core のコンパイル対象拡張は反映済み。
+- チェックポイントの読み込み・変更・保存を単一 Store インスタンス内で直列化し、Coordinator が古い状態を非同期処理の後で上書きする経路を廃止。未確定の試行がある状態で新しい試行・通常遷移・再開を拒否。上限到達時はブロック状態を保存する。再検証・調査への移行時は以前の証跡を消去する。
+- Coordinator の停止・一時停止・再開は、同じ Coordinator で処理中の場合に busy を返す。操作中断の伝播と、複数 Store インスタンスや別プロセスで同じディレクトリを使う場合の排他は未統合。外部操作の結果記録を停止状態でも受理できるが、照合アダプタは未実装。
+- 次は Agent Core と IPA を確認。完了証跡の対象 HEAD・独立した検証元への紐付け、試行種別と対象問題の検証、異常終了時の外部操作照合を残す。Phase B〜I は未完了。固定モデル、Web、IPA 設定は本差分の対象外。配布判定は No-Go。

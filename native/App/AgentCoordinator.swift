@@ -16,14 +16,26 @@ actor AgentCoordinator {
         guard !busy else { throw AgentCoordinatorError.busy }
         busy = true
         defer { busy = false }
-        var state = try await store.load(taskID)
-        guard outcome.attempt > 0, state.attempts[outcome.kind] == outcome.attempt,
-              !state.history.contains(where: { $0.kind == outcome.kind && $0.attempt == outcome.attempt }),
-              !outcome.evidence.isEmpty, !outcome.revision.isEmpty else {
-            throw AgentCoordinatorError.reconciliationRequired
+        try await store.update(taskID) { state in
+            try state.recordOutcome(outcome)
         }
-        try state.recordOutcome(outcome)
-        try await store.save(state)
+    }
+
+    enum Control: Sendable {
+        case pause, resume, stop
+    }
+
+    func control(taskID: UUID, _ control: Control) async throws {
+        guard !busy else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        try await store.update(taskID) { state in
+            switch control {
+            case .pause: try state.pause()
+            case .resume: try state.resume()
+            case .stop: try state.stop()
+            }
+        }
     }
 
     func execute(taskID: UUID, role: AgentRole, operation: AgentOperation,
@@ -32,27 +44,19 @@ actor AgentCoordinator {
         guard !busy else { throw AgentCoordinatorError.busy }
         busy = true
         defer { busy = false }
-        var state = try await store.load(taskID)
-        guard AgentPermission.allows(operation, role: role, phase: state.phase) else {
-            throw AgentCoordinatorError.denied
-        }
-        // An unfinished attempt must be reconciled explicitly before any retry.
-        for (kind, count) in state.attempts where count > 0 {
-            guard state.history.contains(where: { $0.kind == kind && $0.attempt == count }) else {
-                throw AgentCoordinatorError.reconciliationRequired
+        try Task.checkCancellation()
+        try await store.update(taskID) { state in
+            guard AgentPermission.allows(operation, role: role, phase: state.phase) else {
+                throw AgentCoordinatorError.denied
             }
-        }
-        do {
             try state.beginAttempt(attempt)
-        } catch {
-            try await store.save(state)
-            throw error
         }
-        try await store.save(state)
-        // No external action occurs before the durable attempt checkpoint.
+        // A cancellation after this checkpoint leaves a pending attempt for reconciliation.
+        try Task.checkCancellation()
         let outcome = try await perform()
         guard outcome.kind == attempt else { throw AgentCoordinatorError.reconciliationRequired }
-        try state.recordOutcome(outcome)
-        try await store.save(state)
+        try await store.update(taskID) { state in
+            try state.recordOutcome(outcome)
+        }
     }
 }

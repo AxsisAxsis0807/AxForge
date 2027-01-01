@@ -32,26 +32,34 @@ import Foundation
         rejects { try task.approveRepair(approval, finding: finding, currentRevision: "b") }
         try task.approveRepair(approval, finding: finding, currentRevision: "a")
         try task.beginAttempt(.repair)
+        rejects { try task.beginAttempt(.audit) }
+        rejects { try task.transition(to: .verifying) }
         try task.recordOutcome(AgentHistoryEntry(kind: .repair, attempt: 1, revision: "a", summary: "repair", outcome: "failed", evidence: ["test"]))
         try task.pause()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = AgentTaskStore(directory: directory)
-        try await store.save(task)
+        try await store.create(task)
         task = try await store.load(task.id)
         require(task.phase == .paused)
         require(task.attempts[.repair] == 1)
         require(task.history.count == 1 && task.findings.count == 1)
-        try task.resume()
-        rejects { try task.beginAttempt(.repair) }
-        require(task.phase == .blocked)
-        try await store.save(task)
-        let report = try await store.report(task.id)
+        let coordinator = AgentCoordinator(store: store)
+        let id = task.id
+        try await coordinator.control(taskID: id, .resume)
+        do {
+            try await store.update(id) { state in try state.beginAttempt(.repair) }
+            fatalError("Expected exhausted repair budget")
+        } catch AgentStateError.exhausted {}
+        let report = try await store.report(id)
+        require(report.phase == .blocked)
         require(report.unresolved == ["R1"])
         require(report.reason != nil)
-        try task.stop()
-        rejects { try task.resume() }
-        try await store.save(task)
+        try await coordinator.control(taskID: id, .stop)
+        do {
+            try await coordinator.control(taskID: id, .resume)
+            fatalError("Stopped task resumed")
+        } catch AgentStateError.invalidTransition {}
         let stopped = try await store.load(task.id)
         require(stopped.phase == .stopped)
         print("Agent core checks passed")
