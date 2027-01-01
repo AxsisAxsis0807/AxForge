@@ -6,6 +6,7 @@ struct AgentNativeAutonomousPolicy: Sendable {
     let maximumNewTokens: Int
     let maximumOutputBytes: Int
     let workflow: Int
+    let retryStartupFailures: Bool
     let checks: [String: AgentActionsReader.Requirement]
     // Trusted host policy. These decisions must not come directly from model text.
     let assessPlan: @Sendable (AgentWorkPlan) -> AgentChangeImpact
@@ -73,6 +74,15 @@ extension AgentCoordinator {
                     throw AgentStateError.missingEvidence
                 }
                 if run.conclusion != "success" {
+                    if policy.retryStartupFailures, run.conclusion == "startup_failure" {
+                        do {
+                            try await retryActions(taskID: taskID, observationID: observation.id, actions: actions)
+                        } catch is URLError {
+                            try Task.checkCancellation()
+                            // The intent is durable. Read the same Run attempt on the next iteration.
+                        }
+                        return .waitingForActions
+                    }
                     let failures = await actions.failedChecks(in: observation, requirements: checks)
                     guard !failures.isEmpty else { return .actionsFailed }
                     let latest = try await writer.currentHEAD()

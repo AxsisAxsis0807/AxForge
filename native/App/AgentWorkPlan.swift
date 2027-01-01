@@ -121,6 +121,7 @@ struct AgentExecutionSettings: Codable, Sendable {
     let step: String
     let contextLimit: Int
     let maximumNewTokens: Int
+    var retryStartupFailures: Bool? = nil
 
     var isValid: Bool {
         workflow > 0 && !job.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&

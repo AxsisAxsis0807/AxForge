@@ -20,14 +20,16 @@ actor AgentApplicationAutonomy {
                                   allowedFiles: authorization.filePaths.sorted())
         let remote = try AgentGitHubWriteRemote(scope: scope, token: token)
         let writer = AgentGitWriter(scope: scope, remote: remote)
-        let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [settings.workflow], token: token)
+        let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [settings.workflow],
+                                            retryWorkflows: settings.retryStartupFailures == true ? [settings.workflow] : [],
+                                            token: token)
         let check = AgentActionsReader.Requirement(job: settings.job, step: settings.step)
         let checks = Dictionary(uniqueKeysWithValues: authorization.requirements.map { ($0, check) })
         let paths = Set(instruction.requirements.flatMap(\.paths)).sorted()
         let policy = AgentNativeAutonomousPolicy(
             sourcePaths: paths, contextLimit: settings.contextLimit,
             maximumNewTokens: settings.maximumNewTokens, maximumOutputBytes: 2_000_000,
-            workflow: settings.workflow, checks: checks,
+            workflow: settings.workflow, retryStartupFailures: settings.retryStartupFailures == true, checks: checks,
             assessPlan: { plan in
                 plan.units.allSatisfy { $0.requirements.isSubset(of: authorization.requirements) }
                     ? .withinApprovedRequirements : .scopeExpansion
@@ -38,19 +40,33 @@ actor AgentApplicationAutonomy {
             }
         )
         var interval: UInt64 = 2_000_000_000
+        var reconciliationReads = 0
         while !Task.isCancelled {
             let result = try await AgentCoordinator.application.advanceNativeAutonomy(
                 taskID: taskID, writer: writer, actions: actions, policy: policy)
             switch result {
             case .advanced:
                 interval = 2_000_000_000
+                reconciliationReads = 0
             case .quiescent(.waitingForReconciliation):
                 let latest = try await AgentTaskStore.application.load(taskID)
-                guard let operation = latest.gitOperations?.first(where: { $0.commit == nil }) else { return result }
-                do {
-                    try await AgentCoordinator.application.reconcileGit(taskID: taskID, operationID: operation.id,
-                                                                        writer: writer)
-                } catch AgentGitWriteError.unresolved {
+                if let operation = latest.gitOperations?.first(where: { $0.commit == nil }) {
+                    do {
+                        try await AgentCoordinator.application.reconcileGit(taskID: taskID, operationID: operation.id,
+                                                                            writer: writer)
+                    } catch AgentGitWriteError.unresolved {
+                        return result
+                    }
+                } else if let observation = latest.actionsObservations?.first(where: {
+                    $0.retries?.contains(where: { $0.observedAttempt == nil }) == true
+                }), reconciliationReads < 12 {
+                    reconciliationReads += 1
+                    try await AgentCoordinator.application.reconcileActionsRetry(taskID: taskID,
+                                                                                 observationID: observation.id,
+                                                                                 actions: actions)
+                    try await Task.sleep(nanoseconds: interval)
+                    interval = min(interval * 2, 30_000_000_000)
+                } else {
                     return result
                 }
             case .waitingForActions:

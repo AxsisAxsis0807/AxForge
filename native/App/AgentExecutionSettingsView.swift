@@ -9,6 +9,7 @@ struct AgentExecutionSettingsView: View {
     @State private var workflow = ""
     @State private var job = ""
     @State private var step = ""
+    @State private var retryStartupFailures = false
     @State private var context = "4096"
     @State private var generation = "1024"
     @State private var saving = false
@@ -16,7 +17,8 @@ struct AgentExecutionSettingsView: View {
 
     private var settings: AgentExecutionSettings {
         AgentExecutionSettings(workflow: Int(workflow) ?? 0, job: job, step: step,
-                               contextLimit: Int(context) ?? 0, maximumNewTokens: Int(generation) ?? 0)
+                               contextLimit: Int(context) ?? 0, maximumNewTokens: Int(generation) ?? 0,
+                               retryStartupFailures: retryStartupFailures)
     }
 
     var body: some View {
@@ -36,6 +38,7 @@ struct AgentExecutionSettingsView: View {
                     TextField("ワークフローID", text: $workflow).keyboardType(.numberPad)
                     TextField("ジョブ名", text: $job)
                     TextField("ステップ名", text: $step)
+                    Toggle("Runner起動失敗の再試行を許可", isOn: $retryStartupFailures)
                     Text("すべての許可済み要件を検証できる既存のpushチェックを指定してください。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -57,6 +60,7 @@ struct AgentExecutionSettingsView: View {
                 workflow = String(saved.workflow)
                 job = saved.job
                 step = saved.step
+                retryStartupFailures = saved.retryStartupFailures == true
                 context = String(saved.contextLimit)
                 generation = String(saved.maximumNewTokens)
             }
