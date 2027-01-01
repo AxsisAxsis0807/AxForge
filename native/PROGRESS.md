@@ -352,3 +352,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 重大な仕様変更は通常の自動書き込みで拒否し、信頼するホストがユーザー確認後に発行した一回限りの承認を別経路で受け取る。承認をレビュー済み差分IDと内容のハッシュに紐付け、GitHub書き込み予約と同じチェックポイント更新で消費する。
 - 個別承認でも元の許可リポジトリ・ブランチ・パス・要件から逸脱する書き込みは拒否する。範囲拡張は変更後の範囲をユーザーが明示的に許可した別タスクとして開始する。独立原因究明は既存の原因全文に紐付く個別承認経路を使用する。
 - この差分はホストAPIまで。重大変更を開示して承認を受けるUI、実モデル・実GitHub・端末試験は未統合。
+
+### 自動承認・個別承認の検証記録
+
+- `1e776c0` の [Core 53105463643](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105463643) は成功。初回許可による自動採用と書き込み、範囲拡張・重大変更・独立調査の自動化拒否を模擬確認した。
+- `11a5b8e` の [Core 53105628955](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105628955) と [IPA 53105629045](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105629045) は成功。範囲外のコード取得と差分ID差し替えを拒否する。
+- 最新実装HEAD `d021eae0df10b03ff8f2f0ad92f31830304d59d3` の [Core 53105777299](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105777299) と [IPA 53105777237](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105777237) は成功。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105777237/artifacts/18388088009) を生成した。Core では別差分の承認を拒否し、正しい個別承認が送信前に消費されることを確認した。
+- 次は初回許可・例外承認のUIと通常モードの連続実行を接続し、ユーザー操作は例外時の承認に限定する。端末上のロール、実GitHub、Phase C dispatch、通常5周・最終10周は引き続き未検証または未完了。固定モデル、量子化、Web版への変更なし。配布は No-Go。
