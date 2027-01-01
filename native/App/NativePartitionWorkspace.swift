@@ -97,9 +97,9 @@ final class NativePartitionWorkspace {
     deinit { try? FileManager.default.removeItem(at: directory) }
 
     /// Called on the sole CPU executor before loading, with no sessions holding this scratch root.
-    static func recoverScratch() throws -> URL {
+    static func recoverScratch(in parent: URL = FileManager.default.temporaryDirectory) throws -> URL {
         let files = FileManager.default
-        let root = files.temporaryDirectory.appendingPathComponent("AxForgePartitionScratch", isDirectory: true)
+        let root = parent.appendingPathComponent("AxForgePartitionScratch", isDirectory: true)
         do {
             try files.removeItem(at: root)
         } catch let error as CocoaError where error.code == .fileNoSuchFile {
