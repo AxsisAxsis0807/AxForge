@@ -161,9 +161,22 @@ actor AgentCoordinator {
         try await store.update(taskID) { state in try state.saveActions(observed) }
     }
 
+    func implementationRoleContext(taskID: UUID, revision: String) async throws
+        -> (role: AgentRole, unit: AgentWorkPlan.Unit, proposals: [AgentBoundRoleResponse], evidence: Set<String>)? {
+        let state = try await store.load(taskID)
+        guard let role = try state.nextImplementationRole(revision: revision),
+              let unit = state.workPlan?.units.first(where: { $0.id == state.activeWorkID }) else { return nil }
+        let proposals = (state.roleAttempts ?? []).filter {
+            $0.workID == unit.id && $0.revision == revision && $0.result == .proposed
+        }.compactMap(\.proposal)
+        let current = state.evidenceRevision == revision ? Array(state.evidence.values) : []
+        let evidence = Set(current + state.history.filter { $0.revision == revision }.flatMap(\.evidence))
+        return (role, unit, proposals, evidence)
+    }
+
     // Only a trusted host supplies the local model adapter and the already verified revision.
     func executeRole(taskID: UUID, workID: UUID, role: AgentRole, revision: String, phase: AgentPhase,
-                     requirements: Set<String>,
+                     requirements: Set<String>, followSchedule: Bool = false,
                      generate: @escaping @Sendable () async throws -> AgentBoundRoleResponse) async throws -> AgentBoundRoleResponse {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
@@ -174,9 +187,14 @@ actor AgentCoordinator {
             interruptionRequested = false
             busy = false
         }
+        let lease = try await store.acquireRoleLease(taskID)
+        defer { withExtendedLifetime(lease) {} }
         try Task.checkCancellation()
         let reservation = try await store.update(taskID) { state in
-            try state.reserveRole(role, workID: workID, revision: revision, expectedPhase: phase, requirementIDs: requirements)
+            if followSchedule, try state.nextImplementationRole(revision: revision) != role {
+                throw AgentStateError.invalidTransition
+            }
+            return try state.reserveRole(role, workID: workID, revision: revision, expectedPhase: phase, requirementIDs: requirements)
         }
         do {
             try Task.checkCancellation()

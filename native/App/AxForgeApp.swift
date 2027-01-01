@@ -5,8 +5,22 @@ import UIKit
 @main
 struct AxForgeApp: App {
     @UIApplicationDelegateAdaptor(AxForgeLifecycle.self) private var lifecycle
+    @State private var recoveryFailed = false
+
     var body: some Scene {
-        WindowGroup { DiagnosticView() }
+        WindowGroup {
+            DiagnosticView()
+                .task {
+                    do {
+                        recoveryFailed = try await AgentTaskStore.application.recoverUnfinishedRoles() > 0
+                    } catch {
+                        recoveryFailed = true
+                    }
+                }
+                .alert("タスク履歴を復旧できませんでした", isPresented: $recoveryFailed) {
+                    Button("閉じる", role: .cancel) {}
+                }
+        }
     }
 }
 

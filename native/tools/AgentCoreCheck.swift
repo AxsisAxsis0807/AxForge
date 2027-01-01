@@ -486,6 +486,56 @@ import Foundation
         } catch AgentStateError.exhausted {}
         let blockedRole = try await store.report(plannedID)
         require(blockedRole.phase == .blocked && blockedRole.roleAttempts?.count == 1)
+        var recovering = try AgentTaskState(requirements: ["A"], limits: limits)
+        try recovering.configureRoleBudget(4)
+        try recovering.transition(to: .planning)
+        try recovering.installWorkPlan(AgentWorkPlan(units: [first]))
+        try recovering.transition(to: .implementing)
+        _ = try recovering.claimWork()
+        let recoveryID = recovering.id
+        try await store.create(recovering)
+        do {
+            let lease = try await store.acquireRoleLease(recoveryID)
+            defer { withExtendedLifetime(lease) {} }
+            _ = try await store.update(recoveryID) { state in
+                try state.reserveRole(.coder, workID: firstID, revision: revision,
+                                      expectedPhase: .implementing, requirementIDs: ["A"])
+            }
+            do {
+                _ = try await otherStore.recoverRoleAttempt(recoveryID)
+                fatalError("Recovery interrupted a live role")
+            } catch AgentCoordinatorError.busy {}
+        }
+        let didRecover = try await otherStore.recoverRoleAttempt(recoveryID)
+        require(didRecover)
+        let recovered = try await store.load(recoveryID)
+        require(recovered.roleAttempts?.count == 1 && recovered.roleAttempts?.first?.result == .interrupted)
+        require(recovered.phase == .implementing && recovered.activeWorkID == firstID)
+        let didRecoverAgain = try await otherStore.recoverRoleAttempt(recoveryID)
+        require(!didRecoverAgain)
+        let nextCoder = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
+        require(nextCoder?.role == .coder)
+        _ = try await coordinator.executeRole(taskID: recoveryID, workID: firstID, role: .coder,
+                                               revision: revision, phase: .implementing, requirements: ["A"],
+                                               followSchedule: true) {
+            AgentBoundRoleResponse(role: .coder, taskID: recoveryID, workID: firstID, revision: revision,
+                                   summary: "Proposed", requirementIDs: ["A"], evidenceReferences: [],
+                                   findings: [], proposedActions: [.proposePatch], unresolved: [])
+        }
+        let nextReviewer = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
+        require(nextReviewer?.role == .reviewer && nextReviewer?.proposals.count == 1)
+        _ = try await coordinator.executeRole(taskID: recoveryID, workID: firstID, role: .reviewer,
+                                               revision: revision, phase: .implementing, requirements: ["A"],
+                                               followSchedule: true) {
+            AgentBoundRoleResponse(role: .reviewer, taskID: recoveryID, workID: firstID, revision: revision,
+                                   summary: "Rejected", requirementIDs: ["A"], evidenceReferences: [],
+                                   findings: ["Missing evidence"], proposedActions: [], unresolved: [],
+                                   reviewAccepted: false)
+        }
+        let rejectedPlan = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
+        require(rejectedPlan == nil)
+        let newRevision = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: staleRevision)
+        require(newRevision?.role == .coder && newRevision?.proposals.isEmpty == true)
         print("Agent core checks passed")
     }
 }

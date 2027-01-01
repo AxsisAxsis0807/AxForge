@@ -41,8 +41,18 @@ enum AgentTaskStoreError: Error {
     case alreadyExists, lockFailed(Int32)
 }
 
+final class AgentRoleLease: @unchecked Sendable {
+    private let descriptor: Int32
+    fileprivate init(descriptor: Int32) { self.descriptor = descriptor }
+    deinit { close(descriptor) }
+}
+
 // The file lock serializes writers across store instances and processes.
 actor AgentTaskStore {
+    static let application = AgentTaskStore(directory: URL.applicationSupportDirectory
+        .appendingPathComponent("AxForge", isDirectory: true)
+        .appendingPathComponent("AgentTasks", isDirectory: true))
+
     private let directory: URL
     init(directory: URL) { self.directory = directory }
 
@@ -71,6 +81,32 @@ actor AgentTaskStore {
                 try persist(state)
                 throw AgentStateError.exhausted
             }
+        }
+    }
+
+    func acquireRoleLease(_ id: UUID) throws -> AgentRoleLease {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent(id.uuidString + ".role.lock").path
+        let descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw AgentTaskStoreError.lockFailed(errno) }
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            let failure = errno
+            if failure == EINTR { continue }
+            close(descriptor)
+            if failure == EWOULDBLOCK { throw AgentCoordinatorError.busy }
+            throw AgentTaskStoreError.lockFailed(failure)
+        }
+        return AgentRoleLease(descriptor: descriptor)
+    }
+
+    func recoverRoleAttempt(_ id: UUID) throws -> Bool {
+        let lease = try acquireRoleLease(id)
+        defer { withExtendedLifetime(lease) {} }
+        let state = try load(id)
+        guard let attempt = state.roleAttempts?.first(where: { $0.result == .pending }) else { return false }
+        return try update(id) { state in
+            try state.finishRole(attempt.id, result: .interrupted)
+            return true
         }
     }
 
@@ -105,6 +141,20 @@ actor AgentTaskStore {
               state.phase != .completed || state.requirements.isSubset(of: Set(state.evidence.keys))
         else { throw AgentStateError.invalidBudget }
         return state
+    }
+
+    func recoverUnfinishedRoles() throws -> Int {
+        var failures = 0
+        for report in try reports().reports where report.roleAttempts?.contains(where: { $0.result == .pending }) == true {
+            do {
+                _ = try recoverRoleAttempt(report.taskID)
+            } catch AgentCoordinatorError.busy {
+                // Another coordinator or process still owns the invocation.
+            } catch {
+                failures += 1
+            }
+        }
+        return failures
     }
 
     func reports() throws -> (reports: [AgentStopReport], unreadable: Int) {

@@ -298,3 +298,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - `c4b82e3` の作業キューは [Core 53100697656](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100697656) と [IPA 53100697664](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100697664) に合格。
 - ロール予算・提案履歴の実装HEADは `5a78bdc79d312e4b437ea0b8084ee4138174ff0b`。[Core 53100973289](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100973289) は成功。[IPA 53100973230](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100973230) は成功。[署名なし成果物](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53100973230/artifacts/18385728125) を生成した。Core のロール生成は模擬入力。固定モデルによる構造化出力、会話用チェックポイントの端末回帰、実際のActions再試行は実環境未検証。
 - 再開地点は、保存済みのロール試行を強制終了後に照合して中断として確定する処理と、Planner・Guardian・Coderを実作業キューに順次接続する工程。Workflow dispatch、RAGのロール入力への統合、iOS分割推論、会話・操作画面、通常5周・最終10周は未完了。配布は No-Go。
+
+### Phase D ロール試行の起動時復旧と作業内の実行順
+
+- 基準 `f1758d95`。ロール実行中はプロセス間で共有するタスク単位のリースを保持する。アプリ起動時、実行者のリースが解放済みの未確定ロールを中断に更新する。試行履歴・予算・タスク状態は保持する。GitHub書き込みやActionsの未確定操作はこの経路では扱わない。
+- 実装中の作業単位から Coder → Reviewer → Guardian の次ロールを決定する。現在のコミットと作業に一致する提案を渡す。Reviewer が承認を返さない場合は後続へ進まない。検証時に保存済みの次ロールと照合し、別の処理で状態が変わっていれば要求を拒否する。
+- この経路は提案まで。実差分に紐付けた事前承認、否決内容からの再計画、Planner と作業開始の接続、UI起動、自動ループ、端末でのロール推論・強制終了検証は残る。Phase C dispatch、E〜Iの残項目も未完了。配布は No-Go。

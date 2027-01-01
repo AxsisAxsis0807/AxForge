@@ -88,6 +88,29 @@ enum AgentNativeRoleRunner {
 }
 
 extension AgentCoordinator {
+    private struct WorkInput: Encodable {
+        let source: String
+        let earlierProposals: [AgentBoundRoleResponse]
+    }
+
+    func executeNextImplementationRole(taskID: UUID, revision: String, source: String,
+                                       contextLimit: Int, maximumNewTokens: Int, maximumOutputBytes: Int) async throws
+        -> AgentBoundRoleResponse? {
+        guard let context = try await implementationRoleContext(taskID: taskID, revision: revision) else { return nil }
+        let payload = try JSONEncoder().encode(WorkInput(source: source, earlierProposals: context.proposals))
+        let request = AgentNativeRoleRequest(role: context.role, taskID: taskID, workID: context.unit.id,
+                                             revision: revision, phase: .implementing,
+                                             requirements: context.unit.requirements, evidence: context.evidence,
+                                             document: String(decoding: payload, as: UTF8.self),
+                                             contextLimit: contextLimit, maximumNewTokens: maximumNewTokens,
+                                             maximumOutputBytes: maximumOutputBytes)
+        return try await executeRole(taskID: taskID, workID: context.unit.id, role: context.role,
+                                     revision: revision, phase: .implementing,
+                                     requirements: context.unit.requirements, followSchedule: true) {
+            try await AgentNativeRoleRunner.run(request)
+        }
+    }
+
     func executeNativeRole(_ request: AgentNativeRoleRequest) async throws -> AgentBoundRoleResponse {
         try await executeRole(taskID: request.taskID, workID: request.workID, role: request.role,
                               revision: request.revision, phase: request.phase,

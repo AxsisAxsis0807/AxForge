@@ -118,6 +118,21 @@ struct AgentTaskState: Codable {
         phase = .implementing
     }
 
+    // Proposals advance this review sequence only. They do not authorize writing a patch.
+    func nextImplementationRole(revision: String) throws -> AgentRole? {
+        guard phase == .implementing, !hasPendingAttempt, let activeWorkID else {
+            throw AgentStateError.invalidTransition
+        }
+        let proposals = (roleAttempts ?? []).filter {
+            $0.workID == activeWorkID && $0.revision == revision && $0.result == .proposed
+        }
+        guard let coder = proposals.lastIndex(where: { $0.role == .coder }) else { return .coder }
+        let review = proposals.suffix(from: coder + 1)
+        guard let reviewer = review.lastIndex(where: { $0.role == .reviewer }) else { return .reviewer }
+        guard proposals[reviewer].proposal?.reviewAccepted == true else { return nil }
+        return proposals.suffix(from: reviewer + 1).contains(where: { $0.role == .guardian }) ? nil : .guardian
+    }
+
     mutating func configureRoleBudget(_ limit: Int) throws {
         guard phase == .queued, roleBudget == nil, limit > 0 else {
             throw AgentStateError.invalidBudget

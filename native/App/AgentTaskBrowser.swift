@@ -7,9 +7,7 @@ struct AgentTaskBrowser: View {
     @State private var unreadable = 0
     @State private var loadFailed = false
 
-    private let store = AgentTaskStore(directory: URL.applicationSupportDirectory
-        .appendingPathComponent("AxForge", isDirectory: true)
-        .appendingPathComponent("AgentTasks", isDirectory: true))
+    private let store = AgentTaskStore.application
 
     var body: some View {
         NavigationStack {
