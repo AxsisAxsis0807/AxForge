@@ -1,0 +1,88 @@
+import Foundation
+
+struct AgentNativeRoleRequest {
+    let role: AgentRole
+    let taskID: UUID
+    let workID: UUID
+    let revision: String
+    let phase: AgentPhase
+    let requirements: Set<String>
+    let evidence: Set<String>
+    let document: String
+    let contextLimit: Int
+    let maximumNewTokens: Int
+    let maximumOutputBytes: Int
+}
+
+// Reuses the shared model and runner lifecycle. Task role invocations never
+// replace the user's resumable inference checkpoint.
+enum AgentNativeRoleRunner {
+    private struct Input: Encodable {
+        let role: String
+        let taskID: UUID
+        let workID: UUID
+        let revision: String
+        let requirementIDs: [String]
+        let evidenceReferences: [String]
+        let allowedActions: [AgentOperation]
+        let document: String
+    }
+
+    static func run(_ request: AgentNativeRoleRequest) async throws -> AgentBoundRoleResponse {
+        guard request.maximumOutputBytes > 0, !request.requirements.isEmpty,
+              request.revision.utf8.count == 40,
+              request.revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              AgentPermission.allows(.read, role: request.role, phase: request.phase) else {
+            throw AgentRolePromptError.invalidResponse
+        }
+        let operations: [AgentOperation] = [.read, .localReadOnlyTest, .proposePatch, .writeBranch, .triggerCI]
+        let input = Input(role: request.role.rawValue, taskID: request.taskID, workID: request.workID,
+                          revision: request.revision, requirementIDs: request.requirements.sorted(),
+                          evidenceReferences: request.evidence.sorted(),
+                          allowedActions: operations.filter {
+                              AgentPermission.allows($0, role: request.role, phase: request.phase)
+                          }, document: request.document)
+        let payload = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
+        let id = UUID()
+        let generation = GenerationRequest(id: id, messages: [
+            ModelMessage(role: .system, content: AgentRolePrompt.boundInstruction(for: request.role)),
+            ModelMessage(role: .user, content: payload)
+        ], maxNewTokens: request.maximumNewTokens, contextLimit: request.contextLimit)
+
+        try Task.checkCancellation()
+        let inference = NativeInference.shared
+        let events = await inference.generate(generation, persistsCheckpoint: false)
+        var output = ""
+        var outputBytes = 0
+        do {
+            for try await event in events {
+                try Task.checkCancellation()
+                switch event {
+                case .textDelta(let delta):
+                    guard delta.utf8.count <= request.maximumOutputBytes - outputBytes else {
+                        throw AgentRolePromptError.oversized
+                    }
+                    outputBytes += delta.utf8.count
+                    output += delta
+                case .finished(.cancelled):
+                    throw CancellationError()
+                case .finished(.failed(let reason)):
+                    throw InferenceFailure(detail: reason)
+                case .finished(.eos), .finished(.limit):
+                    return try AgentRolePrompt.decodeBound(output, role: request.role, taskID: request.taskID,
+                                                           workID: request.workID, revision: request.revision,
+                                                           phase: request.phase, allowedRequirements: request.requirements,
+                                                           knownEvidence: request.evidence,
+                                                           maximumBytes: request.maximumOutputBytes)
+                case .inputIDs, .token:
+                    break
+                }
+            }
+            try Task.checkCancellation()
+            throw AgentRolePromptError.invalidResponse
+        } catch {
+            await inference.pause(requestID: id, reason: "Task role output interrupted.")
+            throw error
+        }
+    }
+}

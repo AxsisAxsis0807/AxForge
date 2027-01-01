@@ -27,7 +27,7 @@ actor NativeInference {
     private(set) var status = InferenceStatus.idle
     private var lease: UUID?
     private var discardLoadingSession = false
-    private var active: (id: UUID, control: RunControl, task: Task<Void, Never>)?
+    private var active: (id: UUID, control: RunControl, task: Task<Void, Never>, persistsCheckpoint: Bool)?
 
     private init() {}
 
@@ -69,14 +69,16 @@ actor NativeInference {
         }
     }
 
-    func generate(_ request: GenerationRequest, restoring saved: InferenceCheckpoint? = nil) -> AsyncThrowingStream<GenerationEvent, Error> {
+    func generate(_ request: GenerationRequest, restoring saved: InferenceCheckpoint? = nil,
+                  persistsCheckpoint: Bool = true) -> AsyncThrowingStream<GenerationEvent, Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: GenerationEvent.self)
         guard case .ready = status else {
             continuation.finish(throwing: InferenceFailure(detail: "Load the model and wait for it to be ready."))
             return stream
         }
         guard request.maxNewTokens > 0, request.maxNewTokens <= request.contextLimit,
-              (1...262_144).contains(request.contextLimit), !request.messages.isEmpty else {
+              (1...262_144).contains(request.contextLimit), !request.messages.isEmpty,
+              saved == nil || (persistsCheckpoint && saved?.request.id == request.id) else {
             continuation.finish(throwing: InferenceFailure(detail: "The requested input or context limit is invalid."))
             return stream
         }
@@ -85,7 +87,7 @@ actor NativeInference {
         do {
             record.state = .running
             record.stage = record.tokens.isEmpty ? "Prefill" : "Rebuilding decoder state"
-            try record.save()
+            if persistsCheckpoint { try record.save() }
         } catch {
             continuation.finish(throwing: error)
             return stream
@@ -97,19 +99,20 @@ actor NativeInference {
         }
         status = .generating(request.id)
         let task = Task {
-            let reason = await worker.generate(checkpoint, control: control, continuation: continuation)
+            let reason = await worker.generate(checkpoint, control: control, persistsCheckpoint: persistsCheckpoint,
+                                               continuation: continuation)
             active = nil
             if case .releasing = status {} else { status = .ready }
             continuation.yield(.finished(reason))
             continuation.finish()
         }
-        active = (request.id, control, task)
+        active = (request.id, control, task, persistsCheckpoint)
         return stream
     }
 
     func stop(requestID: UUID) async throws {
-        guard active?.id == requestID else { return }
-        try InferenceCheckpoint.markStopped(requestID)
+        guard let active, active.id == requestID else { return }
+        if active.persistsCheckpoint { try InferenceCheckpoint.markStopped(requestID) }
         await pause(requestID: requestID, reason: "Stopped by user.")
     }
 
@@ -246,14 +249,14 @@ private final class CPUExecutor: @unchecked Sendable {
         }
     }
 
-    func generate(_ checkpoint: InferenceCheckpoint, control: RunControl,
+    func generate(_ checkpoint: InferenceCheckpoint, control: RunControl, persistsCheckpoint: Bool,
                   continuation: AsyncThrowingStream<GenerationEvent, Error>.Continuation) async -> GenerationFinish {
         await withCheckedContinuation { completion in
             queue.async {
                 var record = checkpoint
                 let outcome: GenerationFinish
                 do {
-                    outcome = try self.run(&record, control, continuation)
+                    outcome = try self.run(&record, control, continuation, persistsCheckpoint: persistsCheckpoint)
                 } catch is CancellationError {
                     record.state = .paused
                     record.error = control.reason ?? "Generation was interrupted."
@@ -264,7 +267,7 @@ private final class CPUExecutor: @unchecked Sendable {
                     outcome = .failed(error.localizedDescription)
                 }
                 do {
-                    try record.save()
+                    if persistsCheckpoint { try record.save() }
                     completion.resume(returning: outcome)
                 } catch {
                     completion.resume(returning: .failed("Checkpoint save failed: \(error.localizedDescription)"))
@@ -274,7 +277,8 @@ private final class CPUExecutor: @unchecked Sendable {
     }
 
     private func run(_ record: inout InferenceCheckpoint, _ control: RunControl,
-                     _ continuation: AsyncThrowingStream<GenerationEvent, Error>.Continuation) throws -> GenerationFinish {
+                     _ continuation: AsyncThrowingStream<GenerationEvent, Error>.Continuation,
+                     persistsCheckpoint: Bool) throws -> GenerationFinish {
         let request = record.request
         guard let tokenizer else { throw InferenceFailure(detail: "Tokenizer is not loaded.") }
         let started = ProcessInfo.processInfo.systemUptime
@@ -339,7 +343,7 @@ private final class CPUExecutor: @unchecked Sendable {
                 next.stage = atEOS ? "EOS" : atLimit ? "Generation limit" : "Decode"
                 next.state = atEOS || atLimit ? .finished : .running
                 next.error = nil
-                try next.save()
+                if persistsCheckpoint { try next.save() }
                 record = next
             }
             continuation.yield(.token(token, count: count, elapsed: elapsed,
