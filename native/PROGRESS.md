@@ -215,3 +215,5 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 許可したワークフローID、対象ブランチ、コミットSHAの一致を要求する Run 検索・取得、実行試行ごとのジョブ・ステップ結果、成果物情報の読み取りを追加。キャンセル・タイムアウト等の GitHub conclusion は元の値を取得する。ページが不完全なら証跡として受理しない。
 - 残りはモックHTTPと実ワークフローでの検証、失敗ログ、pushとの重複を防ぐdispatch、再試行管理、完了証跡への接続。
 - 書き込みアダプタの [Agent Core 53090943616](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53090943616) は成功。Actions 読み取りには旧コミット・許可外ワークフローの拒否、ジョブ試行番号とタイムアウトの保持をモックで確認するチェックを追加。
+- HTTP モックで実際の GraphQL リクエストを検査し、固定エンドポイント、期待HEAD、対象リポジトリとブランチ、追加ファイルの Base64 を確認する。
+- [Agent Core 53091073295](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53091073295) で対象SHA・許可リスト・試行番号の読み取りチェックが成功した。対象 Run と照合済みの失敗ジョブに限りログ取得を追加。署名付きログURLに移る場合は認証ヘッダーを破棄し、転送先とサイズを制限する。署名付き実URLの動作は未検証。dispatch と再試行は引き続き未実装。

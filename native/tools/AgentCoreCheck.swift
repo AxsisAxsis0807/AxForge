@@ -206,7 +206,10 @@ import Foundation
             let writes = await remote.writes
             require(writes == 1)
         }
-        let actions = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [8]) { path, _ in
+        let actions = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [8], log: { id in
+            precondition(id == 4)
+            return "test log"
+        }) { path, _ in
             if path.last == "jobs" {
                 precondition(path == ["actions", "runs", "3", "attempts", "2", "jobs"])
                 return Data("""
@@ -222,6 +225,12 @@ import Foundation
         }
         let jobs = try await actions.jobs(runID: 3, workflow: 8, revision: revision)
         require(jobs.first?.conclusion == "timed_out")
+        let log = try await actions.failureLog(jobID: 4, runID: 3, workflow: 8, revision: revision)
+        require(log == "test log")
+        do {
+            _ = try await actions.failureLog(jobID: 5, runID: 3, workflow: 8, revision: revision)
+            fatalError("Accepted a log for a job outside the selected run")
+        } catch AgentActionsError.denied {}
         do {
             _ = try await actions.jobs(runID: 3, workflow: 8, revision: staleRevision)
             fatalError("Accepted a run from an old commit")
@@ -230,6 +239,34 @@ import Foundation
             _ = try await actions.run(id: 3, workflow: 9, revision: revision)
             fatalError("Accepted a workflow outside the allowlist")
         } catch AgentActionsError.denied {}
+        let wireRemote = try AgentGitHubWriteRemote(scope: scope, token: "test-only") { request in
+            precondition(request.url?.absoluteString == "https://api.github.com/graphql")
+            guard let body = request.httpBody,
+                  let json = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let query = json["query"] as? String else { fatalError("Missing GraphQL body") }
+            if query.contains("mutation") {
+                guard let variables = json["variables"] as? [String: Any],
+                      let input = variables["input"] as? [String: Any],
+                      let branch = input["branch"] as? [String: String],
+                      let fileChanges = input["fileChanges"] as? [String: Any],
+                      let additions = fileChanges["additions"] as? [[String: String]] else {
+                    fatalError("Missing GitHub mutation fields")
+                }
+                precondition(input["expectedHeadOid"] as? String == revision)
+                precondition(branch["branchName"] == "native/phase1")
+                precondition(branch["repositoryNameWithOwner"] == "owner/repository")
+                precondition(additions == [["path": change.path, "contents": change.after!.base64EncodedString()]])
+                return Data("""
+                    {"data":{"createCommitOnBranch":{"commit":{"oid":"\(staleRevision)"}}}}
+                    """.utf8)
+            }
+            return Data("""
+                {"data":{"repository":{"nameWithOwner":"owner/repository","viewerPermission":"WRITE",
+                "defaultBranchRef":{"name":"main"},"ref":{"target":{"oid":"\(revision)"}}}}}
+                """.utf8)
+        }
+        let created = try await wireRemote.create(operation)
+        require(created == staleRevision)
         print("Agent core checks passed")
     }
 }

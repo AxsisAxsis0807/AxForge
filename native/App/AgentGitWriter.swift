@@ -90,8 +90,9 @@ actor AgentGitHubWriteRemote: AgentGitWritingRemote {
     private let owner: String
     private let name: String
 
-    init(scope: AgentGitScope, token: String) throws {
-        let reader = try AgentGitReader(repository: scope.repository, token: token)
+    init(scope: AgentGitScope, token: String,
+         transport: (@Sendable (URLRequest) async throws -> Data)? = nil) throws {
+        let reader = try AgentGitReader(repository: scope.repository, token: token, transport: transport)
         let parts = scope.repository.split(separator: "/")
         self.reader = reader
         self.scope = scope

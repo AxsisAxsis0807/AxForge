@@ -45,18 +45,23 @@ actor AgentActionsReader {
 
     typealias Get = @Sendable ([String], [URLQueryItem]) async throws -> Data
     private let get: Get
+    private let log: (@Sendable (Int) async throws -> String)?
     private let branch: String
     private let allowedWorkflows: Set<Int>
 
     init(scope: AgentGitScope, allowedWorkflows: Set<Int>, token: String) throws {
         let reader = try AgentGitReader(repository: scope.repository, token: token)
-        self.init(branch: scope.branch, allowedWorkflows: allowedWorkflows) { path, query in
+        self.init(branch: scope.branch, allowedWorkflows: allowedWorkflows, log: { id in
+            try await reader.jobLog(id: id)
+        }) { path, query in
             try await reader.get(path, query: query)
         }
     }
 
-    init(branch: String, allowedWorkflows: Set<Int>, get: @escaping Get) {
+    init(branch: String, allowedWorkflows: Set<Int>, log: (@Sendable (Int) async throws -> String)? = nil,
+         get: @escaping Get) {
         self.get = get
+        self.log = log
         self.branch = branch
         self.allowedWorkflows = allowedWorkflows
     }
@@ -98,6 +103,15 @@ actor AgentActionsReader {
         let result = try JSONDecoder().decode(Artifacts.self, from: data)
         guard result.total_count == result.artifacts.count else { throw AgentActionsError.incompletePage }
         return result.artifacts
+    }
+
+    func failureLog(jobID: Int, runID: Int, workflow: Int, revision: String) async throws -> String {
+        let jobs = try await jobs(runID: runID, workflow: workflow, revision: revision)
+        guard let job = jobs.first(where: { $0.id == jobID }),
+              job.status == "completed",
+              ["failure", "timed_out", "cancelled", "startup_failure"].contains(job.conclusion ?? ""),
+              let log else { throw AgentActionsError.denied }
+        return try await log(jobID)
     }
 
     private func authorize(workflow: Int, revision: String) throws {

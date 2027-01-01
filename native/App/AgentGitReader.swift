@@ -7,14 +7,17 @@ enum AgentGitReadError: Error {
 final class AgentGitReader: NSObject, URLSessionTaskDelegate {
     private let token: String
     private let repository: String
+    private let transport: (@Sendable (URLRequest) async throws -> Data)?
 
-    init(repository: String, token: String) throws {
+    init(repository: String, token: String,
+         transport: (@Sendable (URLRequest) async throws -> Data)? = nil) throws {
         let parts = repository.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) } }), !token.isEmpty else {
             throw AgentGitReadError.invalidInput
         }
         self.repository = repository
         self.token = token
+        self.transport = transport
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -24,7 +27,7 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         completionHandler(nil)
     }
 
-    func get(_ segments: [String], query: [URLQueryItem] = []) async throws -> Data {
+    private func endpoint(_ segments: [String], query: [URLQueryItem] = []) throws -> URL {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         guard segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { throw AgentGitReadError.invalidInput }
         var url = URLComponents()
@@ -33,7 +36,18 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         url.percentEncodedPath = "/repos/" + repository + "/" + segments.map { $0.addingPercentEncoding(withAllowedCharacters: allowed)! }.joined(separator: "/")
         url.queryItems = query.isEmpty ? nil : query
         guard let endpoint = url.url else { throw AgentGitReadError.invalidInput }
-        return try await request(url: endpoint)
+        return endpoint
+    }
+
+    func get(_ segments: [String], query: [URLQueryItem] = []) async throws -> Data {
+        try await request(url: endpoint(segments, query: query))
+    }
+
+    func jobLog(id: Int) async throws -> String {
+        let url = try endpoint(["actions", "jobs", String(id), "logs"])
+        let data = try await request(url: url, allowLogRedirect: true)
+        guard let log = String(data: data, encoding: .utf8) else { throw AgentGitReadError.invalidResponse }
+        return log
     }
 
     func graphQL<T: Decodable>(_ query: String, variables: [String: Any], as type: T.Type) async throws -> T {
@@ -52,7 +66,7 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         let errors: [Failure]?
     }
 
-    private func request(url: URL, body: Data? = nil) async throws -> Data {
+    private func request(url: URL, body: Data? = nil, allowLogRedirect: Bool = false) async throws -> Data {
         var request = URLRequest(url: url)
         if let body {
             request.httpMethod = "POST"
@@ -62,6 +76,11 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        if let transport { return try await transport(request) }
+        return try await receive(request, allowLogRedirect: allowLogRedirect)
+    }
+
+    private func receive(_ request: URLRequest, allowLogRedirect: Bool) async throws -> Data {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
@@ -69,6 +88,15 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw AgentGitReadError.invalidResponse }
+        if allowLogRedirect, http.statusCode == 302,
+           let location = http.value(forHTTPHeaderField: "Location"),
+           let signed = URL(string: location), signed.scheme == "https",
+           signed.user == nil, signed.password == nil, signed.port == nil,
+           let host = signed.host?.lowercased(),
+           host.hasSuffix(".blob.core.windows.net") || host.hasSuffix(".actions.githubusercontent.com") {
+            // Use a fresh request without Authorization and refuse a second redirect.
+            return try await receive(URLRequest(url: signed), allowLogRedirect: false)
+        }
         guard http.statusCode == 200 else { throw AgentGitReadError.httpStatus(http.statusCode) }
         let limit = 2_000_000
         guard response.expectedContentLength <= Int64(limit) else { throw AgentGitReadError.oversized }
