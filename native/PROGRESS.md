@@ -169,3 +169,8 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 ## Parallel agent and partition checkpoint (2027-01-01)
 - Partition structural workflow run 53074563717 succeeded. CPU parity and sequential session experiments wired to Actions; actual parity and iPhone memory benefit pending. Full native executor unchanged.
 - Agent execution draft and isolated Swift state, atomic store, permission policy, findings/history, coordinator and core checks added. Explicit reconciliation records independently verified pending outcomes without retrying side effects. Current reconciliation requires an active phase; remote verification adapter, pending operation identity, pause/stop integration, role prompts, RAG, UI and actual model/GitHub integration remain pending. No claim of end-to-end functionality. Resume from coordinator tests and adapter contract. Retry limits remain configurable, proposed defaults not approved.
+
+### Partition external data correction
+- Run 53074875655 failed before inference: ORT rejected external data symlinks escaping the temporary graph directory.
+- Commit bace3c2fdc5a1f1a607f1958b68b08f9202d23d8 creates temporary graphs beside the original ONNX files and verified hardlinks to weights, with no weight duplication or security bypass. Retry run 53076504334 in progress at inspection; parity and RSS not yet established.
+- Agent core run 53076364871 succeeded (compilation and existing checks, not full integration). Allocator IPA run 53073603466 build job cancelled; no compiler failure established. Device memory validation pending.
