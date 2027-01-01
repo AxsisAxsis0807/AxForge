@@ -344,6 +344,31 @@ actor AgentCoordinator {
         }
     }
 
+    func nativeRoleKnowledge(taskID: UUID, role: AgentRole, requirementIDs: Set<String>,
+                             knowledge: AgentKnowledgeStore = .application) async throws -> AgentRoleKnowledgeContext {
+        let state = try await store.load(taskID)
+        guard let project = state.autonomy?.target.repository else { throw AgentKnowledgeError.invalidEntry }
+        let mandatory = try AgentRoleKnowledgeContext.mandatoryContext(from: state.instruction, required: state.requirements)
+        let query = (state.instruction?.requirements ?? []).filter { requirementIDs.contains($0.id) }
+            .map(\.description).joined(separator: "\n")
+        let optional: [AgentRoleKnowledgeContext.Reference]
+        do {
+            let index = try await knowledge.index()
+            optional = try AgentRoleKnowledgeContext.optionalContext(index: index, query: query, project: project, role: role)
+        } catch {
+            try Task.checkCancellation()
+            // The mandatory source is already validated. Record optional-search degradation and keep it.
+            try await store.update(taskID) { state in
+                state.recordFault(component: .knowledge, kind: .unavailable)
+                if let id = state.faults?.last?.id {
+                    state.finishFaultRecovery(id, outcome: "continued with mandatory requirements")
+                }
+            }
+            optional = []
+        }
+        return AgentRoleKnowledgeContext(mandatory: mandatory, optional: optional)
+    }
+
     func autonomousRepairPlannerInput(taskID: UUID, target: AgentFindingTarget, revision: String) async throws
         -> (AgentRepairContext, AgentBoundRoleResponse, [AgentInstruction.Requirement]) {
         let state = try await store.load(taskID)

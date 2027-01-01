@@ -58,6 +58,7 @@ struct AgentKnowledgeIndex {
         guard !tokens.isEmpty else { return [] }
         let ranked = entries.filter { entry in
             guard entry.verified, namespaces.contains(entry.namespace), entry.metadata?.active != false else { return false }
+            if entry.namespace == "Project", project == nil || entry.metadata?.project != project { return false }
             if let entryProject = entry.metadata?.project, entryProject != project { return false }
             if let roles = entry.metadata?.roles, !roles.isEmpty {
                 guard let role, roles.contains(role) else { return false }
@@ -108,5 +109,46 @@ struct AgentKnowledgeIndex {
             throw AgentKnowledgeError.budgetExceeded
         }
         return rules
+    }
+}
+
+struct AgentRoleKnowledgeContext: Codable, Sendable {
+    struct Reference: Codable, Sendable {
+        let id: String
+        let revision: String
+        let text: String
+    }
+
+    let mandatory: [AgentInstruction.Requirement]
+    let optional: [Reference]
+
+    static func mandatoryContext(from instruction: AgentInstruction?, required: Set<String>) throws -> [AgentInstruction.Requirement] {
+        guard let instruction else { throw AgentKnowledgeError.invalidEntry }
+        try instruction.validate(expectedMandatory: required)
+        let rules = instruction.requirements.filter(\.mandatory)
+        guard Set(rules.map(\.id)) == required else { throw AgentKnowledgeError.invalidEntry }
+        return rules
+    }
+
+    static func optionalContext(index: AgentKnowledgeIndex, query: String, project: String,
+                                role: AgentRole) throws -> [Reference] {
+        // Mandatory specification is sourced separately from the task checkpoint.
+        let namespaces: Set<String>
+        switch role {
+        case .planner, .guardian: namespaces = ["Common", "AxForge", "Project", "Patterns"]
+        case .coder, .reviewer, .tester: namespaces = ["Common", "AxForge", "Project", "Patterns", "Debugging"]
+        case .debugger: namespaces = ["AxForge", "Project", "Debugging"]
+        case .git, .memory: return []
+        }
+        return try index.search(query: query, namespaces: namespaces, maximumBytes: 4_096,
+                                maximumResults: 4, project: project, role: role)
+            .filter { !containsCredentialMarker($0.text) && !containsCredentialMarker($0.id) }
+            .map { Reference(id: $0.id, revision: $0.revision, text: $0.text) }
+    }
+
+    private static func containsCredentialMarker(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return ["github_pat_", "ghp_", "gho_", "ghs_", "authorization:", "bearer ", "private key-----"]
+            .contains { lower.contains($0) }
     }
 }

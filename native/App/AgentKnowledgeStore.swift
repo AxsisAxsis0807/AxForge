@@ -1,6 +1,10 @@
 import Foundation
 
 actor AgentKnowledgeStore {
+    static let application = AgentKnowledgeStore(file: URL.applicationSupportDirectory
+        .appendingPathComponent("AxForge", isDirectory: true)
+        .appendingPathComponent("knowledge.json"))
+
     private let file: URL
     init(file: URL) { self.file = file }
 

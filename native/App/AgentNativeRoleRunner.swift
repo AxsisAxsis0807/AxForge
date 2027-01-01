@@ -27,9 +27,10 @@ enum AgentNativeRoleRunner {
         let evidenceReferences: [String]
         let allowedActions: [AgentOperation]
         let document: String
+        let knowledge: AgentRoleKnowledgeContext
     }
 
-    static func run(_ request: AgentNativeRoleRequest) async throws -> AgentBoundRoleResponse {
+    static func run(_ request: AgentNativeRoleRequest, knowledge: AgentRoleKnowledgeContext) async throws -> AgentBoundRoleResponse {
         guard request.maximumOutputBytes > 0, !request.requirements.isEmpty,
               request.revision.utf8.count == 40,
               request.revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
@@ -42,7 +43,7 @@ enum AgentNativeRoleRunner {
                           evidenceReferences: request.evidence.sorted(),
                           allowedActions: operations.filter {
                               AgentPermission.allows($0, role: request.role, phase: request.phase)
-                          }, document: request.document)
+                          }, document: request.document, knowledge: knowledge)
         let payload = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
         let id = UUID()
         let generation = GenerationRequest(id: id, messages: [
@@ -194,18 +195,17 @@ extension AgentCoordinator {
                                              document: String(decoding: payload, as: UTF8.self),
                                              contextLimit: contextLimit, maximumNewTokens: maximumNewTokens,
                                              maximumOutputBytes: maximumOutputBytes)
-        return try await executeRole(taskID: taskID, workID: context.unit.id, role: context.role,
-                                     revision: revision, phase: .implementing,
-                                     requirements: context.unit.requirements, followSchedule: true, patchID: context.patch?.id) {
-            try await AgentNativeRoleRunner.run(request)
-        }
+        return try await executeNativeRole(request, followSchedule: true, patchID: context.patch?.id)
     }
 
-    func executeNativeRole(_ request: AgentNativeRoleRequest) async throws -> AgentBoundRoleResponse {
-        try await executeRole(taskID: request.taskID, workID: request.workID, role: request.role,
-                              revision: request.revision, phase: request.phase,
-                              requirements: request.requirements) {
-            try await AgentNativeRoleRunner.run(request)
+    func executeNativeRole(_ request: AgentNativeRoleRequest, followSchedule: Bool = false,
+                           patchID: UUID? = nil) async throws -> AgentBoundRoleResponse {
+        let knowledge = try await nativeRoleKnowledge(taskID: request.taskID, role: request.role,
+                                                      requirementIDs: request.requirements)
+        return try await executeRole(taskID: request.taskID, workID: request.workID, role: request.role,
+                                     revision: request.revision, phase: request.phase,
+                                     requirements: request.requirements, followSchedule: followSchedule, patchID: patchID) {
+            try await AgentNativeRoleRunner.run(request, knowledge: knowledge)
         }
     }
 }

@@ -845,6 +845,30 @@ import Foundation
         require(handoff.contains("src/a.swift:1") && !handoff.contains("example"))
         try await checkIndependentRepair(checkpoint: plannedRepair, scope: scope, revision: staleRevision,
                                          path: change.path, directory: directory.appendingPathComponent("independent"))
+        rejects { _ = try AgentRoleKnowledgeContext.mandatoryContext(from: nil, required: ["A"]) }
+        let brokenKnowledgeURL = directory.appendingPathComponent("unreadable-knowledge.json")
+        let originalKnowledgeBytes = Data("{".utf8)
+        try originalKnowledgeBytes.write(to: brokenKnowledgeURL)
+        let broken = AgentKnowledgeStore(file: brokenKnowledgeURL)
+        let degraded = try await coordinator.nativeRoleKnowledge(taskID: planTaskID, role: .coder,
+                                                                  requirementIDs: ["A"], knowledge: broken)
+        require(degraded.mandatory.map(\.id) == ["A"] && degraded.optional.isEmpty)
+        let afterKnowledgeFault = try await store.report(planTaskID)
+        require(afterKnowledgeFault.faults?.last?.component == .knowledge)
+        let survivingKnowledge = try Data(contentsOf: brokenKnowledgeURL)
+        require(survivingKnowledge == originalKnowledgeBytes)
+        let isolated = try AgentKnowledgeIndex(entries: [
+            AgentKnowledgeEntry(id: "public", namespace: "Project", revision: revision, source: "verify",
+                                text: "Add the file", verified: true, metadata: .init(project: scope.repository, roles: [.coder])),
+            AgentKnowledgeEntry(id: "wrong", namespace: "Project", revision: revision, source: "verify",
+                                text: "Add the file", verified: true, metadata: .init(project: "other/repo", roles: [.coder])),
+            AgentKnowledgeEntry(id: "secret-marker", namespace: "Project", revision: revision, source: "verify",
+                                text: "Add the file; contains a Bearer marker", verified: true,
+                                metadata: .init(project: scope.repository, roles: [.coder]))
+        ])
+        let hints = try AgentRoleKnowledgeContext.optionalContext(index: isolated, query: "Add the file",
+                                                                  project: scope.repository, role: .coder)
+        require(hints.map(\.id) == ["public"])
         print("Agent core checks passed")
     }
 }
