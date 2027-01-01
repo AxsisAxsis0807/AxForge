@@ -4,7 +4,9 @@ import UserNotifications
 
 @MainActor
 final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
-    private let identifier = "com.axsis.axforge.native.inference.current"
+    private var identifier: String {
+        (Bundle.main.bundleIdentifier ?? "com.axsis.axforge.native") + ".inference.current"
+    }
     private var registered = false
     private static let logKey = "AxForgeExecutionLog"
     static func log(_ message: String) {
@@ -29,7 +31,13 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         Self.shared = self
-        if #available(iOS 26.0, *) {
+        Self.log("Runtime bundle=\(Bundle.main.bundleIdentifier ?? "missing"); permitted=\(Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") ?? "missing"); modes=\(Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") ?? "missing"); identifier=\(identifier)")
+        restoreDownloads()
+        return true
+    }
+
+    private func registerIfNeeded() {
+        if #available(iOS 26.0, *), !registered {
             registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { [weak self] task in
                 MainActor.assumeIsolated {
                     guard let self, let task = task as? BGContinuedProcessingTask, let id = self.active else {
@@ -57,9 +65,7 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
                 }
             }
         }
-        Self.log("Launch; background registration=\(registered)")
-        restoreDownloads()
-        return true
+        Self.log("Background registration=\(registered); identifier=\(identifier)")
     }
 
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
@@ -87,6 +93,7 @@ final class AxForgeLifecycle: NSObject, UIApplicationDelegate {
                 Self.log("Notification authorization: \(allowed)")
             } catch { Self.log("Notification authorization error: \(error)") }
         }
+        registerIfNeeded()
         if #available(iOS 26.0, *), registered {
             let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: "AxForge",
                                                            subtitle: "Generating with the fixed model")
