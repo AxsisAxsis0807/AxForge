@@ -39,12 +39,19 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: request)
+        defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw AgentGitReadError.invalidResponse }
         guard http.statusCode == 200 else { throw AgentGitReadError.httpStatus(http.statusCode) }
-        guard data.count <= 2_000_000 else { throw AgentGitReadError.oversized }
+        let limit = 2_000_000
+        guard response.expectedContentLength <= Int64(limit) else { throw AgentGitReadError.oversized }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw AgentGitReadError.oversized }
+            data.append(byte)
+        }
         return data
     }
 
