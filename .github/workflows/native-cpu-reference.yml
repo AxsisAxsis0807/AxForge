@@ -139,8 +139,12 @@ jobs:
           PY
       - name: Compare partition CPU inference
         run: |
-          python -u native/tools/reference-partition.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json" --limit 16 > "$RUNNER_TEMP/reference/partition.json.txt"
+          python -u native/tools/reference-partition.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json" --limit 16 --baseline "$RUNNER_TEMP/reference/cpu.json" > "$RUNNER_TEMP/reference/partition.json.txt"
           cat "$RUNNER_TEMP/reference/partition.json.txt"
+      - name: Compare sequential session release in a fresh process
+        run: |
+          python -u native/tools/reference-partition.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json" --limit 16 --baseline "$RUNNER_TEMP/reference/cpu.json" --sequential > "$RUNNER_TEMP/reference/partition-sequential.json.txt"
+          cat "$RUNNER_TEMP/reference/partition-sequential.json.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: native-fixed-cpu-reference
