@@ -92,6 +92,7 @@ jobs:
           test "$(lipo -archs "$app/Frameworks/onnxruntime.framework/onnxruntime")" = arm64
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" = com.axsis.axforge.native
           test "$(/usr/libexec/PlistBuddy -c 'Print BGTaskSchedulerPermittedIdentifiers:0' "$app/Info.plist")" = 'com.axsis.axforge.native.inference.*'
+          test "$(/usr/libexec/PlistBuddy -c 'Print BGTaskSchedulerPermittedIdentifiers:1' "$app/Info.plist")" = 'com.axsis.axforge.native.inference.current'
           test "$(/usr/libexec/PlistBuddy -c 'Print UIBackgroundModes:0' "$app/Info.plist")" = processing
       - name: Package and verify IPA
         run: |
