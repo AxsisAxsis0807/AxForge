@@ -22,6 +22,8 @@ struct AgentTaskState: Codable {
     private(set) var evidence: [String: String] = [:]
     private(set) var history: [AgentHistoryEntry] = []
     private(set) var findings: [AgentFinding] = []
+    // Optional for checkpoints written before revision-bound evidence was introduced.
+    private(set) var evidenceRevision: String?
     private(set) var stopReason: String?
     private(set) var resumePhase: AgentPhase?
 
@@ -56,27 +58,57 @@ struct AgentTaskState: Codable {
         }
         guard allowed.contains(next) else { throw AgentStateError.invalidTransition }
         if next == .completed {
-            guard requirements.allSatisfy({ evidence[$0]?.isEmpty == false }) else {
+            guard let evidenceRevision, hasCompletionEvidence(for: evidenceRevision) else {
                 throw AgentStateError.missingEvidence
             }
         }
         if next == .verifying || next == .investigating {
             evidence.removeAll()
+            evidenceRevision = nil
         }
         phase = next
     }
 
-    mutating func recordEvidence(requirement: String, reference: String) throws {
+    private func hasCompletionEvidence(for revision: String) -> Bool {
+        requirements.allSatisfy { requirement in
+            guard let reference = evidence[requirement] else { return false }
+            return hasPassingAudit(reference: reference, revision: revision)
+        }
+    }
+
+    private func hasPassingAudit(reference: String, revision: String) -> Bool {
+        history.contains {
+            ($0.kind == .audit || $0.kind == .finalAudit) && $0.revision == revision &&
+            $0.outcome == "passed" && $0.evidence.contains(reference)
+        }
+    }
+
+    // The host supplies the current revision and records independently verified audit outcomes.
+    mutating func recordEvidence(requirement: String, reference: String, currentRevision: String) throws {
         guard phase == .verifying || phase == .reviewing,
-              requirements.contains(requirement), !reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              requirements.contains(requirement), !reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              currentRevision.utf8.count == 40,
+              currentRevision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              hasPassingAudit(reference: reference, revision: currentRevision) else {
             throw AgentStateError.missingEvidence
+        }
+        if evidenceRevision != currentRevision {
+            evidence.removeAll()
+            evidenceRevision = currentRevision
         }
         evidence[requirement] = reference
     }
 
     mutating func beginAttempt(_ kind: AgentAttempt) throws {
         guard !hasPendingAttempt else { throw AgentStateError.pendingAttempt }
-        guard [.implementing, .verifying, .reviewing, .investigating].contains(phase) else {
+        let allowed: [AgentPhase]
+        switch kind {
+        case .audit: allowed = [.verifying, .reviewing]
+        case .finalAudit: allowed = [.reviewing]
+        case .repair, .alternativeRepair: allowed = [.implementing]
+        case .transientCI: allowed = [.verifying]
+        }
+        guard allowed.contains(phase) else {
             throw AgentStateError.invalidTransition
         }
         let used = attempts[kind, default: 0]
@@ -95,6 +127,7 @@ struct AgentTaskState: Codable {
         }
         guard findings.contains(finding) else { throw AgentStateError.staleApproval }
         evidence.removeAll()
+        evidenceRevision = nil
         phase = .implementing
     }
 

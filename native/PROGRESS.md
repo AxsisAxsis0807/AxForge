@@ -181,3 +181,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - チェックポイントの読み込み・変更・保存を単一 Store インスタンス内で直列化し、Coordinator が古い状態を非同期処理の後で上書きする経路を廃止。未確定の試行がある状態で新しい試行・通常遷移・再開を拒否。上限到達時はブロック状態を保存する。再検証・調査への移行時は以前の証跡を消去する。
 - Coordinator の停止・一時停止・再開は、同じ Coordinator で処理中の場合に busy を返す。操作中断の伝播と、複数 Store インスタンスや別プロセスで同じディレクトリを使う場合の排他は未統合。外部操作の結果記録を停止状態でも受理できるが、照合アダプタは未実装。
 - 次は Agent Core と IPA を確認。完了証跡の対象 HEAD・独立した検証元への紐付け、試行種別と対象問題の検証、異常終了時の外部操作照合を残す。Phase B〜I は未完了。固定モデル、Web、IPA 設定は本差分の対象外。配布判定は No-Go。
+
+### Phase A 完了証跡と試行種別
+
+- `fbbe715` の [Agent Core 53087313475](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53087313475) は成功。[IPA 53087313543](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53087313543) はこの記録時点で実行中。
+- 試行種別ごとに開始可能な工程を制限。完了には同一コミットの成功監査履歴に存在する参照が全必須要件に必要。旧チェックポイントの証跡は復号可能だが、進行中タスクの完了には再検証が必要。
+- 次はこの差分の Core と IPA を確認し、GitHub/Actions アダプタで監査結果の出所と現在 HEAD を検証する。完了直前の HEAD 再照合、要件と検査の対応確認、同一問題および差分の重複判定は残る。Phase B〜I は未完了。

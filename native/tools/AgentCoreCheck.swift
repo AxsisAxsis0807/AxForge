@@ -62,6 +62,21 @@ import Foundation
         } catch AgentStateError.invalidTransition {}
         let stopped = try await store.load(task.id)
         require(stopped.phase == .stopped)
+        var audited = try AgentTaskState(requirements: ["R1"], limits: limits)
+        try audited.transition(to: .planning)
+        try audited.transition(to: .implementing)
+        rejects { try audited.beginAttempt(.transientCI) }
+        try audited.transition(to: .verifying)
+        let revision = String(repeating: "a", count: 40)
+        rejects { try audited.recordEvidence(requirement: "R1", reference: "run/1", currentRevision: revision) }
+        try audited.beginAttempt(.audit)
+        try audited.recordOutcome(AgentHistoryEntry(kind: .audit, attempt: 1, revision: revision,
+                                                     summary: "Audit", outcome: "passed", evidence: ["run/1"]))
+        let staleRevision = String(repeating: "b", count: 40)
+        rejects { try audited.recordEvidence(requirement: "R1", reference: "run/1", currentRevision: staleRevision) }
+        try audited.recordEvidence(requirement: "R1", reference: "run/1", currentRevision: revision)
+        try audited.transition(to: .reviewing)
+        try audited.transition(to: .completed)
         print("Agent core checks passed")
     }
 }
