@@ -22,7 +22,13 @@ import Foundation
         let finding = AgentFinding(id: UUID(), revision: "a", path: "src/a.swift", firstLine: 1, lastLine: 2, excerpt: "example", evidence: ["test"], confidence: .high)
         try task.recordFinding(finding)
         try task.transition(to: .repairApproval)
-        let approval = AgentRepairApproval(findingID: finding.id, revision: "a", taskID: task.id)
+        let approval = AgentRepairApproval(finding: finding, taskID: task.id)
+        let altered = AgentFinding(id: finding.id, revision: finding.revision, path: finding.path,
+                                   firstLine: finding.firstLine, lastLine: finding.lastLine,
+                                   excerpt: "different code", evidence: finding.evidence, confidence: finding.confidence)
+        rejects { try task.approveRepair(approval, finding: altered, currentRevision: "a") }
+        let alteredApproval = AgentRepairApproval(finding: altered, taskID: task.id)
+        rejects { try task.approveRepair(alteredApproval, finding: altered, currentRevision: "a") }
         rejects { try task.approveRepair(approval, finding: finding, currentRevision: "b") }
         try task.approveRepair(approval, finding: finding, currentRevision: "a")
         try task.beginAttempt(.repair)
