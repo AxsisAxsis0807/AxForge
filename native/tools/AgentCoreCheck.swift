@@ -405,6 +405,14 @@ import Foundation
         let ignored = try disabled.search(query: "メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
                                           maximumResults: 4, project: "AxForge", role: .debugger)
         require(ignored.isEmpty)
+        let reportDirectory = directory.appendingPathComponent("task-list")
+        let reportStore = AgentTaskStore(directory: reportDirectory)
+        try await reportStore.create(documented)
+        let corrupt = reportDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        try Data("{".utf8).write(to: corrupt)
+        let listing = try await reportStore.reports()
+        require(listing.reports.map(\.taskID) == [documented.id] && listing.unreadable == 1)
+        require(FileManager.default.fileExists(atPath: corrupt.path))
         print("Agent core checks passed")
     }
 }

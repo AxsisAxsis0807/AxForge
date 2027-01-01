@@ -101,6 +101,22 @@ actor AgentTaskStore {
         return state
     }
 
+    func reports() throws -> (reports: [AgentStopReport], unreadable: Int) {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return ([], 0) }
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        var reports: [AgentStopReport] = []
+        var unreadable = 0
+        for file in files where file.pathExtension == "json" {
+            guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
+                  let state = try? load(id) else {
+                unreadable += 1
+                continue
+            }
+            reports.append(AgentStopReport(state: state))
+        }
+        return (reports.sorted { $0.taskID.uuidString < $1.taskID.uuidString }, unreadable)
+    }
+
     func report(_ id: UUID) throws -> AgentStopReport {
         AgentStopReport(state: try load(id))
     }

@@ -258,3 +258,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 固定モデル・ピン・既存の greedy 16 トークン合格条件を維持。CPU参照の logits と64状態をステップごとにランナーの一時領域に保存し、分割保持方式・逐次解放方式で型・形状・有限値と max absolute difference / RMSE / 不一致要素数を比較する。異なる生成文脈に分岐した後の数値は比較しない。成果物は数値結果を含み、テンソルスナップショットは含まない。
 - 比較は許容差を新設せず測定として記録する。RSS・時間はスナップショット I/O・比較込みなので純粋な推論速度ではない。次に CPU Actions の数値成果物を確認する。iOS 分割経路、停止・再開、ピークメモリ・速度・長時間安定性、iPhone 16e 実機、Phase H/I は未完了。
 - Phase F 初回 Core 53095279492 は検索フィールド配列の型推論でコンパイル失敗。配列の生成を分割して修正し、日本語検索・プロジェクト分離・未検証インポート・無効化の再検証を行う。
+
+### Phase H 保存済みタスクの読み取り UI
+
+- 既存診断画面とモデル操作を残し、ツールバーから保存済みタスクの一覧と詳細を開けるようにした。検証済み・未解決要件、GitHubの確定コミット・照合待ち、Actions状態、停止理由、折りたたみ式試行履歴を表示する。不正なチェックポイントの件数は明示する。
+- この画面は Application Support 内の AxForge/AgentTasks を読み取る。タスク作成・起動・停止ボタン、プロジェクト・会話・フォルダ・添付・RAG設定との統合は未実装。既存の会話データを移行していない。SwiftUI のコンパイルと実機の表示確認が必要。
+- Phase E の [Core 53095167532](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095167532) と Phase F 修正後の [Core 53095420524](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095420524) は成功。Phase G [固定 CPU 53095420506](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53095420506) は実行中。Phase H の Core では破損チェックポイントを削除せずに一覧読み込みを継続することを確認する。

@@ -13,6 +13,7 @@ struct AxForgeApp: App {
 struct DiagnosticView: View {
     @AppStorage("diagnosticCounter") private var counter = 0
     @State private var report = "Not tested"
+    @State private var showTasks = false
     @State private var pending = Set<ORTTest>()
     @State private var running: ORTTest?
     @State private var results: [ORTTest: ORTResult] = [:]
@@ -99,7 +100,14 @@ struct DiagnosticView: View {
                     Button("Run diagnostics") { report = Diagnostics.run() }
                     Text(report).textSelection(.enabled)
                 }
-            }.navigationTitle("AxForge Native")
+            }
+            .navigationTitle("AxForge Native")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("タスク", systemImage: "list.bullet.rectangle") { showTasks = true }
+                }
+            }
+            .sheet(isPresented: $showTasks) { AgentTaskBrowser() }
         }
     }
 }
