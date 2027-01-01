@@ -382,6 +382,9 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
 @implementation AxForgeCPU {
     Runtime _runtime;
     OrtSession *_embedding;
+    OrtSession *_stages[3];
+    NSArray<NSArray<NSString *> *> *_stageInputs;
+    NSArray<NSArray<NSString *> *> *_stageOutputs;
     OrtValue *_states[AxStateCount];
     AxStateSpec _specs[AxStateCount];
     OrtRunOptions *_run;
@@ -403,6 +406,15 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
 }
 
 - (NSString *)loadEmbedding:(NSString *)embedding decoder:(NSString *)decoder {
+    return [self loadEmbedding:embedding decoder:decoder stages:nil];
+}
+
+- (NSString *)loadEmbedding:(NSString *)embedding decoderStages:(NSArray<NSString *> *)stages {
+    if (stages.count != 3) return @"Expected three fixed decoder stages.";
+    return [self loadEmbedding:embedding decoder:nil stages:stages];
+}
+
+- (NSString *)loadEmbedding:(NSString *)embedding decoder:(NSString *)decoder stages:(NSArray<NSString *> *)stages {
     if (_runtime.env) return @"Sessions are already loaded.";
     _runtime.api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
     if (!_runtime.api || ![axforgeORTVersion() isEqualToString:@"1.30.0"]) {
@@ -428,29 +440,138 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
         return error;
     }
     Sample(_log, @"After embedding session creation", &_peak);
-    [self savePhase:@"Creating CPU decoder session"];
-    if (!Check(api, api->CreateSession(_runtime.env, decoder.fileSystemRepresentation,
-                                      _runtime.options, &_runtime.session), @"Create decoder session", &error)) {
-        Sample(_log, @"Decoder session creation failed", &_peak);
-        [self unload];
-        return error;
-    }
-    Sample(_log, @"After decoder session creation", &_peak);
-    size_t embedInputs, embedOutputs, decoderInputs, decoderOutputs;
+    size_t embedInputs, embedOutputs;
     if (!Check(api, api->SessionGetInputCount(_embedding, &embedInputs), @"Embedding input count", &error) ||
         !Check(api, api->SessionGetOutputCount(_embedding, &embedOutputs), @"Embedding output count", &error) ||
-        !Check(api, api->SessionGetInputCount(_runtime.session, &decoderInputs), @"Decoder input count", &error) ||
-        !Check(api, api->SessionGetOutputCount(_runtime.session, &decoderOutputs), @"Decoder output count", &error) ||
-        embedInputs != 1 || embedOutputs != 1 || decoderInputs != 68 || decoderOutputs != 65) {
+        embedInputs != 1 || embedOutputs != 1) {
         [self unload];
-        return error ?: @"Unexpected fixed graph input or output count.";
+        return error ?: @"Unexpected fixed embedding input or output count.";
+    }
+
+    if (stages) {
+        NSMutableArray *inputs = [NSMutableArray array];
+        NSMutableArray *outputs = [NSMutableArray array];
+        for (NSUInteger i = 0; i < stages.count; i++) {
+            NSString *phase = [NSString stringWithFormat:@"Creating CPU decoder stage %lu", (unsigned long)(i + 1)];
+            [self savePhase:phase];
+            if (!Check(api, api->CreateSession(_runtime.env, stages[i].fileSystemRepresentation,
+                                              _runtime.options, &_stages[i]), phase, &error)) break;
+            NSArray *ins = [self namesForSession:_stages[i] input:YES error:&error];
+            NSArray *outs = ins ? [self namesForSession:_stages[i] input:NO error:&error] : nil;
+            if (!outs) break;
+            [inputs addObject:ins];
+            [outputs addObject:outs];
+            Sample(_log, phase, &_peak);
+        }
+        if (outputs.count != 3) {
+            [self unload];
+            return error ?: @"Could not load fixed decoder stages.";
+        }
+        _stageInputs = [inputs copy];
+        _stageOutputs = [outputs copy];
+    } else {
+        [self savePhase:@"Creating CPU decoder session"];
+        if (!Check(api, api->CreateSession(_runtime.env, decoder.fileSystemRepresentation,
+                                          _runtime.options, &_runtime.session), @"Create decoder session", &error)) {
+            Sample(_log, @"Decoder session creation failed", &_peak);
+            [self unload];
+            return error;
+        }
+        Sample(_log, @"After decoder session creation", &_peak);
+        size_t decoderInputs, decoderOutputs;
+        if (!Check(api, api->SessionGetInputCount(_runtime.session, &decoderInputs), @"Decoder input count", &error) ||
+            !Check(api, api->SessionGetOutputCount(_runtime.session, &decoderOutputs), @"Decoder output count", &error) ||
+            decoderInputs != 68 || decoderOutputs != 65) {
+            [self unload];
+            return error ?: @"Unexpected fixed decoder input or output count.";
+        }
     }
     [self savePhase:@"CPU sessions loaded"];
     return nil;
 }
 
+- (NSArray<NSString *> *)namesForSession:(OrtSession *)session input:(BOOL)input error:(NSString *__strong *)error {
+    const OrtApi *api = _runtime.api;
+    size_t count = 0;
+    OrtStatus *status = input ? api->SessionGetInputCount(session, &count) : api->SessionGetOutputCount(session, &count);
+    if (!Check(api, status, @"Decoder stage tensor count", error)) return nil;
+    if (!count || count > 68) {
+        *error = @"Unexpected decoder stage tensor count.";
+        return nil;
+    }
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i = 0; i < count; i++) {
+        char *name = NULL;
+        status = input ? api->SessionGetInputName(session, i, _runtime.allocator, &name)
+                       : api->SessionGetOutputName(session, i, _runtime.allocator, &name);
+        BOOL ok = Check(api, status, @"Decoder stage tensor name", error);
+        NSString *text = name && ok ? [NSString stringWithUTF8String:name] : nil;
+        if (name) _runtime.allocator->Free(_runtime.allocator, name);
+        if (!text.length || [names containsObject:text]) {
+            if (ok) *error = @"Invalid or duplicate decoder stage tensor name.";
+            return nil;
+        }
+        [names addObject:text];
+    }
+    return names;
+}
+
+- (BOOL)runStages:(const char *const *)inputs feed:(const OrtValue *const *)feed
+          outputs:(const char *const *)outputs result:(OrtValue **)result error:(NSString *__strong *)error {
+    const OrtApi *api = _runtime.api;
+    NSMutableDictionary<NSString *, NSValue *> *available = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *final = [NSMutableDictionary dictionary];
+    NSMutableArray<NSValue *> *boundaries = [NSMutableArray array];
+    for (size_t i = 0; i < 68; i++) available[@(inputs[i])] = [NSValue valueWithPointer:feed[i]];
+    for (size_t i = 0; i < 65; i++) final[@(outputs[i])] = @(i);
+
+    BOOL ok = YES;
+    for (NSUInteger stage = 0; stage < 3 && ok; stage++) {
+        const char *inputNames[68], *outputNames[68];
+        const OrtValue *values[68];
+        OrtValue *produced[68] = {0};
+        NSArray<NSString *> *ins = _stageInputs[stage], *outs = _stageOutputs[stage];
+        NSString *phase = [NSString stringWithFormat:@"CPU decoder stage %lu", (unsigned long)(stage + 1)];
+        for (NSUInteger i = 0; i < ins.count; i++) {
+            inputNames[i] = ins[i].UTF8String;
+            values[i] = [available[ins[i]] pointerValue];
+            if (!values[i]) {
+                *error = [phase stringByAppendingString:@": missing input tensor"];
+                ok = NO;
+                break;
+            }
+        }
+        if (!ok) break;
+        for (NSUInteger i = 0; i < outs.count; i++) outputNames[i] = outs[i].UTF8String;
+        [self savePhase:phase];
+        ok = Check(api, api->Run(_stages[stage], _run, inputNames, values, ins.count,
+                                 outputNames, outs.count, produced), phase, error);
+        for (NSUInteger i = 0; i < outs.count; i++) {
+            OrtValue *value = produced[i];
+            NSString *name = outs[i];
+            NSNumber *index = final[name];
+            if (ok && (!value || available[name] || (index && result[index.unsignedIntegerValue]))) {
+                *error = [phase stringByAppendingString:@": missing or duplicate output tensor"];
+                ok = NO;
+            }
+            if (ok && index) {
+                result[index.unsignedIntegerValue] = value;
+            } else if (ok) {
+                NSValue *reference = [NSValue valueWithPointer:value];
+                available[name] = reference;
+                [boundaries addObject:reference];
+            } else if (value) {
+                api->ReleaseValue(value);
+            }
+        }
+        Sample(_log, phase, &_peak);
+    }
+    for (NSValue *boundary in boundaries) api->ReleaseValue(boundary.pointerValue);
+    return ok;
+}
+
 - (NSString *)beginGeneration {
-    if (!_runtime.session || _run) return @"Cannot start generation in the current state.";
+    if ((!_runtime.session && !_stages[2]) || _run) return @"Cannot start generation in the current state.";
     NSString *error = nil;
     [_cancelLock lock];
     _cancelled = NO;
@@ -537,7 +658,9 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
         feed[4 + i] = _states[i];
     }
     [self savePhase:[phase stringByAppendingString:@": decoder Run"]];
-    if (!Check(api, api->Run(rt.session, _run, inputs, feed, 68, outputs, 65, result), phase, &error) ||
+    BOOL decoded = _stages[2] ? [self runStages:inputs feed:feed outputs:outputs result:result error:&error]
+                             : Check(api, api->Run(rt.session, _run, inputs, feed, 68, outputs, 65, result), phase, &error);
+    if (!decoded ||
         !AxTensor(rt, result[0], ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, logitsDims, 3, @"Logits", &error) ||
         !Check(api, api->GetTensorMutableData(result[0], &logitBuffer), @"Read logits", &error)) goto done;
     for (size_t i = 0; i < AxStateCount; i++) {
@@ -545,6 +668,19 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
         if (spec.grows) spec.dims[2] = total;
         if (!AxTensor(rt, result[1 + i], ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, spec.dims, spec.rank,
                       [NSString stringWithUTF8String:spec.output], &error)) goto done;
+        if (_stages[2]) {
+            void *state = NULL;
+            if (!Check(api, api->GetTensorMutableData(result[1 + i], &state), @"Read state", &error)) goto done;
+            size_t elements = 1;
+            for (size_t dim = 0; dim < spec.rank; dim++) elements *= (size_t)spec.dims[dim];
+            const uint16_t *bits = state;
+            for (size_t element = 0; element < elements; element++) {
+                if ((bits[element] & 0x7c00) == 0x7c00) {
+                    error = [NSString stringWithFormat:@"Non-finite decoder state: %s", spec.output];
+                    goto done;
+                }
+            }
+        }
     }
     for (int64_t i = 0; i < AxVocabulary; i++) {
         float value = (float)((const _Float16 *)logitBuffer)[i];
@@ -638,6 +774,12 @@ done:
     [self finishGeneration];
     const OrtApi *api = _runtime.api;
     if (_runtime.session) api->ReleaseSession(_runtime.session);
+    for (size_t i = 0; i < 3; i++) {
+        if (_stages[i]) api->ReleaseSession(_stages[i]);
+        _stages[i] = NULL;
+    }
+    _stageInputs = nil;
+    _stageOutputs = nil;
     if (_embedding) api->ReleaseSession(_embedding);
     if (_runtime.options) api->ReleaseSessionOptions(_runtime.options);
     if (_runtime.env) api->ReleaseEnv(_runtime.env);

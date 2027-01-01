@@ -43,7 +43,10 @@ actor NativeInference {
         }
     }
 
+    static let partitionPreference = "nativePartitionedCPU"
+
     func load() async throws {
+        let partitioned = UserDefaults.standard.bool(forKey: Self.partitionPreference)
         guard canPrepare else { throw InferenceFailure(detail: "Model is in use.") }
         discardLoadingSession = false
         status = .loading
@@ -51,7 +54,7 @@ actor NativeInference {
             let store = try ModelStore.shared.get()
             let acquired = try await store.acquireModel()
             do {
-                try await worker.load(directory: acquired.directory)
+                try await worker.load(directory: acquired.directory, partitioned: partitioned)
                 try Task.checkCancellation()
                 if discardLoadingSession {
                     throw InferenceFailure(detail: "CPU sessions were released after a resource warning during loading.")
@@ -225,8 +228,9 @@ private final class CPUExecutor: @unchecked Sendable {
     private let queue = DispatchQueue(label: "org.axforge.native.cpu", qos: .userInitiated)
     private var tokenizer: NativeTokenizer?
     private let cpu = AxForgeCPU()
+    private var partitionWorkspace: NativePartitionWorkspace?
 
-    func load(directory: URL) async throws {
+    func load(directory: URL, partitioned: Bool) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 do {
@@ -236,14 +240,27 @@ private final class CPUExecutor: @unchecked Sendable {
                     let tokenizer = try NativeTokenizer(directory: directory, script: script)
                     _ = try tokenizer.stopIDs()
                     let embedding = directory.appendingPathComponent(PinnedModel.embeddings).path
-                    let decoder = directory.appendingPathComponent(PinnedModel.decoder).path
-                    if let error = self.cpu.loadEmbedding(embedding, decoder: decoder) {
-                        throw InferenceFailure(detail: error)
+                    let error: String?
+                    if partitioned {
+                        guard let recipe = Bundle.main.url(forResource: "qwenRecipe", withExtension: "json") else {
+                            throw InferenceFailure(detail: "The pinned partition recipe is missing.")
+                        }
+                        let workspace = try NativePartitionWorkspace.prepare(
+                            verifiedModelDirectory: directory, recipeData: Data(contentsOf: recipe),
+                            scratchParent: FileManager.default.temporaryDirectory
+                        )
+                        self.partitionWorkspace = workspace
+                        error = self.cpu.loadEmbedding(embedding, decoderStages: workspace.graphs.map(\.path))
+                    } else {
+                        let decoder = directory.appendingPathComponent(PinnedModel.decoder).path
+                        error = self.cpu.loadEmbedding(embedding, decoder: decoder)
                     }
+                    if let error { throw InferenceFailure(detail: error) }
                     self.tokenizer = tokenizer
                     continuation.resume()
                 } catch {
                     self.cpu.unload()
+                    self.partitionWorkspace = nil
                     continuation.resume(throwing: error)
                 }
             }
@@ -372,6 +389,7 @@ private final class CPUExecutor: @unchecked Sendable {
         await withCheckedContinuation { (completion: CheckedContinuation<Void, Never>) in
             queue.async {
                 self.cpu.unload()
+                self.partitionWorkspace = nil
                 self.tokenizer = nil
                 completion.resume()
             }
