@@ -9,6 +9,8 @@ struct AgentStopReport: Codable {
     let attempts: [AgentAttempt: Int]
     let limits: [AgentAttempt: Int]
     let resumePhase: AgentPhase?
+    let history: [AgentHistoryEntry]
+    let findings: [AgentFinding]
 
     init(state: AgentTaskState) {
         taskID = state.id
@@ -19,6 +21,8 @@ struct AgentStopReport: Codable {
         attempts = state.attempts
         limits = state.limits
         resumePhase = state.resumePhase
+        history = state.history
+        findings = state.findings
     }
 }
 
