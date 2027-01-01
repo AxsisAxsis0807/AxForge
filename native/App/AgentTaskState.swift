@@ -20,6 +20,8 @@ struct AgentTaskState: Codable {
     private(set) var phase: AgentPhase = .queued
     private(set) var attempts: [AgentAttempt: Int] = [:]
     private(set) var evidence: [String: String] = [:]
+    private(set) var history: [AgentHistoryEntry] = []
+    private(set) var findings: [AgentFinding] = []
     private(set) var stopReason: String?
     private(set) var resumePhase: AgentPhase?
 
@@ -80,8 +82,27 @@ struct AgentTaskState: Codable {
         guard approval.matches(finding, taskID: id, currentRevision: currentRevision) else {
             throw AgentStateError.staleApproval
         }
+        guard findings.contains(where: { $0.id == finding.id && $0.revision == finding.revision }) else { throw AgentStateError.staleApproval }
         evidence.removeAll()
         phase = .implementing
+    }
+
+    mutating func recordFinding(_ finding: AgentFinding) throws {
+        guard phase == .investigating, finding.firstLine > 0,
+              finding.lastLine >= finding.firstLine, !finding.evidence.isEmpty,
+              !findings.contains(where: { $0.id == finding.id }) else {
+            throw AgentStateError.invalidTransition
+        }
+        findings.append(finding)
+    }
+
+    mutating func recordOutcome(_ entry: AgentHistoryEntry) throws {
+        guard [.implementing, .verifying, .reviewing, .investigating].contains(phase),
+              entry.attempt > 0, entry.attempt == attempts[entry.kind],
+              !history.contains(where: { $0.kind == entry.kind && $0.attempt == entry.attempt }) else {
+            throw AgentStateError.invalidTransition
+        }
+        history.append(entry)
     }
 
     mutating func pause() throws {
@@ -104,4 +125,13 @@ struct AgentTaskState: Codable {
         resumePhase = nil
         stopReason = "Stopped by user"
     }
+}
+
+struct AgentHistoryEntry: Codable {
+    let kind: AgentAttempt
+    let attempt: Int
+    let revision: String
+    let summary: String
+    let outcome: String
+    let evidence: [String]
 }
