@@ -111,7 +111,7 @@ struct NativeConversationLibraryView: View {
             ForEach(selected.entries) { entry in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(entry.assistant ? "AxForge" : "ユーザー").font(.caption).foregroundStyle(.secondary)
-                    Text(entry.text).textSelection(.enabled)
+                    messageText(entry.text).textSelection(.enabled)
                     if entry.incomplete { Text("中断または未完了").font(.caption) }
                 }
             }
@@ -152,6 +152,12 @@ struct NativeConversationLibraryView: View {
                 }
             }
         }
+    }
+
+    private func messageText(_ source: String) -> Text {
+        guard let markdown = try? AttributedString(markdown: source,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return Text(source) }
+        return Text(markdown)
     }
 
     @discardableResult
@@ -197,40 +203,57 @@ struct NativeConversationLibraryView: View {
 
     private func importFile(_ result: Result<URL, Error>) {
         guard let id = conversation else { return }
-        do {
-            let url = try result.get()
-            let granted = url.startAccessingSecurityScopedResource()
-            defer { if granted { url.stopAccessingSecurityScopedResource() } }
-            let limit = 8 * 1024 * 1024
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            var data = Data()
-            while data.count <= limit {
-                guard let chunk = try handle.read(upToCount: min(65536, limit + 1 - data.count)), !chunk.isEmpty else { break }
-                data.append(chunk)
-            }
-            guard data.count <= limit else { throw InferenceFailure(detail: "添付文書は8 MiBまで読み込めます。") }
-            let pages: [AgentInstruction.Page]
-            if url.pathExtension.lowercased() == "pdf" {
-                guard let pdf = PDFDocument(data: data), (1...1000).contains(pdf.pageCount), !pdf.isLocked else {
-                    throw InferenceFailure(detail: "PDFを開けませんでした。")
+        Task { @MainActor in
+            do {
+                let url = try result.get()
+                let attachment = try await Task.detached(priority: .userInitiated) {
+                    try Self.readAttachment(url)
+                }.value
+                update {
+                    if let index = $0.conversations.firstIndex(where: { $0.id == id }) {
+                        $0.conversations[index].attachments.append(attachment)
+                    }
                 }
-                pages = AgentInstruction.extractPages(from: pdf)
-            } else {
-                guard let text = String(data: data, encoding: .utf8) else {
-                    throw InferenceFailure(detail: "UTF-8テキストを読み込めませんでした。")
-                }
-                pages = [.init(number: 1, text: text)]
+            } catch {
+                self.error = error.localizedDescription
             }
-            let attachment = NativeConversationLibrary.Attachment(id: UUID(), name: url.lastPathComponent, pages: pages)
-            update {
-                if let index = $0.conversations.firstIndex(where: { $0.id == id }) {
-                    $0.conversations[index].attachments.append(attachment)
-                }
-            }
-        } catch {
-            self.error = error.localizedDescription
         }
+    }
+
+    nonisolated private static func readAttachment(_ url: URL) throws -> NativeConversationLibrary.Attachment {
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        let limit = 8 * 1024 * 1024
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var data = Data()
+        while data.count <= limit {
+            guard let chunk = try handle.read(upToCount: min(65536, limit + 1 - data.count)), !chunk.isEmpty else { break }
+            data.append(chunk)
+        }
+        guard data.count <= limit else { throw InferenceFailure(detail: "添付文書は8 MiBまで読み込めます。") }
+        let pages: [AgentInstruction.Page]
+        if url.pathExtension.lowercased() == "pdf" {
+            guard let pdf = PDFDocument(data: data), (1...1000).contains(pdf.pageCount), !pdf.isLocked else {
+                throw InferenceFailure(detail: "PDFを開けませんでした。")
+            }
+            var extracted = [AgentInstruction.Page]()
+            var remaining = limit
+            for index in 0..<pdf.pageCount {
+                let text = autoreleasepool { pdf.page(at: index)?.string }
+                let bytes = text?.utf8.count ?? 0
+                guard bytes <= remaining else { throw InferenceFailure(detail: "PDFの抽出テキストが8 MiBを超えています。") }
+                remaining -= bytes
+                extracted.append(.init(number: index + 1, text: text))
+            }
+            pages = extracted
+        } else {
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw InferenceFailure(detail: "UTF-8テキストを読み込めませんでした。")
+            }
+            pages = [.init(number: 1, text: text)]
+        }
+        return NativeConversationLibrary.Attachment(id: UUID(), name: url.lastPathComponent, pages: pages)
     }
 
     private func send(_ selected: NativeConversationLibrary.Conversation) {

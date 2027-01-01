@@ -5,11 +5,27 @@ import UIKit
 @main
 struct AxForgeApp: App {
     @UIApplicationDelegateAdaptor(AxForgeLifecycle.self) private var lifecycle
+    @AppStorage("nativeStartupModelLoad") private var startupModelLoad = false
+    @AppStorage("nativeAppearance") private var appearance = "system"
+    @State private var startupLoadStatus = ""
     @State private var recoveryFailed = false
 
     var body: some Scene {
         WindowGroup {
-            DiagnosticView()
+            DiagnosticView(startupLoadStatus: startupLoadStatus)
+                .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+                .task {
+                    guard startupModelLoad else { return }
+                    startupLoadStatus = "保存済みモデルを読み込み中"
+                    do {
+                        try await NativeInference.shared.load()
+                        startupLoadStatus = "モデル読み込み済み"
+                    } catch is CancellationError {
+                        startupLoadStatus = "モデル読み込みを中断しました"
+                    } catch {
+                        startupLoadStatus = "起動時にモデルを読み込めませんでした。モデル診断から再試行できます。"
+                    }
+                }
                 .task {
                     do {
                         recoveryFailed = try await AgentTaskStore.application.recoverUnfinishedRoles() > 0
@@ -25,6 +41,9 @@ struct AxForgeApp: App {
 }
 
 struct DiagnosticView: View {
+    var startupLoadStatus = ""
+    @AppStorage("nativeStartupModelLoad") private var startupModelLoad = false
+    @AppStorage("nativeAppearance") private var appearance = "system"
     @AppStorage("diagnosticCounter") private var counter = 0
     @AppStorage(NativeInference.sequentialPreference) private var sequentialCPU = false
     @AppStorage(NativeInference.partitionPreference) private var partitionedCPU = false
@@ -99,6 +118,15 @@ struct DiagnosticView: View {
                 Section("Persistence") {
                     Text("Saved counter: \(counter)")
                     Button("Increment saved counter") { counter += 1 }
+                }
+                Section("設定") {
+                    Toggle("起動時に保存済みモデルを読み込む", isOn: $startupModelLoad)
+                    if !startupLoadStatus.isEmpty { Text(startupLoadStatus).font(.caption) }
+                    Picker("外観", selection: $appearance) {
+                        Text("端末設定").tag("system")
+                        Text("ライト").tag("light")
+                        Text("ダーク").tag("dark")
+                    }
                 }
                 ModelStorageSection()
                 Section("CPU推論方式") {

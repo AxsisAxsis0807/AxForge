@@ -14,7 +14,7 @@ struct NativeConversationLibrary: Codable {
         var incomplete: Bool
     }
 
-    struct Attachment: Identifiable, Codable {
+    struct Attachment: Identifiable, Codable, Sendable {
         let id: UUID
         let name: String
         let pages: [AgentInstruction.Page]

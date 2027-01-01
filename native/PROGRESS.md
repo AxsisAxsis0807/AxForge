@@ -578,3 +578,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 
 - 基準 `08709fc7509a7777255c914ec6f60e762fc1cd70`。添付文書のページと行範囲を選択し、原文を確認しながら要件・検証方法を登録できる。そのまま既存 `AgentInstruction` の原文・必須ID・ページ参照検証を通し、`AgentTaskStore` に未承認タスクとして保存する。初回の作業範囲承認はタスク画面の既存経路で行う。通常監査5・最終監査10を維持し、その他の上限は編集可能。
 - ここで接続したのはユーザーが行範囲を指定する準備経路。モデルによる自動要件抽出とGuardianとの照合、会話からの既存タスクへの即時遷移、プロジェクト設定・会話復旧は実装残。次は `AgentDocumentTaskView.swift` の保存前に原文から構造化要件を作る経路を追加し、承認範囲を変えずに起動設定へ繋ぐ。
+
+### Phase H 読み込み・表示・文書抽出の隔離
+
+- 会話ライブラリ実装 `08709fc7509a7777255c914ec6f60e762fc1cd70` の [Native IPA 53152440432](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152440432) は成功。会話ホスト検査も成功。[署名なしIPA 18405614747](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152440432/artifacts/18405614747)。
+- 文書タスク連携の実装 `890f18863f242d6766f9eb5de7e79941536e8065` は [Agent Core 53152671169](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152671169) と [Native IPA 53152671127](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152671127) を起動済み。
+- PDFのページ抽出をUIのタスクから分離し、元ファイルと抽出テキストを明示的な8 MiB上限で検査する。ページを無断で省略しない。会話のインラインMarkdown、端末・ライト・ダークの外観設定、保存済みモデルの起動時非同期ロード設定を追加。既存の手動起動を維持するため初期値はオフ。モデルの追加ダウンロードは開始しない。
+- ブロックを含むMarkdown、会話中心のメイン画面、プロジェクトとタスクの永続紐付け、会話中のOS中断からの復旧、要求抽出とGuardianの入力連携は残る。実機UIとモデルロード時の操作は未検証。仮完成未達、No-Go。
