@@ -49,7 +49,9 @@ struct AgentTaskState: Codable {
     }
 
     private var hasPendingAttempt: Bool {
-        gitOperations?.contains(where: { $0.commit == nil }) == true || attempts.contains { kind, count in
+        gitOperations?.contains(where: { $0.commit == nil }) == true ||
+        actionsObservations?.contains(where: { $0.retries?.contains(where: { $0.observedAttempt == nil }) == true }) == true ||
+        attempts.contains { kind, count in
             count > 0 && !history.contains { $0.kind == kind && $0.attempt == count }
         }
     }
@@ -224,6 +226,21 @@ struct AgentTaskState: Codable {
         return observation
     }
 
+    mutating func reserveActionsRetry(_ observationID: UUID, expectedAttempt: Int) throws -> AgentActionsObservation {
+        guard phase == .verifying, var observations = actionsObservations,
+              let index = observations.firstIndex(where: { $0.id == observationID }),
+              let run = observations[index].run, run.run_attempt == expectedAttempt,
+              run.status == "completed", run.conclusion == "startup_failure" else {
+            throw AgentStateError.invalidTransition
+        }
+        try beginAttempt(.transientCI)
+        let retry = AgentActionsRetry(id: UUID(), sourceAttempt: expectedAttempt,
+                                      budgetAttempt: attempts[.transientCI, default: 0], createdAt: Date())
+        observations[index].retries = (observations[index].retries ?? []) + [retry]
+        actionsObservations = observations
+        return observations[index]
+    }
+
     mutating func saveActions(_ observation: AgentActionsObservation) throws {
         guard var observations = actionsObservations,
               let index = observations.firstIndex(where: { $0.id == observation.id }),
@@ -242,6 +259,17 @@ struct AgentTaskState: Codable {
         if previous.run?.run_attempt == observation.run?.run_attempt {
             merged.jobs = observation.jobs ?? previous.jobs
             merged.artifacts = observation.artifacts ?? previous.artifacts
+        }
+        merged.retries = previous.retries
+        if let run = observation.run, var retries = previous.retries,
+           let pending = retries.firstIndex(where: { $0.observedAttempt == nil }),
+           run.run_attempt > retries[pending].sourceAttempt {
+            let budget = retries[pending].budgetAttempt
+            try recordOutcome(AgentHistoryEntry(kind: .transientCI, attempt: budget,
+                                                revision: observation.revision, summary: "New Actions attempt observed",
+                                                outcome: "observed", evidence: ["actions/run/\(run.id)/attempt/\(run.run_attempt)"]))
+            retries[pending].observedAttempt = run.run_attempt
+            merged.retries = retries
         }
         observations[index] = merged
         actionsObservations = observations

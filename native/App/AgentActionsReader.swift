@@ -52,23 +52,44 @@ actor AgentActionsReader {
     private let branch: String
     private let repository: String
     private let allowedWorkflows: Set<Int>
+    private let retryWorkflows: Set<Int>
+    private let rerun: (@Sendable (Int) async throws -> Void)?
 
-    init(scope: AgentGitScope, allowedWorkflows: Set<Int>, token: String) throws {
+    init(scope: AgentGitScope, allowedWorkflows: Set<Int>, retryWorkflows: Set<Int> = [], token: String) throws {
         let reader = try AgentGitReader(repository: scope.repository, token: token)
-        self.init(repository: scope.repository, branch: scope.branch, allowedWorkflows: allowedWorkflows, log: { id in
-            try await reader.jobLog(id: id)
-        }) { path, query in
+        self.init(repository: scope.repository, branch: scope.branch, allowedWorkflows: allowedWorkflows,
+                  retryWorkflows: retryWorkflows, rerun: { id in try await reader.rerunActions(id: id) },
+                  log: { id in try await reader.jobLog(id: id) }) { path, query in
             try await reader.get(path, query: query)
         }
     }
 
-    init(repository: String = "owner/repository", branch: String, allowedWorkflows: Set<Int>, log: (@Sendable (Int) async throws -> String)? = nil,
-         get: @escaping Get) {
+    init(repository: String = "owner/repository", branch: String, allowedWorkflows: Set<Int>,
+         retryWorkflows: Set<Int> = [], rerun: (@Sendable (Int) async throws -> Void)? = nil,
+         log: (@Sendable (Int) async throws -> String)? = nil, get: @escaping Get) {
         self.get = get
         self.log = log
         self.branch = branch
         self.repository = repository
         self.allowedWorkflows = allowedWorkflows
+        self.retryWorkflows = retryWorkflows
+        self.rerun = rerun
+    }
+
+    func authorizeRetry(_ observation: AgentActionsObservation) async throws {
+        guard observation.repository == repository, observation.branch == branch,
+              retryWorkflows.contains(observation.workflow), rerun != nil,
+              let last = observation.run else { throw AgentActionsError.denied }
+        let current = try await run(id: last.id, workflow: observation.workflow, revision: observation.revision)
+        guard current.run_attempt == last.run_attempt, current.status == "completed",
+              current.conclusion == "startup_failure" else { throw AgentActionsError.denied }
+    }
+
+    func sendRetry(_ observation: AgentActionsObservation) async throws {
+        try await authorizeRetry(observation)
+        guard let id = observation.run?.id, let rerun else { throw AgentActionsError.denied }
+        try Task.checkCancellation()
+        try await rerun(id)
     }
 
     func observe(_ observation: AgentActionsObservation) async throws -> AgentActionsObservation {
@@ -218,4 +239,13 @@ struct AgentActionsObservation: Codable, Sendable {
     var run: AgentActionsReader.Run?
     var jobs: [AgentActionsReader.Job]?
     var artifacts: [AgentActionsReader.Artifact]?
+    var retries: [AgentActionsRetry]?
+}
+
+struct AgentActionsRetry: Codable, Sendable {
+    let id: UUID
+    let sourceAttempt: Int
+    let budgetAttempt: Int
+    let createdAt: Date
+    var observedAttempt: Int?
 }

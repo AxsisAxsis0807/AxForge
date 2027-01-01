@@ -60,13 +60,19 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         return value
     }
 
+    func rerunActions(id: Int) async throws {
+        guard id > 0 else { throw AgentGitReadError.invalidInput }
+        _ = try await request(url: endpoint(["actions", "runs", String(id), "rerun"]),
+                              body: Data(), successStatus: 201)
+    }
+
     private struct GraphQLResponse<T: Decodable>: Decodable {
         struct Failure: Decodable { let message: String }
         let data: T?
         let errors: [Failure]?
     }
 
-    private func request(url: URL, body: Data? = nil, allowLogRedirect: Bool = false) async throws -> Data {
+    private func request(url: URL, body: Data? = nil, allowLogRedirect: Bool = false, successStatus: Int = 200) async throws -> Data {
         var request = URLRequest(url: url)
         if let body {
             request.httpMethod = "POST"
@@ -77,10 +83,10 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         if let transport { return try await transport(request) }
-        return try await receive(request, allowLogRedirect: allowLogRedirect)
+        return try await receive(request, allowLogRedirect: allowLogRedirect, successStatus: successStatus)
     }
 
-    private func receive(_ request: URLRequest, allowLogRedirect: Bool) async throws -> Data {
+    private func receive(_ request: URLRequest, allowLogRedirect: Bool, successStatus: Int = 200) async throws -> Data {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
@@ -105,7 +111,7 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
                 throw AgentGitReadError.invalidResponse
             }
         }
-        guard http.statusCode == 200 else { throw AgentGitReadError.httpStatus(http.statusCode) }
+        guard http.statusCode == successStatus else { throw AgentGitReadError.httpStatus(http.statusCode) }
         let limit = 2_000_000
         guard response.expectedContentLength <= Int64(limit) else { throw AgentGitReadError.oversized }
         var data = Data()

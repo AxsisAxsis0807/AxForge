@@ -413,6 +413,33 @@ import Foundation
         let listing = try await reportStore.reports()
         require(listing.reports.map(\.taskID) == [documented.id] && listing.unreadable == 1)
         require(FileManager.default.fileExists(atPath: corrupt.path))
+        let retryRemote = AgentRetryFixture(revision: staleRevision)
+        let retryReader = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [9], retryWorkflows: [9],
+                                             rerun: { id in try await retryRemote.rerun(id: id) }) { path, _ in
+            try await retryRemote.get(path)
+        }
+        let failed = try await reopened.refreshActions(taskID: concurrentID, operationID: operation.id,
+                                                        workflow: 9, actions: retryReader)
+        require(failed.run?.conclusion == "startup_failure")
+        do {
+            try await reopened.retryActions(taskID: concurrentID, observationID: failed.id, actions: retryReader)
+            fatalError("Expected a lost retry response")
+        } catch is URLError {}
+        let pendingRetry = try await store.load(concurrentID)
+        require(pendingRetry.attempts[.transientCI] == 1)
+        require(pendingRetry.actionsObservations?.last?.retries?.first?.observedAttempt == nil)
+        await retryRemote.revealAttempt()
+        try await reopened.control(taskID: concurrentID, .pause)
+        try await coordinator.reconcileActionsRetry(taskID: concurrentID, observationID: failed.id, actions: retryReader)
+        try await reopened.control(taskID: concurrentID, .resume)
+        let resumedRetry = try await store.load(concurrentID)
+        require(resumedRetry.actionsObservations?.last?.retries?.first?.observedAttempt == 2)
+        do {
+            try await reopened.retryActions(taskID: concurrentID, observationID: failed.id, actions: retryReader)
+            fatalError("Queued attempt was retried")
+        } catch AgentActionsError.denied {}
+        let retryCalls = await retryRemote.calls
+        require(retryCalls == 1)
         print("Agent core checks passed")
     }
 }
@@ -480,6 +507,38 @@ private actor AgentActionsObservationFixture {
             return Data(#"{"total_count":1,"artifacts":[{"id":6,"name":"output","size_in_bytes":8,"expired":false}]}"#.utf8)
         default:
             fatalError("Unexpected Actions endpoint")
+        }
+    }
+}
+
+private actor AgentRetryFixture {
+    let revision: String
+    private(set) var calls = 0
+    private var visible = false
+
+    init(revision: String) { self.revision = revision }
+
+    func rerun(id: Int) throws {
+        precondition(id == 89)
+        calls += 1
+        throw URLError(.networkConnectionLost)
+    }
+
+    func revealAttempt() { visible = true }
+
+    func get(_ path: [String]) throws -> Data {
+        let status = visible ? "queued" : "completed"
+        let conclusion = visible ? "null" : "\"startup_failure\""
+        let run = """
+            {"id":89,"workflow_id":9,"head_sha":"\(revision)","head_branch":"native/phase1","event":"push",
+            "status":"\(status)","conclusion":\(conclusion),"run_attempt":\(visible ? 2 : 1)}
+            """
+        switch path.last {
+        case "runs": return Data("{\"total_count\":1,\"workflow_runs\":[\(run)]}".utf8)
+        case "89": return Data(run.utf8)
+        case "jobs": return Data(#"{"total_count":0,"jobs":[]}"#.utf8)
+        case "artifacts": return Data(#"{"total_count":0,"artifacts":[]}"#.utf8)
+        default: fatalError("Unexpected endpoint")
         }
     }
 }

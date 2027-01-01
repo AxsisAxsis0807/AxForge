@@ -22,7 +22,10 @@ actor AgentCoordinator {
         busy = true
         defer { busy = false }
         try await store.update(taskID) { state in
-            guard state.gitOperations?.contains(where: { $0.commit == nil }) != true else {
+            guard state.gitOperations?.contains(where: { $0.commit == nil }) != true,
+                  state.actionsObservations?.contains(where: {
+                      $0.retries?.contains(where: { $0.observedAttempt == nil }) == true
+                  }) != true else {
                 throw AgentCoordinatorError.reconciliationRequired
             }
             try state.recordOutcome(outcome)
@@ -105,6 +108,57 @@ actor AgentCoordinator {
         }
     }
 
+    func retryActions(taskID: UUID, observationID: UUID, actions: AgentActionsReader) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        controlledTask = taskID
+        defer {
+            observationTask = nil
+            controlledTask = nil
+            interruptionRequested = false
+            busy = false
+        }
+        let state = try await store.load(taskID)
+        guard state.phase == .verifying,
+              let old = state.actionsObservations?.first(where: { $0.id == observationID }),
+              let attempt = old.run?.run_attempt else { throw AgentActionsError.denied }
+        try await actions.authorizeRetry(old)
+        try Task.checkCancellation()
+        guard !interruptionRequested else { throw CancellationError() }
+        let reservation = try await store.update(taskID) { state in
+            try state.reserveActionsRetry(observationID, expectedAttempt: attempt)
+        }
+        try Task.checkCancellation()
+        guard !interruptionRequested else { throw CancellationError() }
+        let work = Task {
+            try await actions.sendRetry(reservation)
+            let observed = try await actions.observe(reservation)
+            try await store.update(taskID) { state in try state.saveActions(observed) }
+            return observed
+        }
+        observationTask = work
+        _ = try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    // Read-only reconciliation also works with a paused or stopped checkpoint.
+    func reconcileActionsRetry(taskID: UUID, observationID: UUID, actions: AgentActionsReader) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        let state = try await store.load(taskID)
+        guard let previous = state.actionsObservations?.first(where: { $0.id == observationID }),
+              previous.retries?.contains(where: { $0.observedAttempt == nil }) == true else {
+            throw AgentCoordinatorError.reconciliationRequired
+        }
+        let observed = try await actions.observe(previous)
+        try Task.checkCancellation()
+        try await store.update(taskID) { state in try state.saveActions(observed) }
+    }
+
     func verifyActions(taskID: UUID, actions: AgentActionsReader, runID: Int, workflow: Int,
                        revision: String, requirements: [String: AgentActionsReader.Requirement],
                        finalAudit: Bool) async throws {
@@ -147,7 +201,7 @@ actor AgentCoordinator {
     func execute(taskID: UUID, role: AgentRole, operation: AgentOperation,
                  attempt: AgentAttempt, repair: AgentRepairIdentity? = nil,
                  perform: @escaping @Sendable () async throws -> AgentHistoryEntry) async throws {
-        guard operation != .writeBranch else { throw AgentCoordinatorError.denied }
+        guard operation != .writeBranch, operation != .triggerCI else { throw AgentCoordinatorError.denied }
         try await run(taskID: taskID, role: role, operation: operation, attempt: attempt, repair: repair) { _ in
             try await perform()
         }
