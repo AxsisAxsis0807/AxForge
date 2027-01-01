@@ -187,6 +187,18 @@ actor AgentCoordinator {
         }
     }
 
+    func stageCoderProposal(taskID: UUID, writer: AgentGitWriter, expectedHEAD: String) async throws {
+        let state = try await store.load(taskID)
+        guard state.phase == .implementing, let workID = state.activeWorkID,
+              let coder = state.latestCoder(workID: workID, revision: expectedHEAD),
+              let edits = coder.proposal?.edits else { throw AgentStateError.missingEvidence }
+        let patch = try await writer.prepareProposedEdits(taskID: taskID, expectedHEAD: expectedHEAD, edits: edits)
+        try Task.checkCancellation()
+        try await store.update(taskID) { state in
+            try state.stagePatchForReview(patch, coderAttemptID: coder.id)
+        }
+    }
+
     func implementationRoleContext(taskID: UUID, revision: String) async throws
         -> (role: AgentRole, unit: AgentWorkPlan.Unit, proposals: [AgentBoundRoleResponse],
             evidence: Set<String>, patch: AgentGitOperation?)? {

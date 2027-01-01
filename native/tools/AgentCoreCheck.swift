@@ -368,7 +368,8 @@ import Foundation
         let roleResponse = AgentBoundRoleResponse(role: .coder, taskID: documented.id, workID: workID,
                                                   revision: revision, summary: "変更案", requirementIDs: ["R5"],
                                                   evidenceReferences: ["test"], findings: [],
-                                                  proposedActions: [.proposePatch], unresolved: [])
+                                                  proposedActions: [.proposePatch], unresolved: [],
+                                                  edits: [.init(path: "native/App.swift", beforeSHA256: nil, replacement: "text")])
         let roleJSON = String(decoding: try JSONEncoder().encode(roleResponse), as: UTF8.self)
         _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
                                             revision: revision, phase: .implementing, allowedRequirements: ["R5"],
@@ -572,10 +573,16 @@ import Foundation
                                                revision: revision, phase: .implementing, requirements: ["A"]) {
             AgentBoundRoleResponse(role: .coder, taskID: planTaskID, workID: firstID, revision: revision,
                                    summary: "Proposed", requirementIDs: ["A"], evidenceReferences: [], findings: [],
-                                   proposedActions: [.proposePatch], unresolved: [])
+                                   proposedActions: [.proposePatch], unresolved: [],
+                                   edits: [.init(path: change.path, beforeSHA256: nil, replacement: "new")])
         }
-        try await coordinator.stagePatchForReview(taskID: planTaskID, writer: reviewWriter,
-                                                  expectedHEAD: revision, changes: [change])
+        let falseBase = AgentProposedEdit(path: change.path, beforeSHA256: String(repeating: "a", count: 64),
+                                          replacement: "new")
+        do {
+            _ = try await reviewWriter.prepareProposedEdits(taskID: planTaskID, expectedHEAD: revision, edits: [falseBase])
+            fatalError("Accepted a fabricated before hash")
+        } catch AgentGitWriteError.baseMismatch {}
+        try await coordinator.stageCoderProposal(taskID: planTaskID, writer: reviewWriter, expectedHEAD: revision)
         let staged = try await store.load(planTaskID)
         guard let reviewed = staged.patchReview?.patch else { fatalError("Missing staged patch") }
         for role: AgentRole in [.reviewer, .guardian] {

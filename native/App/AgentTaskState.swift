@@ -127,7 +127,7 @@ struct AgentTaskState: Codable {
         phase = .implementing
     }
 
-    private func latestCoder(workID: UUID, revision: String) -> AgentRoleAttemptRecord? {
+    func latestCoder(workID: UUID, revision: String) -> AgentRoleAttemptRecord? {
         roleAttempts?.last { $0.workID == workID && $0.revision == revision && $0.role == .coder && $0.result == .proposed }
     }
 
@@ -137,13 +137,14 @@ struct AgentTaskState: Codable {
         return review
     }
 
-    mutating func stagePatchForReview(_ patch: AgentGitOperation) throws {
+    mutating func stagePatchForReview(_ patch: AgentGitOperation, coderAttemptID: UUID? = nil) throws {
         guard phase == .implementing, !hasPendingAttempt, patch.taskID == id, patch.commit == nil,
               let workID = activeWorkID, let diff = patch.diff,
               diff.allSatisfy({ change in
                   [change.before, change.after].compactMap { $0 }.allSatisfy { String(data: $0, encoding: .utf8) != nil }
               }),
-              let coder = latestCoder(workID: workID, revision: patch.expectedHEAD) else {
+              let coder = latestCoder(workID: workID, revision: patch.expectedHEAD),
+              coderAttemptID == nil || coderAttemptID == coder.id else {
             throw AgentStateError.invalidTransition
         }
         if let review = currentPatchReview(revision: patch.expectedHEAD), review.matches(patch) { return }
@@ -246,6 +247,12 @@ struct AgentTaskState: Codable {
                   proposal.taskID == id, proposal.role == previous.role, proposal.revision == previous.revision,
                   AgentPermission.allows(.read, role: previous.role, phase: phase) else {
                 throw AgentStateError.invalidTransition
+            }
+            if let patchID = previous.patchID {
+                guard currentPatchReview(revision: previous.revision)?.patch.id == patchID,
+                      let unit = workPlan?.units.first(where: { $0.id == previous.workID }),
+                      Set(proposal.requirementIDs) == unit.requirements,
+                      proposal.reviewAccepted != nil else { throw AgentStateError.staleApproval }
             }
             if previous.role == .planner {
                 guard let plan = proposal.workPlan else { throw AgentStateError.missingEvidence }

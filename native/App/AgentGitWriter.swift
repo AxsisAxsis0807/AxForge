@@ -45,6 +45,30 @@ struct AgentGitWriter: Sendable {
         return operation
     }
 
+    func prepareProposedEdits(taskID: UUID, expectedHEAD: String,
+                              edits: [AgentProposedEdit]) async throws -> AgentGitOperation {
+        guard (1...100).contains(edits.count), edits.allSatisfy(\.valid),
+              Set(edits.map(\.path)).count == edits.count else { throw AgentGitOperationError.invalidChange }
+        let size = edits.reduce(0) { $0 + ($1.replacement?.utf8.count ?? 0) }
+        guard size <= 2_000_000 else { throw AgentGitOperationError.invalidChange }
+        let target = try await remote.target()
+        guard target.repository == scope.repository, target.canWrite else { throw AgentGitWriteError.targetMismatch }
+        try scope.validateWrite(repository: target.repository, branch: scope.branch, defaultBranch: target.defaultBranch,
+                                expectedRevision: expectedHEAD, currentRevision: target.head,
+                                paths: edits.map(\.path), phase: .implementing)
+        var changes: [AgentGitFileChange] = []
+        for edit in edits {
+            try Task.checkCancellation()
+            let before = try await remote.file(path: edit.path, revision: expectedHEAD)
+            guard before.map(AgentGitOperation.digest) == edit.beforeSHA256 else { throw AgentGitWriteError.baseMismatch }
+            changes.append(AgentGitFileChange(path: edit.path, before: before,
+                                              after: edit.replacement.map { Data($0.utf8) }))
+        }
+        return try AgentGitOperation(taskID: taskID, scope: scope, defaultBranch: target.defaultBranch,
+                                     expectedHEAD: expectedHEAD, observedHEAD: target.head,
+                                     phase: .implementing, changes: changes)
+    }
+
     // The coordinator calls this only after the operation has been reserved durably.
     func send(_ operation: AgentGitOperation) async throws -> String {
         try Task.checkCancellation()
