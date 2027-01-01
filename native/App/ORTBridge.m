@@ -414,9 +414,12 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
     _peak = 0;
     Sample(_log, @"Before CPU session creation", &_peak);
     [self savePhase:@"Creating CPU embedding session"];
+    [_log addObject:@"CPU memory profile: arena disabled; memory pattern disabled; graph and weights unchanged"];
     if (!Check(api, api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "AxForgeFixedModel", &_runtime.env),
                @"Create environment", &error) ||
         !Check(api, api->CreateSessionOptions(&_runtime.options), @"Create session options", &error) ||
+        !Check(api, api->DisableCpuMemArena(_runtime.options), @"Disable CPU memory arena", &error) ||
+        !Check(api, api->DisableMemPattern(_runtime.options), @"Disable memory pattern", &error) ||
         !Check(api, api->GetAllocatorWithDefaultOptions(&_runtime.allocator), @"Get CPU allocator", &error) ||
         !Check(api, api->CreateSession(_runtime.env, embedding.fileSystemRepresentation,
                                       _runtime.options, &_embedding), @"Create embedding session", &error)) {
