@@ -31,10 +31,13 @@ import Foundation
         rejects { try task.approveRepair(alteredApproval, finding: altered, currentRevision: "a") }
         rejects { try task.approveRepair(approval, finding: finding, currentRevision: "b") }
         try task.approveRepair(approval, finding: finding, currentRevision: "a")
-        try task.beginAttempt(.repair)
+        try task.beginAttempt(.repair, repair: AgentRepairIdentity(problem: "issue", change: "change"))
         rejects { try task.beginAttempt(.audit) }
         rejects { try task.transition(to: .verifying) }
         try task.recordOutcome(AgentHistoryEntry(kind: .repair, attempt: 1, revision: "a", summary: "repair", outcome: "failed", evidence: ["test"]))
+        let repeated = AgentRepairIdentity(problem: "issue", change: "change")
+        rejects { try task.beginAttempt(.alternativeRepair, repair: repeated) }
+        require(task.attempts[.alternativeRepair] == nil)
         try task.pause()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -76,7 +79,55 @@ import Foundation
         rejects { try audited.recordEvidence(requirement: "R1", reference: "run/1", currentRevision: staleRevision) }
         try audited.recordEvidence(requirement: "R1", reference: "run/1", currentRevision: revision)
         try audited.transition(to: .reviewing)
-        try audited.transition(to: .completed)
+        rejects { try audited.complete(currentRevision: staleRevision) }
+        let auditedID = audited.id
+        try await store.create(audited)
+        do {
+            try await coordinator.complete(taskID: auditedID) { staleRevision }
+            fatalError("Stale HEAD accepted")
+        } catch AgentStateError.missingEvidence {}
+        try await coordinator.complete(taskID: auditedID) { revision }
+        let completed = try await store.load(auditedID)
+        require(completed.phase == .completed)
+
+        var concurrent = try AgentTaskState(requirements: ["R2"], limits: limits)
+        try concurrent.transition(to: .planning)
+        try concurrent.transition(to: .implementing)
+        let concurrentID = concurrent.id
+        try await store.create(concurrent)
+        let otherStore = AgentTaskStore(directory: directory)
+        let identity = AgentRepairIdentity(problem: "R2", change: "candidate")
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let running = Task {
+            try await coordinator.execute(taskID: concurrentID, role: .git, operation: .writeBranch,
+                                          attempt: .repair, repair: identity) {
+                signal.yield(())
+                try await Task.sleep(nanoseconds: 20_000_000_000)
+                fatalError("Operation did not receive cancellation")
+            }
+        }
+        for await _ in started { break }
+        do {
+            try await otherStore.update(concurrentID) { state in
+                try state.beginAttempt(.repair, repair: identity)
+            }
+            fatalError("Another store started a pending operation")
+        } catch AgentStateError.pendingAttempt {}
+        try await coordinator.control(taskID: concurrentID, .pause)
+        do {
+            try await running.value
+            fatalError("Cancelled operation succeeded")
+        } catch is CancellationError {}
+        do {
+            try await coordinator.control(taskID: concurrentID, .resume)
+            fatalError("Resumed before reconciliation")
+        } catch AgentStateError.pendingAttempt {}
+        try await coordinator.reconcile(taskID: concurrentID, outcome: AgentHistoryEntry(
+            kind: .repair, attempt: 1, revision: revision, summary: "Checked remote state",
+            outcome: "cancelled", evidence: ["checked"]))
+        try await coordinator.control(taskID: concurrentID, .resume)
+        let resumed = try await otherStore.load(concurrentID)
+        require(resumed.phase == .implementing && resumed.history.count == 1)
         print("Agent core checks passed")
     }
 }

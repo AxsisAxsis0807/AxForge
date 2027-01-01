@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct AgentStopReport: Codable {
     let taskID: UUID
@@ -27,10 +28,10 @@ struct AgentStopReport: Codable {
 }
 
 enum AgentTaskStoreError: Error {
-    case alreadyExists
+    case alreadyExists, lockFailed(Int32)
 }
 
-// Use a single store per checkpoint directory. Read/modify/write never suspends.
+// The file lock serializes writers across store instances and processes.
 actor AgentTaskStore {
     private let directory: URL
     init(directory: URL) { self.directory = directory }
@@ -40,28 +41,44 @@ actor AgentTaskStore {
     }
 
     func create(_ state: AgentTaskState) throws {
-        guard !FileManager.default.fileExists(atPath: location(state.id).path) else {
-            throw AgentTaskStoreError.alreadyExists
+        try withLock(state.id) {
+            guard !FileManager.default.fileExists(atPath: location(state.id).path) else {
+                throw AgentTaskStoreError.alreadyExists
+            }
+            try persist(state)
         }
-        try persist(state)
     }
 
     func update<T: Sendable>(_ id: UUID,
                              _ mutate: @Sendable (inout AgentTaskState) throws -> T) throws -> T {
-        var state = try load(id)
-        do {
-            let result = try mutate(&state)
-            try persist(state)
-            return result
-        } catch AgentStateError.exhausted {
-            // Exhaustion intentionally records the blocked state and stop reason.
-            try persist(state)
-            throw AgentStateError.exhausted
+        try withLock(id) {
+            var state = try load(id)
+            do {
+                let result = try mutate(&state)
+                try persist(state)
+                return result
+            } catch AgentStateError.exhausted {
+                try persist(state)
+                throw AgentStateError.exhausted
+            }
         }
     }
 
-    private func persist(_ state: AgentTaskState) throws {
+    private func withLock<T>(_ id: UUID, _ body: () throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // The lock inode is separate from the checkpoint replaced by atomic writes.
+        let path = directory.appendingPathComponent(id.uuidString + ".lock").path
+        let descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw AgentTaskStoreError.lockFailed(errno) }
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_EX) != 0 {
+            let failure = errno
+            if failure != EINTR { throw AgentTaskStoreError.lockFailed(failure) }
+        }
+        return try body()
+    }
+
+    private func persist(_ state: AgentTaskState) throws {
         let data = try JSONEncoder().encode(state)
         try data.write(to: location(state.id), options: .atomic)
     }

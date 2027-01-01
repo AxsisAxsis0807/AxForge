@@ -10,7 +10,12 @@ enum AgentAttempt: String, Codable, CaseIterable, Sendable {
 }
 
 enum AgentStateError: Error {
-    case invalidTransition, invalidBudget, missingEvidence, exhausted, staleApproval, pendingAttempt
+    case invalidTransition, invalidBudget, missingEvidence, exhausted, staleApproval, pendingAttempt, duplicateRepair
+}
+
+struct AgentRepairIdentity: Codable, Sendable {
+    let problem: String
+    let change: String
 }
 
 struct AgentTaskState: Codable {
@@ -24,6 +29,7 @@ struct AgentTaskState: Codable {
     private(set) var findings: [AgentFinding] = []
     // Optional for checkpoints written before revision-bound evidence was introduced.
     private(set) var evidenceRevision: String?
+    private var repairs: [AgentRepairIdentity]?
     private(set) var stopReason: String?
     private(set) var resumePhase: AgentPhase?
 
@@ -51,22 +57,25 @@ struct AgentTaskState: Codable {
         case .planning: allowed = [.implementing]
         case .implementing: allowed = [.verifying]
         case .verifying: allowed = [.reviewing, .investigating]
-        case .reviewing: allowed = [.completed, .investigating, .verifying]
+        case .reviewing: allowed = [.investigating, .verifying]
         case .investigating: allowed = [.repairApproval, .blocked]
         case .blocked: allowed = [.investigating]
         case .repairApproval, .paused, .stopped, .completed: allowed = []
         }
         guard allowed.contains(next) else { throw AgentStateError.invalidTransition }
-        if next == .completed {
-            guard let evidenceRevision, hasCompletionEvidence(for: evidenceRevision) else {
-                throw AgentStateError.missingEvidence
-            }
-        }
         if next == .verifying || next == .investigating {
             evidence.removeAll()
             evidenceRevision = nil
         }
         phase = next
+    }
+
+    mutating func complete(currentRevision: String) throws {
+        guard phase == .reviewing, !hasPendingAttempt else { throw AgentStateError.invalidTransition }
+        guard evidenceRevision == currentRevision, hasCompletionEvidence(for: currentRevision) else {
+            throw AgentStateError.missingEvidence
+        }
+        phase = .completed
     }
 
     private func hasCompletionEvidence(for revision: String) -> Bool {
@@ -99,7 +108,7 @@ struct AgentTaskState: Codable {
         evidence[requirement] = reference
     }
 
-    mutating func beginAttempt(_ kind: AgentAttempt) throws {
+    mutating func beginAttempt(_ kind: AgentAttempt, repair: AgentRepairIdentity? = nil) throws {
         guard !hasPendingAttempt else { throw AgentStateError.pendingAttempt }
         let allowed: [AgentPhase]
         switch kind {
@@ -116,6 +125,22 @@ struct AgentTaskState: Codable {
             phase = .blocked
             stopReason = "Attempt budget exhausted: \(kind.rawValue)"
             throw AgentStateError.exhausted
+        }
+        if kind == .repair || kind == .alternativeRepair {
+            guard let repair,
+                  !repair.problem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !repair.change.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw AgentStateError.missingEvidence
+            }
+            var recorded = repairs ?? []
+            if kind == .alternativeRepair && !recorded.contains(where: { $0.problem == repair.problem }) {
+                throw AgentStateError.missingEvidence
+            }
+            guard !recorded.contains(where: { $0.change == repair.change }) else {
+                throw AgentStateError.duplicateRepair
+            }
+            recorded.append(repair)
+            repairs = recorded
         }
         attempts[kind] = used + 1
     }

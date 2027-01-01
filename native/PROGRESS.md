@@ -187,3 +187,11 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - `fbbe715` の [Agent Core 53087313475](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53087313475) は成功。[IPA 53087313543](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53087313543) はこの記録時点で実行中。
 - 試行種別ごとに開始可能な工程を制限。完了には同一コミットの成功監査履歴に存在する参照が全必須要件に必要。旧チェックポイントの証跡は復号可能だが、進行中タスクの完了には再検証が必要。
 - 次はこの差分の Core と IPA を確認し、GitHub/Actions アダプタで監査結果の出所と現在 HEAD を検証する。完了直前の HEAD 再照合、要件と検査の対応確認、同一問題および差分の重複判定は残る。Phase B〜I は未完了。
+
+### Phase A 停止・排他・HEAD・重複判定
+
+- 基準 `5afb1f4` の [Core 53087452970](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53087452970) と [IPA 53087452909](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53087452909) は成功。
+- 実行中の一時停止・停止要求を同一 Coordinator の処理 Task に伝播する。中断時は試行を未確定として保持し、照合後に再開する。中断は協調型で、送信済みの外部操作を取り消さない。アプリ側で単一 Coordinator を所有し、操作側がキャンセルを確認する必要がある。
+- Store の作成と更新にタスクID単位のファイルロックを追加。完了は専用 API で HEAD 解決結果と証跡を照合する。実際の GitHub 解決と外部操作の照合は Phase B/C の接続時に検証する。
+- 同じ変更識別子の再試行と、先行する問題記録がない代替修正を拒否。問題識別子と変更識別子は信頼するホストから受け取る。実質同一差分の正規化と外部操作アダプタによる識別子の生成は未統合。
+- 次は当該コミットの Core と IPA を照合し、Phase B の原子的コミット・操作台帳・切断時照合を接続。Phase C〜I、通常5周・最終10周、iPhone 16e 実機は未完了。配布は No-Go。
