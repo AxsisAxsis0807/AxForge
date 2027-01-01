@@ -33,6 +33,8 @@ struct AgentTaskState: Codable {
     private(set) var gitOperations: [AgentGitOperation]?
     private(set) var actionsObservations: [AgentActionsObservation]?
     private(set) var instruction: AgentInstruction?
+    private(set) var approvedRepair: AgentRepairApproval?
+    private(set) var approvedRepairTarget: AgentFindingTarget?
     private(set) var stopReason: String?
     private(set) var resumePhase: AgentPhase?
 
@@ -156,12 +158,25 @@ struct AgentTaskState: Codable {
         attempts[kind] = used + 1
     }
 
-    mutating func approveRepair(_ approval: AgentRepairApproval, finding: AgentFinding, currentRevision: String) throws {
+    mutating func startIndependentInvestigation() throws {
+        guard phase == .blocked || phase == .stopped else { throw AgentStateError.invalidTransition }
+        guard !hasPendingAttempt else { throw AgentStateError.pendingAttempt }
+        approvedRepair = nil
+        approvedRepairTarget = nil
+        evidence.removeAll()
+        evidenceRevision = nil
+        phase = .investigating
+    }
+
+    mutating func approveRepair(_ approval: AgentRepairApproval, finding: AgentFinding, currentRevision: String,
+                               currentTarget: AgentFindingTarget? = nil) throws {
         guard phase == .repairApproval else { throw AgentStateError.invalidTransition }
-        guard approval.matches(finding, taskID: id, currentRevision: currentRevision) else {
+        guard approval.matches(finding, taskID: id, currentRevision: currentRevision, currentTarget: currentTarget) else {
             throw AgentStateError.staleApproval
         }
         guard findings.contains(finding) else { throw AgentStateError.staleApproval }
+        approvedRepair = approval
+        approvedRepairTarget = currentTarget
         evidence.removeAll()
         evidenceRevision = nil
         phase = .implementing
@@ -237,6 +252,17 @@ struct AgentTaskState: Codable {
               finding.lastLine >= finding.firstLine, !finding.evidence.isEmpty,
               !findings.contains(where: { $0.id == finding.id }) else {
             throw AgentStateError.invalidTransition
+        }
+        guard let details = finding.details else { throw AgentStateError.missingEvidence }
+        do {
+            let required = [details.target.repository, details.target.branch, details.symptom, details.expected,
+                            details.actual, details.explanation, details.reproduction, details.impact]
+            let references = Set(history.filter { $0.revision == finding.revision }.flatMap(\.evidence))
+            guard required.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+                  Set(finding.evidence + details.directEvidence + details.opposingEvidence).isSubset(of: references),
+                  finding.confidence != .confirmed || !details.directEvidence.isEmpty else {
+                throw AgentStateError.missingEvidence
+            }
         }
         findings.append(finding)
     }

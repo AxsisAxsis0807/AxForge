@@ -12,6 +12,25 @@ enum AgentConfidence: String, Codable {
     case confirmed, high, uncertain
 }
 
+struct AgentFindingTarget: Codable, Equatable, Sendable {
+    let repository: String
+    let branch: String
+}
+
+struct AgentFindingDetails: Codable, Equatable, Sendable {
+    let target: AgentFindingTarget
+    let symptom: String
+    let expected: String
+    let actual: String
+    let explanation: String
+    let reproduction: String
+    let opposingEvidence: [String]
+    let directEvidence: [String]
+    let impact: String
+    let repairOptions: [String]
+    let unresolved: [String]
+}
+
 struct AgentFinding: Codable, Equatable {
     let id: UUID
     let revision: String
@@ -21,6 +40,7 @@ struct AgentFinding: Codable, Equatable {
     let excerpt: String
     let evidence: [String]
     let confidence: AgentConfidence
+    var details: AgentFindingDetails? = nil
 }
 
 struct AgentRepairApproval: Codable {
@@ -36,9 +56,11 @@ struct AgentRepairApproval: Codable {
         approvedFinding = finding
     }
 
-    func matches(_ finding: AgentFinding, taskID: UUID, currentRevision: String) -> Bool {
+    func matches(_ finding: AgentFinding, taskID: UUID, currentRevision: String,
+                 currentTarget: AgentFindingTarget? = nil) -> Bool {
         self.taskID == taskID && findingID == finding.id && approvedFinding == finding &&
         revision == finding.revision && revision == currentRevision &&
+        currentTarget != nil && finding.details?.target == currentTarget &&
         finding.confidence != .uncertain &&
         finding.firstLine > 0 && finding.lastLine >= finding.firstLine &&
         !finding.path.isEmpty && !finding.excerpt.isEmpty && !finding.evidence.isEmpty

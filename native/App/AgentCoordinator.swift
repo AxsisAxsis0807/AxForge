@@ -153,6 +153,28 @@ actor AgentCoordinator {
         }
     }
 
+    func startInvestigation(taskID: UUID) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        try await store.update(taskID) { state in
+            try state.startIndependentInvestigation()
+        }
+    }
+
+    func approveRepair(taskID: UUID, finding: AgentFinding, approval: AgentRepairApproval,
+                       writer: AgentGitWriter) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        let revision = try await writer.currentHEAD()
+        let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
+        try Task.checkCancellation()
+        try await store.update(taskID) { state in
+            try state.approveRepair(approval, finding: finding, currentRevision: revision, currentTarget: target)
+        }
+    }
+
     func write(taskID: UUID, writer: AgentGitWriter, expectedHEAD: String, changes: [AgentGitFileChange],
                problem: String, attempt: AgentAttempt) async throws {
         guard attempt == .repair || attempt == .alternativeRepair else { throw AgentCoordinatorError.denied }
@@ -203,6 +225,12 @@ actor AgentCoordinator {
         let count = try await store.update(taskID) { state in
             guard AgentPermission.allows(operation, role: role, phase: state.phase) else {
                 throw AgentCoordinatorError.denied
+            }
+            if let plan, let target = state.approvedRepairTarget {
+                guard target.repository == plan.repository, target.branch == plan.branch,
+                      state.approvedRepair?.revision == plan.expectedHEAD else {
+                    throw AgentStateError.staleApproval
+                }
             }
             try state.beginAttempt(attempt, repair: repair)
             let count = state.attempts[attempt, default: 0]

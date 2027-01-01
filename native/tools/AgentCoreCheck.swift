@@ -14,23 +14,33 @@ import Foundation
         try task.transition(to: .planning)
         try task.transition(to: .implementing)
         try task.transition(to: .verifying)
+        try task.beginAttempt(.audit)
+        try task.recordOutcome(AgentHistoryEntry(kind: .audit, attempt: 1, revision: "a",
+                                                  summary: "Observed", outcome: "failed", evidence: ["test"]))
         try task.transition(to: .reviewing)
         rejects { try task.transition(to: .completed) }
         try task.transition(to: .investigating)
         require(!AgentPermission.allows(.writeBranch, role: .git, phase: task.phase))
         require(AgentPermission.allows(.read, role: .debugger, phase: task.phase))
-        let finding = AgentFinding(id: UUID(), revision: "a", path: "src/a.swift", firstLine: 1, lastLine: 2, excerpt: "example", evidence: ["test"], confidence: .high)
+        let target = AgentFindingTarget(repository: "owner/repository", branch: "native/phase1")
+        let details = AgentFindingDetails(target: target, symptom: "Failure", expected: "Pass", actual: "Fail",
+                                          explanation: "Mismatch", reproduction: "Run test",
+                                          opposingEvidence: [], directEvidence: ["test"], impact: "Test",
+                                          repairOptions: ["Fix mismatch"], unresolved: [])
+        let finding = AgentFinding(id: UUID(), revision: "a", path: "src/a.swift", firstLine: 1, lastLine: 2, excerpt: "example", evidence: ["test"], confidence: .high, details: details)
         try task.recordFinding(finding)
         try task.transition(to: .repairApproval)
         let approval = AgentRepairApproval(finding: finding, taskID: task.id)
         let altered = AgentFinding(id: finding.id, revision: finding.revision, path: finding.path,
                                    firstLine: finding.firstLine, lastLine: finding.lastLine,
-                                   excerpt: "different code", evidence: finding.evidence, confidence: finding.confidence)
-        rejects { try task.approveRepair(approval, finding: altered, currentRevision: "a") }
+                                   excerpt: "different code", evidence: finding.evidence, confidence: finding.confidence, details: details)
+        rejects { try task.approveRepair(approval, finding: altered, currentRevision: "a", currentTarget: target) }
         let alteredApproval = AgentRepairApproval(finding: altered, taskID: task.id)
-        rejects { try task.approveRepair(alteredApproval, finding: altered, currentRevision: "a") }
-        rejects { try task.approveRepair(approval, finding: finding, currentRevision: "b") }
-        try task.approveRepair(approval, finding: finding, currentRevision: "a")
+        rejects { try task.approveRepair(alteredApproval, finding: altered, currentRevision: "a", currentTarget: target) }
+        rejects { try task.approveRepair(approval, finding: finding, currentRevision: "b", currentTarget: target) }
+        let wrongTarget = AgentFindingTarget(repository: target.repository, branch: "other")
+        rejects { try task.approveRepair(approval, finding: finding, currentRevision: "a", currentTarget: wrongTarget) }
+        try task.approveRepair(approval, finding: finding, currentRevision: "a", currentTarget: target)
         try task.beginAttempt(.repair, repair: AgentRepairIdentity(problem: "issue", change: "change"))
         rejects { try task.beginAttempt(.audit) }
         rejects { try task.transition(to: .verifying) }
@@ -46,7 +56,7 @@ import Foundation
         task = try await store.load(task.id)
         require(task.phase == .paused)
         require(task.attempts[.repair] == 1)
-        require(task.history.count == 1 && task.findings.count == 1)
+        require(task.history.count == 2 && task.findings.count == 1)
         let coordinator = AgentCoordinator(store: store)
         let id = task.id
         try await coordinator.control(taskID: id, .resume)
@@ -65,6 +75,10 @@ import Foundation
         } catch AgentStateError.invalidTransition {}
         let stopped = try await store.load(task.id)
         require(stopped.phase == .stopped)
+        try await coordinator.startInvestigation(taskID: id)
+        let investigating = try await store.load(id)
+        require(investigating.phase == .investigating)
+        require(!AgentPermission.allows(.writeBranch, role: .git, phase: investigating.phase))
         var audited = try AgentTaskState(requirements: ["R1"], limits: limits)
         try audited.transition(to: .planning)
         try audited.transition(to: .implementing)
