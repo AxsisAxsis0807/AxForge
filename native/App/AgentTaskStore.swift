@@ -12,6 +12,7 @@ struct AgentStopReport: Codable {
     let resumePhase: AgentPhase?
     let history: [AgentHistoryEntry]
     let findings: [AgentFinding]
+    let gitOperations: [AgentGitOperation]?
 
     init(state: AgentTaskState) {
         taskID = state.id
@@ -24,6 +25,7 @@ struct AgentStopReport: Codable {
         resumePhase = state.resumePhase
         history = state.history
         findings = state.findings
+        gitOperations = state.gitOperations
     }
 }
 

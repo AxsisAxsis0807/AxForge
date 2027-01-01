@@ -197,3 +197,8 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 次は当該コミットの Core と IPA を照合し、Phase B の原子的コミット・操作台帳・切断時照合を接続。Phase C〜I、通常5周・最終10周、iPhone 16e 実機は未完了。配布は No-Go。
 
 - Core 53090194889 は操作クロージャに `@escaping` がなく型チェックで失敗。クロージャの宣言を修正し、修正コミットで再検証する。
+
+### Phase B 操作台帳の土台
+
+- Git操作ID、タスクID、リポジトリ、ブランチ、期待HEAD、変更パスと変更前後のSHA-256、確定コミットIDをチェックポイントに記録できるようにした。重複パス、古いHEAD、同一操作の再予約を拒否する。未確定操作があると新規試行・通常遷移・再開を拒否する。
+- 次は台帳の予約と試行カウンタを同じ更新で保存する書き込みアダプタを接続し、GitHubのリポジトリ・権限・HEADを照合してから expectedHeadOid 付きで変更を送る。切断時のリモート照合、未実行と証明できた場合の解決、実差分の記録、Phase C〜Iは未完了。

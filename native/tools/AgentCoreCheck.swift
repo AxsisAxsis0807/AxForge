@@ -99,6 +99,7 @@ import Foundation
         let identity = AgentRepairIdentity(problem: "R2", change: "candidate")
         let (started, signal) = AsyncStream<Void>.makeStream()
         let running = Task {
+            defer { signal.finish() }
             try await coordinator.execute(taskID: concurrentID, role: .git, operation: .writeBranch,
                                           attempt: .repair, repair: identity) {
                 signal.yield(())
@@ -106,7 +107,11 @@ import Foundation
                 fatalError("Operation did not receive cancellation")
             }
         }
-        for await _ in started { break }
+        var iterator = started.makeAsyncIterator()
+        guard await iterator.next() != nil else {
+            try await running.value
+            fatalError("Operation did not start")
+        }
         do {
             try await otherStore.update(concurrentID) { state in
                 try state.beginAttempt(.repair, repair: identity)
@@ -128,6 +133,38 @@ import Foundation
         try await coordinator.control(taskID: concurrentID, .resume)
         let resumed = try await otherStore.load(concurrentID)
         require(resumed.phase == .implementing && resumed.history.count == 1)
+        let scope = AgentGitScope(repository: "owner/repository", branch: "native/phase1",
+                                  allowedDirectories: ["native"])
+        let change = AgentGitFileChange(path: "native/App.swift", before: nil, after: Data("new".utf8))
+        let operation = try AgentGitOperation(taskID: concurrentID, scope: scope, defaultBranch: "main",
+                                              expectedHEAD: revision, observedHEAD: revision,
+                                              phase: .implementing, changes: [change])
+        rejects {
+            _ = try AgentGitOperation(taskID: concurrentID, scope: scope, defaultBranch: "main",
+                                      expectedHEAD: revision, observedHEAD: staleRevision,
+                                      phase: .implementing, changes: [change])
+        }
+        rejects {
+            _ = try AgentGitOperation(taskID: concurrentID, scope: scope, defaultBranch: "main",
+                                      expectedHEAD: revision, observedHEAD: revision,
+                                      phase: .implementing, changes: [change, change])
+        }
+        try await store.update(concurrentID) { state in
+            try state.reserveGitOperation(operation)
+        }
+        let pending = try await otherStore.report(concurrentID)
+        require(pending.gitOperations?.first?.id == operation.id && pending.gitOperations?.first?.commit == nil)
+        do {
+            try await otherStore.update(concurrentID) { state in
+                try state.reserveGitOperation(operation)
+            }
+            fatalError("Duplicate Git operation reserved")
+        } catch AgentGitOperationError.duplicateOperation {}
+        try await otherStore.update(concurrentID) { state in
+            try state.confirmGitOperation(operation.id, commit: staleRevision)
+        }
+        let confirmed = try await store.report(concurrentID)
+        require(confirmed.gitOperations?.first?.commit == staleRevision)
         print("Agent core checks passed")
     }
 }

@@ -30,6 +30,7 @@ struct AgentTaskState: Codable {
     // Optional for checkpoints written before revision-bound evidence was introduced.
     private(set) var evidenceRevision: String?
     private var repairs: [AgentRepairIdentity]?
+    private(set) var gitOperations: [AgentGitOperation]?
     private(set) var stopReason: String?
     private(set) var resumePhase: AgentPhase?
 
@@ -44,7 +45,7 @@ struct AgentTaskState: Codable {
     }
 
     private var hasPendingAttempt: Bool {
-        attempts.contains { kind, count in
+        gitOperations?.contains(where: { $0.commit == nil }) == true || attempts.contains { kind, count in
             count > 0 && !history.contains { $0.kind == kind && $0.attempt == count }
         }
     }
@@ -154,6 +155,31 @@ struct AgentTaskState: Codable {
         evidence.removeAll()
         evidenceRevision = nil
         phase = .implementing
+    }
+
+    // Persist this within the same checkpoint update that reserves the write attempt.
+    mutating func reserveGitOperation(_ operation: AgentGitOperation) throws {
+        guard phase == .implementing, operation.taskID == id, operation.commit == nil else {
+            throw AgentStateError.invalidTransition
+        }
+        var records = gitOperations ?? []
+        guard !records.contains(where: {
+            $0.commit == nil || $0.id == operation.id ||
+            ($0.repository == operation.repository && $0.branch == operation.branch &&
+             $0.expectedHEAD == operation.expectedHEAD && $0.changeIdentity == operation.changeIdentity)
+        }) else { throw AgentGitOperationError.duplicateOperation }
+        records.append(operation)
+        gitOperations = records
+    }
+
+    // Call only with the result of a trusted commit response or remote reconciliation.
+    mutating func confirmGitOperation(_ operationID: UUID, commit: String) throws {
+        guard var records = gitOperations,
+              let index = records.firstIndex(where: { $0.id == operationID }) else {
+            throw AgentGitOperationError.unknownOperation
+        }
+        try records[index].confirm(commit: commit)
+        gitOperations = records
     }
 
     mutating func recordFinding(_ finding: AgentFinding) throws {

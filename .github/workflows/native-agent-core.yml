@@ -17,5 +17,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile and run isolated core
         run: |
-          swiftc native/App/AgentTaskState.swift native/App/AgentTaskStore.swift native/App/AgentPermission.swift native/App/AgentCoordinator.swift native/App/AgentRolePrompt.swift native/App/AgentKnowledge.swift native/App/AgentKnowledgeStore.swift native/App/AgentGitScope.swift native/App/AgentGitReader.swift native/App/AgentGitCredentials.swift native/tools/AgentCoreCheck.swift -o "$RUNNER_TEMP/agent-core-check"
+          swiftc native/App/AgentTaskState.swift native/App/AgentTaskStore.swift native/App/AgentPermission.swift native/App/AgentCoordinator.swift native/App/AgentRolePrompt.swift native/App/AgentKnowledge.swift native/App/AgentKnowledgeStore.swift native/App/AgentGitScope.swift native/App/AgentGitOperation.swift native/App/AgentGitReader.swift native/App/AgentGitCredentials.swift native/tools/AgentCoreCheck.swift -o "$RUNNER_TEMP/agent-core-check"
           "$RUNNER_TEMP/agent-core-check"
