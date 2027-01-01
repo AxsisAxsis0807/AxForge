@@ -12,7 +12,7 @@ enum AgentConfidence: String, Codable {
     case confirmed, high, uncertain
 }
 
-struct AgentFinding: Codable {
+struct AgentFinding: Codable, Equatable {
     let id: UUID
     let revision: String
     let path: String
@@ -27,9 +27,17 @@ struct AgentRepairApproval: Codable {
     let findingID: UUID
     let revision: String
     let taskID: UUID
+    private let approvedFinding: AgentFinding?
+
+    init(finding: AgentFinding, taskID: UUID) {
+        findingID = finding.id
+        revision = finding.revision
+        self.taskID = taskID
+        approvedFinding = finding
+    }
 
     func matches(_ finding: AgentFinding, taskID: UUID, currentRevision: String) -> Bool {
-        self.taskID == taskID && findingID == finding.id &&
+        self.taskID == taskID && findingID == finding.id && approvedFinding == finding &&
         revision == finding.revision && revision == currentRevision &&
         finding.confidence != .uncertain &&
         finding.firstLine > 0 && finding.lastLine >= finding.firstLine &&
