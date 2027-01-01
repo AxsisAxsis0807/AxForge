@@ -179,6 +179,10 @@ actor AgentCoordinator {
     }
 
     // Called by the deterministic host policy after initial user authorization.
+    func configureTaskExecution(taskID: UUID, settings: AgentExecutionSettings) async throws {
+        try await store.update(taskID) { state in try state.configureExecution(settings) }
+    }
+
     func authorizeTaskAutonomy(taskID: UUID, userAuthorization: AgentAutonomyAuthorization,
                                roleBudget: Int? = nil) async throws {
         try await store.update(taskID) { state in
@@ -341,10 +345,11 @@ actor AgentCoordinator {
         if role != .coder { return ([], required, state.repairContext) }
         // Caller-selected paths are restricted by both the original instruction and initial authorization.
         let declared = Set(required.flatMap(\.paths))
-        guard !paths.isEmpty, paths.allSatisfy({ declared.contains($0) && authorization.allows($0) }) else {
+        let selected = paths.filter { declared.contains($0) }
+        guard !selected.isEmpty, selected.allSatisfy(authorization.allows) else {
             throw AgentStateError.staleApproval
         }
-        let source = try await writer.coderSources(paths: paths, expectedHEAD: revision)
+        let source = try await writer.coderSources(paths: selected, expectedHEAD: revision)
         return (source, required, state.repairContext)
     }
 

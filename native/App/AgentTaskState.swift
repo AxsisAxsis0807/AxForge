@@ -36,6 +36,7 @@ struct AgentTaskState: Codable {
     private(set) var workPlan: AgentWorkPlan?
     private(set) var repairContext: AgentRepairContext?
     private(set) var autonomy: AgentAutonomyAuthorization?
+    private(set) var executionSettings: AgentExecutionSettings?
     private(set) var specificationApproval: AgentSpecificationApproval?
     private(set) var independentInvestigation: Bool?
     private(set) var patchReview: AgentPatchReview?
@@ -87,6 +88,12 @@ struct AgentTaskState: Codable {
         let known = Set(instruction?.requirements.map(\.id) ?? Array(requirements))
         try plan.validate(required: requirements, known: known)
         workPlan = plan
+    }
+
+    mutating func configureExecution(_ settings: AgentExecutionSettings) throws {
+        guard autonomy != nil, settings.isValid, phase == .queued,
+              !hasPendingAttempt else { throw AgentStateError.invalidTransition }
+        executionSettings = settings
     }
 
     func nextAutonomousStep(revision: String, target: AgentFindingTarget) throws -> AgentAutonomousStep {

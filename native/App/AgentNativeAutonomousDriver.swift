@@ -33,6 +33,7 @@ extension AgentCoordinator {
         case .startPlanning, .startImplementation, .claimWork, .startVerification, .finishWork, .nextWork:
             try await advanceAutonomousCheckpoint(taskID: taskID, step: state.step, revision: revision, target: target)
         case .proposePlan:
+            try await prepareAutonomousInference()
             _ = try await proposeNativeWorkPlan(taskID: taskID, writer: writer, contextLimit: policy.contextLimit,
                                                 maximumNewTokens: policy.maximumNewTokens,
                                                 maximumOutputBytes: policy.maximumOutputBytes)
@@ -42,6 +43,7 @@ extension AgentCoordinator {
             guard impact == .withinApprovedRequirements else { return .requiresUserDecision }
             try await acceptAutonomousPlannerProposal(taskID: taskID, attemptID: id, writer: writer, impact: impact)
         case .runRole:
+            try await prepareAutonomousInference()
             guard try await executeNextAutonomousRole(taskID: taskID, writer: writer, sourcePaths: policy.sourcePaths,
                                                       contextLimit: policy.contextLimit,
                                                       maximumNewTokens: policy.maximumNewTokens,
@@ -91,5 +93,14 @@ extension AgentCoordinator {
             return .quiescent(state.step)
         }
         return .advanced
+    }
+
+    private func prepareAutonomousInference() async throws {
+        let native = NativeInference.shared
+        switch await native.status {
+        case .ready: return
+        case .idle, .failed: try await native.load()
+        default: throw AgentCoordinatorError.busy
+        }
     }
 }

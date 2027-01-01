@@ -1,0 +1,65 @@
+import Foundation
+
+actor AgentApplicationAutonomy {
+    static let shared = AgentApplicationAutonomy()
+
+    private var runningTask: UUID?
+
+    func run(taskID: UUID) async throws -> AgentAutonomousAdvance {
+        guard runningTask == nil else { throw AgentCoordinatorError.busy }
+        runningTask = taskID
+        defer { runningTask = nil }
+        let state = try await AgentTaskStore.application.load(taskID)
+        guard let authorization = state.autonomy, let settings = state.executionSettings,
+              settings.isValid, let instruction = state.instruction,
+              let token = try await AgentGitCredentials().load(repository: authorization.target.repository) else {
+            throw AgentStateError.missingEvidence
+        }
+        let scope = AgentGitScope(repository: authorization.target.repository, branch: authorization.target.branch,
+                                  allowedDirectories: authorization.directories.sorted(),
+                                  allowedFiles: authorization.filePaths.sorted())
+        let remote = try AgentGitHubWriteRemote(scope: scope, token: token)
+        let writer = AgentGitWriter(scope: scope, remote: remote)
+        let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [settings.workflow], token: token)
+        let check = AgentActionsReader.Requirement(job: settings.job, step: settings.step)
+        let checks = Dictionary(uniqueKeysWithValues: authorization.requirements.map { ($0, check) })
+        let paths = Set(instruction.requirements.flatMap(\.paths)).sorted()
+        let policy = AgentNativeAutonomousPolicy(
+            sourcePaths: paths, contextLimit: settings.contextLimit,
+            maximumNewTokens: settings.maximumNewTokens, maximumOutputBytes: 2_000_000,
+            workflow: settings.workflow, checks: checks,
+            assessPlan: { plan in
+                plan.units.allSatisfy { $0.requirements.isSubset(of: authorization.requirements) }
+                    ? .withinApprovedRequirements : .scopeExpansion
+            },
+            assessPatch: { patch in
+                patch.changes.allSatisfy { authorization.allows($0.path) && paths.contains($0.path) }
+                    ? .withinApprovedRequirements : .scopeExpansion
+            }
+        )
+        var interval: UInt64 = 2_000_000_000
+        while !Task.isCancelled {
+            let result = try await AgentCoordinator.application.advanceNativeAutonomy(
+                taskID: taskID, writer: writer, actions: actions, policy: policy)
+            switch result {
+            case .advanced:
+                interval = 2_000_000_000
+            case .quiescent(.waitingForReconciliation):
+                let latest = try await AgentTaskStore.application.load(taskID)
+                guard let operation = latest.gitOperations?.first(where: { $0.commit == nil }) else { return result }
+                do {
+                    try await AgentCoordinator.application.reconcileGit(taskID: taskID, operationID: operation.id,
+                                                                        writer: writer)
+                } catch AgentGitWriteError.unresolved {
+                    return result
+                }
+            case .waitingForActions:
+                try await Task.sleep(nanoseconds: interval)
+                interval = min(interval * 2, 30_000_000_000)
+            default:
+                return result
+            }
+        }
+        throw CancellationError()
+    }
+}

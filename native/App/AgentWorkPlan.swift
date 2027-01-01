@@ -114,3 +114,17 @@ struct AgentRepairContext: Codable, Sendable {
     let revision: String
     let failures: [AgentFailedCheck]
 }
+
+struct AgentExecutionSettings: Codable, Sendable {
+    let workflow: Int
+    let job: String
+    let step: String
+    let contextLimit: Int
+    let maximumNewTokens: Int
+
+    var isValid: Bool {
+        workflow > 0 && !job.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !step.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (1...262_144).contains(contextLimit) && (1...contextLimit).contains(maximumNewTokens)
+    }
+}

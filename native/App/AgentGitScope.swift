@@ -8,6 +8,7 @@ struct AgentGitScope: Codable {
     let repository: String
     let branch: String
     let allowedDirectories: [String]
+    var allowedFiles: [String]? = nil
 
     static func validPath(_ path: String) -> Bool {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
@@ -30,10 +31,11 @@ struct AgentGitScope: Codable {
             throw AgentGitScopeError.staleRevision
         }
         guard allowedDirectories.allSatisfy(Self.validPath),
+              (allowedFiles ?? []).allSatisfy(Self.validPath),
               paths.allSatisfy({ path in
                   Self.validPath(path) &&
                   !path.lowercased().hasPrefix(".github/") &&
-                  allowedDirectories.contains(where: { path.hasPrefix($0 + "/") })
+                  ((allowedFiles ?? []).contains(path) || allowedDirectories.contains(where: { path.hasPrefix($0 + "/") }))
               }) else { throw AgentGitScopeError.invalidPath }
     }
 }

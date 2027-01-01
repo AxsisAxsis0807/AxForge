@@ -57,6 +57,9 @@ private struct AgentTaskReportView: View {
     @State private var confirmStop = false
     @State private var showAuthorization = false
     @State private var showSpecification = false
+    @State private var showExecutionSettings = false
+    @State private var runningAutonomy = false
+    @State private var executionMessage: String?
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -105,6 +108,23 @@ private struct AgentTaskReportView: View {
                     if let actionError { Text(actionError).foregroundStyle(.secondary) }
                 }
                 .disabled(acting)
+            }
+            if report.autonomy != nil {
+                Section("連続実行") {
+                    if report.phase == .queued {
+                        Button("接続と実行設定") { showExecutionSettings = true }.disabled(runningAutonomy)
+                    }
+                    if [.queued, .planning, .implementing, .verifying, .reviewing].contains(report.phase) {
+                        if runningAutonomy {
+                            ProgressView("許可された工程を実行中")
+                            Button("この画面での実行を中断") { runningAutonomy = false }
+                        } else {
+                            Button("通常モードを開始") { runningAutonomy = true }
+                                .disabled(report.executionSettings == nil || acting)
+                        }
+                    }
+                    if let executionMessage { Text(executionMessage).foregroundStyle(.secondary) }
+                }
             }
             if let authorization = report.autonomy {
                 Section("自律開発の許可") {
@@ -178,6 +198,12 @@ private struct AgentTaskReportView: View {
             }
         }
         .navigationTitle("タスク詳細")
+        .task(id: runningAutonomy) {
+            if runningAutonomy { await runAutonomy() }
+        }
+        .sheet(isPresented: $showExecutionSettings) {
+            AgentExecutionSettingsView(report: report, didSave: refresh)
+        }
         .sheet(isPresented: $showAuthorization) {
             AgentInitialAuthorizationView(taskID: report.taskID,
                                           requirements: Set(report.unresolved).union(report.verifiedEvidence.keys),
@@ -196,8 +222,38 @@ private struct AgentTaskReportView: View {
         }
     }
 
+    @MainActor private func runAutonomy() async {
+        let id = report.taskID
+        executionMessage = nil
+        defer { runningAutonomy = false }
+        do {
+            switch try await AgentApplicationAutonomy.shared.run(taskID: id) {
+            case .requiresUserDecision:
+                executionMessage = "許可範囲または重大な変更の判定を確認してください。"
+            case .actionsFailed:
+                executionMessage = "CIが失敗しました。確認済みの必須チェック以外の失敗は自動修正しません。"
+            case .quiescent(.waitingForReconciliation):
+                executionMessage = "外部操作の結果を確定できませんでした。"
+            case .quiescent(.waitingForReview):
+                executionMessage = "レビューで承認されなかったため、書き込みを停止しました。"
+            case .quiescent(.readyForFinalAudit):
+                executionMessage = "作業の検証が完了しました。最終監査が必要です。"
+            default:
+                executionMessage = "保存した工程で実行を中断しました。"
+            }
+        } catch is CancellationError {
+            executionMessage = "この画面での連続実行を中断しました。"
+        } catch AgentStateError.staleApproval {
+            executionMessage = "対象HEAD・作業範囲・個別承認を確認してください。"
+        } catch {
+            executionMessage = "連続実行を継続できませんでした。接続とタスクの記録を確認してください。"
+        }
+        await refresh()
+    }
+
     @MainActor private func perform(_ control: AgentCoordinator.Control?) {
         guard !acting else { return }
+        runningAutonomy = false
         acting = true
         actionError = nil
         let id = report.taskID
