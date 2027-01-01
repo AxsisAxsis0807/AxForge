@@ -233,3 +233,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 基準は `003fbed3ff9418d0527fc9afee3c09942fb20cf8`。[Agent Core 53091437749](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53091437749) と [署名なし IPA 53091437758](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53091437758/artifacts/18382871118) は成功。
 - 確定したGit操作と許可済みワークフローを対象に監視IDを確保する。対象SHAのpush Runを一意に特定した後は同じRun IDを使用し、進捗・試行番号・Job・Step・成果物の情報を保存する。複数候補は自動選択しない。停止・一時停止はローカル監視をキャンセルし、リモート実行は継続する。模擬APIで、別Store・Coordinatorからの再開時にも発見を繰り返さないことを確認する。
 - ワークフローが存在しない場合のdispatch、応答消失時のdispatch照合、一時障害の分類と永続再試行、ブラウザ検証の構造化、実API試験は残る。Phase C〜I と監査は未完了、iPhone 16e 実機は未検証。配布は No-Go。
+
+### Phase D 原文とロール出力の基盤
+
+- 指示書のページ番号・原文、要求ID・原文行範囲・依存関係・検証方法をタスクに保存できる。未抽出ページ、原文の不一致、必須IDの不一致、未知の依存関係、循環を拒否する。PDFKit の抽出結果は空ページも元のページ番号で保持する。既存チェックポイントに新項目がない場合は従来通り復号できる。
+- 構造化ロール出力にタスク・作業単位・コミットを追加し、許可操作、要求ID、証跡参照、出力長を確認する。旧形式のデコーダは既存呼び出し向けに維持する。
+- 未統合。固定モデルへのロール入力の生成、Guardian による原文全体の要求漏れ検査、作業キュー・再生成予算・停止報告、モデル実行は次工程。必須IDは信頼するホストの確定リストを受け取る。

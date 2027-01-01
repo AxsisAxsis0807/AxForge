@@ -32,6 +32,7 @@ struct AgentTaskState: Codable {
     private var repairs: [AgentRepairIdentity]?
     private(set) var gitOperations: [AgentGitOperation]?
     private(set) var actionsObservations: [AgentActionsObservation]?
+    private(set) var instruction: AgentInstruction?
     private(set) var stopReason: String?
     private(set) var resumePhase: AgentPhase?
 
@@ -49,6 +50,14 @@ struct AgentTaskState: Codable {
         gitOperations?.contains(where: { $0.commit == nil }) == true || attempts.contains { kind, count in
             count > 0 && !history.contains { $0.kind == kind && $0.attempt == count }
         }
+    }
+
+    mutating func bindInstruction(_ instruction: AgentInstruction) throws {
+        guard phase == .queued || phase == .planning, self.instruction == nil else {
+            throw AgentStateError.invalidTransition
+        }
+        try instruction.validate(expectedMandatory: requirements)
+        self.instruction = instruction
     }
 
     mutating func transition(to next: AgentPhase) throws {

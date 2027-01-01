@@ -330,6 +330,45 @@ import Foundation
         require(refreshed.id == waiting.id && refreshed.run?.status == "completed" && discoveries == 1)
         let monitoringReport = try await otherStore.report(concurrentID)
         require(monitoringReport.actionsObservations?.first?.artifacts?.first?.id == 6)
+        let reportSource = AgentInstruction.Requirement(id: "R5", page: 1, firstLine: 1, lastLine: 1,
+                                                        original: "固定モデルを維持", description: "モデルを固定",
+                                                        mandatory: true, constraints: [],
+                                                        dependencies: [], paths: [], verification: "固定CPU参照")
+        let incompleteDocument = AgentInstruction(id: UUID(), pages: [
+            .init(number: 1, text: "固定モデルを維持"), .init(number: 2, text: nil)
+        ], requirements: [reportSource])
+        do {
+            try incompleteDocument.validate(expectedMandatory: ["R5"])
+            fatalError("Unreadable page ignored")
+        } catch AgentInstruction.ValidationError.unreadablePages(let pages) {
+            require(pages == [2])
+        }
+        let instruction = AgentInstruction(id: UUID(), pages: [.init(number: 1, text: "固定モデルを維持")],
+                                           requirements: [reportSource])
+        var documented = try AgentTaskState(requirements: ["R5"], limits: limits)
+        try documented.bindInstruction(instruction)
+        try await store.create(documented)
+        let document = try await otherStore.load(documented.id)
+        require(document.instruction?.requirements.first?.original == "固定モデルを維持")
+        let workID = UUID()
+        let roleResponse = AgentBoundRoleResponse(role: .coder, taskID: documented.id, workID: workID,
+                                                  revision: revision, summary: "変更案", requirementIDs: ["R5"],
+                                                  evidenceReferences: ["test"], findings: [],
+                                                  proposedActions: [.proposePatch], unresolved: [])
+        let roleJSON = String(decoding: try JSONEncoder().encode(roleResponse), as: UTF8.self)
+        _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
+                                            revision: revision, phase: .implementing, allowedRequirements: ["R5"],
+                                            knownEvidence: ["test"], maximumBytes: 8192)
+        rejects {
+            _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
+                                                revision: staleRevision, phase: .implementing,
+                                                allowedRequirements: ["R5"], knownEvidence: ["test"], maximumBytes: 8192)
+        }
+        rejects {
+            _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
+                                                revision: revision, phase: .investigating,
+                                                allowedRequirements: ["R5"], knownEvidence: ["test"], maximumBytes: 8192)
+        }
         print("Agent core checks passed")
     }
 }

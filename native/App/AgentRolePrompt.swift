@@ -41,3 +41,37 @@ enum AgentRolePrompt {
         return result
     }
 }
+
+struct AgentBoundRoleResponse: Codable {
+    let role: AgentRole
+    let taskID: UUID
+    let workID: UUID
+    let revision: String
+    let summary: String
+    let requirementIDs: [String]
+    let evidenceReferences: [String]
+    let findings: [String]
+    let proposedActions: [AgentOperation]
+    let unresolved: [String]
+}
+
+extension AgentRolePrompt {
+    static func decodeBound(_ output: String, role: AgentRole, taskID: UUID, workID: UUID,
+                            revision: String, phase: AgentPhase, allowedRequirements: Set<String>,
+                            knownEvidence: Set<String>, maximumBytes: Int) throws -> AgentBoundRoleResponse {
+        guard maximumBytes > 0, output.utf8.count <= maximumBytes else { throw AgentRolePromptError.oversized }
+        let result = try JSONDecoder().decode(AgentBoundRoleResponse.self, from: Data(output.utf8))
+        let requirements = Set(result.requirementIDs)
+        guard result.role == role, result.taskID == taskID, result.workID == workID,
+              result.revision == revision, revision.utf8.count == 40,
+              revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              !result.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !requirements.isEmpty, requirements.count == result.requirementIDs.count,
+              requirements.isSubset(of: allowedRequirements),
+              Set(result.evidenceReferences).isSubset(of: knownEvidence),
+              result.proposedActions.allSatisfy({ AgentPermission.allows($0, role: role, phase: phase) }) else {
+            throw AgentRolePromptError.invalidResponse
+        }
+        return result
+    }
+}

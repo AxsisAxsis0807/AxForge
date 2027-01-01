@@ -1,10 +1,10 @@
 import Foundation
 
-enum AgentOperation {
+enum AgentOperation: String, Codable {
     case read, localReadOnlyTest, proposePatch, writeBranch, triggerCI, deploy, merge
 }
 
-enum AgentRole {
+enum AgentRole: String, Codable {
     case planner, coder, reviewer, guardian, debugger, tester, git, memory
 }
 
