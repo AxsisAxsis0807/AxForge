@@ -28,101 +28,123 @@ extension AgentCoordinator {
                                policy: AgentNativeAutonomousPolicy) async throws -> AgentAutonomousAdvance {
         try Task.checkCancellation()
         let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
-        let revision = try await writer.currentHEAD()
-        let state = try await inspectAutonomousTask(taskID: taskID, revision: revision, target: target)
-        switch state.step {
-        case .startPlanning, .startImplementation, .claimWork, .startVerification, .finishWork, .nextWork, .resumeAfterDiagnosis:
-            try await advanceAutonomousCheckpoint(taskID: taskID, step: state.step, revision: revision, target: target)
-        case .proposePlan:
-            try await prepareAutonomousInference()
-            _ = try await proposeNativeWorkPlan(taskID: taskID, writer: writer, contextLimit: policy.contextLimit,
-                                                maximumNewTokens: policy.maximumNewTokens,
-                                                maximumOutputBytes: policy.maximumOutputBytes)
-        case .acceptPlan(let id):
-            let plan = try await autonomousPlannerCandidate(taskID: taskID, attemptID: id)
-            let impact = policy.assessPlan(plan)
-            guard impact == .withinApprovedRequirements else { return .requiresUserDecision }
-            try await acceptAutonomousPlannerProposal(taskID: taskID, attemptID: id, writer: writer, impact: impact)
-        case .diagnose:
-            try await prepareAutonomousInference()
-            try await executeAutonomousDebugger(taskID: taskID, writer: writer, revision: revision,
-                                                contextLimit: policy.contextLimit,
-                                                maximumNewTokens: policy.maximumNewTokens,
-                                                maximumOutputBytes: policy.maximumOutputBytes)
-        case .runRole:
-            try await prepareAutonomousInference()
-            guard try await executeNextAutonomousRole(taskID: taskID, writer: writer, sourcePaths: policy.sourcePaths,
-                                                      contextLimit: policy.contextLimit,
-                                                      maximumNewTokens: policy.maximumNewTokens,
-                                                      maximumOutputBytes: policy.maximumOutputBytes) != nil else {
-                throw AgentStateError.invalidTransition
-            }
-        case .stageCoder:
-            try await stageCoderProposal(taskID: taskID, writer: writer, expectedHEAD: revision)
-        case .write(let patchID):
-            let checks = policy.checks.filter { state.requirements.contains($0.key) }
-            guard let workID = state.workID, !checks.isEmpty, Set(checks.keys) == state.requirements,
-                  await actions.allowsMonitoring(target: target, workflow: policy.workflow) else {
-                throw AgentStateError.missingEvidence
-            }
-            let patch = try await autonomousPatchCandidate(taskID: taskID, patchID: patchID)
-            let impact = policy.assessPatch(patch)
-            guard impact == .withinApprovedRequirements else { return .requiresUserDecision }
-            try await writeAutonomously(taskID: taskID, writer: writer, expectedPatchID: patchID,
-                                        problem: workID.uuidString, attempt: .repair, impact: impact)
-        case .verify(let operationID):
-            if !state.evidenceReady {
-                let observation = try await refreshActions(taskID: taskID, operationID: operationID,
-                                                           workflow: policy.workflow, actions: actions)
-                guard let run = observation.run, run.status == "completed" else { return .waitingForActions }
+        var component = AgentTaskFault.Component.gitHub
+        do {
+            let revision = try await writer.currentHEAD()
+            component = .checkpoint
+            let state = try await inspectAutonomousTask(taskID: taskID, revision: revision, target: target)
+            switch state.step {
+            case .startPlanning, .startImplementation, .claimWork, .startVerification, .finishWork, .nextWork, .resumeAfterDiagnosis:
+                try await advanceAutonomousCheckpoint(taskID: taskID, step: state.step, revision: revision, target: target)
+            case .proposePlan:
+                component = .inference
+                try await prepareAutonomousInference()
+                component = .planner
+                _ = try await proposeNativeWorkPlan(taskID: taskID, writer: writer, contextLimit: policy.contextLimit,
+                                                    maximumNewTokens: policy.maximumNewTokens,
+                                                    maximumOutputBytes: policy.maximumOutputBytes)
+            case .acceptPlan(let id):
+                let plan = try await autonomousPlannerCandidate(taskID: taskID, attemptID: id)
+                let impact = policy.assessPlan(plan)
+                guard impact == .withinApprovedRequirements else { return .requiresUserDecision }
+                try await acceptAutonomousPlannerProposal(taskID: taskID, attemptID: id, writer: writer, impact: impact)
+            case .diagnose:
+                component = .inference
+                try await prepareAutonomousInference()
+                component = .debugger
+                try await executeAutonomousDebugger(taskID: taskID, writer: writer, revision: revision,
+                                                    contextLimit: policy.contextLimit,
+                                                    maximumNewTokens: policy.maximumNewTokens,
+                                                    maximumOutputBytes: policy.maximumOutputBytes)
+            case .runRole(let role):
+                component = .inference
+                try await prepareAutonomousInference()
+                switch role {
+                case .coder: component = .coder
+                case .reviewer: component = .reviewer
+                case .guardian: component = .guardian
+                default: component = .coordinator
+                }
+                guard try await executeNextAutonomousRole(taskID: taskID, writer: writer, sourcePaths: policy.sourcePaths,
+                                                          contextLimit: policy.contextLimit,
+                                                          maximumNewTokens: policy.maximumNewTokens,
+                                                          maximumOutputBytes: policy.maximumOutputBytes) != nil else {
+                    throw AgentStateError.invalidTransition
+                }
+            case .stageCoder:
+                component = .gitHub
+                try await stageCoderProposal(taskID: taskID, writer: writer, expectedHEAD: revision)
+            case .write(let patchID):
+                component = .gitHub
                 let checks = policy.checks.filter { state.requirements.contains($0.key) }
-                guard Set(checks.keys) == state.requirements, !checks.isEmpty else {
+                guard let workID = state.workID, !checks.isEmpty, Set(checks.keys) == state.requirements,
+                      await actions.allowsMonitoring(target: target, workflow: policy.workflow) else {
                     throw AgentStateError.missingEvidence
                 }
-                if run.conclusion != "success" {
-                    if policy.retryStartupFailures, run.conclusion == "startup_failure" {
-                        do {
-                            try await retryActions(taskID: taskID, observationID: observation.id, actions: actions)
-                        } catch is URLError {
-                            try Task.checkCancellation()
-                            // The intent is durable. Read the same Run attempt on the next iteration.
-                        }
-                        return .waitingForActions
+                let patch = try await autonomousPatchCandidate(taskID: taskID, patchID: patchID)
+                let impact = policy.assessPatch(patch)
+                guard impact == .withinApprovedRequirements else { return .requiresUserDecision }
+                try await writeAutonomously(taskID: taskID, writer: writer, expectedPatchID: patchID,
+                                            problem: workID.uuidString, attempt: .repair, impact: impact)
+            case .verify(let operationID):
+                component = .actions
+                if !state.evidenceReady {
+                    let observation = try await refreshActions(taskID: taskID, operationID: operationID,
+                                                               workflow: policy.workflow, actions: actions)
+                    guard let run = observation.run, run.status == "completed" else { return .waitingForActions }
+                    let checks = policy.checks.filter { state.requirements.contains($0.key) }
+                    guard Set(checks.keys) == state.requirements, !checks.isEmpty else {
+                        throw AgentStateError.missingEvidence
                     }
-                    let failures = await actions.failedChecks(in: observation, requirements: checks)
-                    guard !failures.isEmpty else { return .actionsFailed }
-                    var diagnostics: [AgentFailureDiagnostic] = []
-                    let allowedPaths = Set(policy.sourcePaths)
-                    for jobID in Set(failures.map(\.jobID)).sorted().prefix(4) {
-                        // Logs are an optional diagnostic aid. Keep verified Run/Step evidence if unavailable.
-                        do {
-                            let log = try await actions.failureLog(jobID: jobID, runID: run.id,
-                                                                   workflow: policy.workflow, revision: revision)
-                            diagnostics.append(contentsOf: AgentFailureDiagnostic.extract(log, allowedPaths: allowedPaths))
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch {
-                            try Task.checkCancellation()
+                    if run.conclusion != "success" {
+                        if policy.retryStartupFailures, run.conclusion == "startup_failure" {
+                            do {
+                                try await retryActions(taskID: taskID, observationID: observation.id, actions: actions)
+                            } catch is URLError {
+                                try Task.checkCancellation()
+                                // The intent is durable. Read the same Run attempt on the next iteration.
+                            }
+                            return .waitingForActions
                         }
+                        let failures = await actions.failedChecks(in: observation, requirements: checks)
+                        guard !failures.isEmpty else { return .actionsFailed }
+                        var diagnostics: [AgentFailureDiagnostic] = []
+                        let allowedPaths = Set(policy.sourcePaths)
+                        for jobID in Set(failures.map(\.jobID)).sorted().prefix(4) {
+                            // Logs are an optional diagnostic aid. Keep verified Run/Step evidence if unavailable.
+                            do {
+                                let log = try await actions.failureLog(jobID: jobID, runID: run.id,
+                                                                       workflow: policy.workflow, revision: revision)
+                                diagnostics.append(contentsOf: AgentFailureDiagnostic.extract(log, allowedPaths: allowedPaths))
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch {
+                                try Task.checkCancellation()
+                            }
+                        }
+                        let latest = try await writer.currentHEAD()
+                        guard latest == revision else { throw AgentStateError.staleApproval }
+                        try await replanAfterAutonomousFailure(taskID: taskID, operationID: operationID,
+                                                               observationID: observation.id, revision: revision,
+                                                               target: target, failures: failures, diagnostics: diagnostics)
+                        return .advanced
                     }
-                    let latest = try await writer.currentHEAD()
-                    guard latest == revision else { throw AgentStateError.staleApproval }
-                    try await replanAfterAutonomousFailure(taskID: taskID, operationID: operationID,
-                                                           observationID: observation.id, revision: revision,
-                                                           target: target, failures: failures, diagnostics: diagnostics)
-                    return .advanced
+                    try await verifyActions(taskID: taskID, actions: actions, runID: run.id, workflow: policy.workflow,
+                                            revision: revision, requirements: checks, finalAudit: false)
                 }
-                try await verifyActions(taskID: taskID, actions: actions, runID: run.id, workflow: policy.workflow,
-                                        revision: revision, requirements: checks, finalAudit: false)
+                let latest = try await writer.currentHEAD()
+                guard latest == revision else { throw AgentStateError.staleApproval }
+                try await advanceAfterAutonomousVerification(taskID: taskID, operationID: operationID,
+                                                              revision: latest, target: target, required: state.requirements)
+            case .waitingForReconciliation, .waitingForReview, .readyForFinalAudit, .inactive:
+                return .quiescent(state.step)
             }
-            let latest = try await writer.currentHEAD()
-            guard latest == revision else { throw AgentStateError.staleApproval }
-            try await advanceAfterAutonomousVerification(taskID: taskID, operationID: operationID,
-                                                          revision: latest, target: target, required: state.requirements)
-        case .waitingForReconciliation, .waitingForReview, .readyForFinalAudit, .inactive:
-            return .quiescent(state.step)
+            return .advanced
+        } catch {
+            // Never replace the original failure or a corrupt checkpoint if recording fails.
+            try? await recordAutonomousFault(taskID: taskID, component: component, kind: AgentTaskFault.classify(error))
+            throw error
         }
-        return .advanced
     }
 
     private func prepareAutonomousInference() async throws {

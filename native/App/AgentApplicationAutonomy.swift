@@ -11,7 +11,7 @@ actor AgentApplicationAutonomy {
         defer { runningTask = nil }
         let state = try await AgentTaskStore.application.load(taskID)
         guard let authorization = state.autonomy, let settings = state.executionSettings,
-              settings.isValid, let instruction = state.instruction,
+              let bindings = settings.resolveChecks(for: authorization.requirements), let instruction = state.instruction,
               let token = try await AgentGitCredentials().load(repository: authorization.target.repository) else {
             throw AgentStateError.missingEvidence
         }
@@ -23,8 +23,7 @@ actor AgentApplicationAutonomy {
         let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [settings.workflow],
                                             retryWorkflows: settings.retryStartupFailures == true ? [settings.workflow] : [],
                                             token: token)
-        let check = AgentActionsReader.Requirement(job: settings.job, step: settings.step)
-        let checks = Dictionary(uniqueKeysWithValues: authorization.requirements.map { ($0, check) })
+        let checks = bindings.mapValues { AgentActionsReader.Requirement(job: $0.job, step: $0.step) }
         let paths = Set(instruction.requirements.flatMap(\.paths)).sorted()
         let policy = AgentNativeAutonomousPolicy(
             sourcePaths: paths, contextLimit: settings.contextLimit,
@@ -39,15 +38,32 @@ actor AgentApplicationAutonomy {
                     ? .withinApprovedRequirements : .scopeExpansion
             }
         )
+        var recovery: UUID?
+        if state.faults?.contains(where: { $0.recoveryResult == nil }) == true {
+            recovery = try await AgentTaskStore.application.update(taskID) { state in state.beginFaultRecovery() }
+        }
         var interval: UInt64 = 2_000_000_000
         var reconciliationReads = 0
+        var waitingSince: UInt64?
         while !Task.isCancelled {
             let result = try await AgentCoordinator.application.advanceNativeAutonomy(
                 taskID: taskID, writer: writer, actions: actions, policy: policy)
+            if let id = recovery {
+                switch result {
+                case .advanced, .waitingForActions:
+                    try await AgentTaskStore.application.update(taskID) { state in
+                        state.finishFaultRecovery(id, outcome: "checkpoint resumed")
+                    }
+                    recovery = nil
+                default:
+                    break
+                }
+            }
             switch result {
             case .advanced:
                 interval = 2_000_000_000
                 reconciliationReads = 0
+                waitingSince = nil
             case .quiescent(.waitingForReconciliation):
                 let latest = try await AgentTaskStore.application.load(taskID)
                 if let operation = latest.gitOperations?.first(where: { $0.commit == nil }) {
@@ -70,6 +86,14 @@ actor AgentApplicationAutonomy {
                     return result
                 }
             case .waitingForActions:
+                let now = DispatchTime.now().uptimeNanoseconds
+                let started = waitingSince ?? now
+                waitingSince = started
+                if now - started >= 600_000_000_000 {
+                    try await AgentCoordinator.application.recordAutonomousFault(taskID: taskID, component: .actions,
+                                                                                 kind: .timedOut)
+                    return result
+                }
                 try await Task.sleep(nanoseconds: interval)
                 interval = min(interval * 2, 30_000_000_000)
             default:

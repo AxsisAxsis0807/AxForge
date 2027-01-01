@@ -19,6 +19,7 @@ struct AgentStopReport: Codable {
     let roleAttempts: [AgentRoleAttemptRecord]?
     let autonomy: AgentAutonomyAuthorization?
     let executionSettings: AgentExecutionSettings?
+    let faults: [AgentTaskFault]?
     let reviewForSpecificationApproval: AgentPatchReview?
     let specificationApproval: AgentSpecificationApproval?
 
@@ -40,6 +41,7 @@ struct AgentStopReport: Codable {
         roleAttempts = state.roleAttempts
         autonomy = state.autonomy
         executionSettings = state.executionSettings
+        faults = state.faults
         specificationApproval = state.specificationApproval
         reviewForSpecificationApproval = state.specificationReviewCandidate()
     }

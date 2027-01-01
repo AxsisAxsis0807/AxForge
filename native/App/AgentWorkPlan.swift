@@ -155,6 +155,16 @@ struct AgentFailureDiagnostic: Codable, Equatable, Sendable {
     }
 }
 
+struct AgentCheckBinding: Codable, Sendable {
+    var job = ""
+    var step = ""
+
+    var isValid: Bool {
+        !job.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !step.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 struct AgentExecutionSettings: Codable, Sendable {
     let workflow: Int
     let job: String
@@ -162,10 +172,22 @@ struct AgentExecutionSettings: Codable, Sendable {
     let contextLimit: Int
     let maximumNewTokens: Int
     var retryStartupFailures: Bool? = nil
+    var checksByRequirement: [String: AgentCheckBinding]? = nil
 
     var isValid: Bool {
-        workflow > 0 && !job.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !step.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        (1...262_144).contains(contextLimit) && (1...contextLimit).contains(maximumNewTokens)
+        workflow > 0 && (1...262_144).contains(contextLimit) && (1...contextLimit).contains(maximumNewTokens)
+    }
+
+    func resolveChecks(for requirements: Set<String>) -> [String: AgentCheckBinding]? {
+        guard isValid, !requirements.isEmpty else { return nil }
+        if let checksByRequirement {
+            guard Set(checksByRequirement.keys) == requirements,
+                  checksByRequirement.values.allSatisfy(\.isValid) else { return nil }
+            return checksByRequirement
+        }
+        // Previously saved tasks explicitly selected one shared check.
+        let shared = AgentCheckBinding(job: job, step: step)
+        guard shared.isValid else { return nil }
+        return Dictionary(uniqueKeysWithValues: requirements.map { ($0, shared) })
     }
 }

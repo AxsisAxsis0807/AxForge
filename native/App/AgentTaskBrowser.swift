@@ -114,7 +114,7 @@ private struct AgentTaskReportView: View {
                     if report.phase == .queued {
                         Button("接続と実行設定") { showExecutionSettings = true }.disabled(runningAutonomy)
                     }
-                    if [.queued, .planning, .implementing, .verifying, .reviewing].contains(report.phase) {
+                    if [.queued, .planning, .implementing, .verifying, .reviewing, .investigating].contains(report.phase) {
                         if runningAutonomy {
                             ProgressView("許可された工程を実行中")
                             Button("この画面での実行を中断") { runningAutonomy = false }
@@ -184,6 +184,19 @@ private struct AgentTaskReportView: View {
                     }
                 }
             }
+            if let faults = report.faults, !faults.isEmpty {
+                Section("障害記録") {
+                    ForEach(faults.reversed(), id: \.id) { fault in
+                        DisclosureGroup(fault.component.rawValue + " · " + fault.kind.rawValue) {
+                            Text(fault.time, style: .date)
+                            LabeledContent("発生工程", value: fault.phase.taskLabel)
+                            LabeledContent("再開地点", value: fault.resumePhase.taskLabel)
+                            LabeledContent("未確定の操作", value: String(fault.pendingOperationIDs.count))
+                            Text(fault.recovery.rawValue).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
             if !report.history.isEmpty {
                 Section {
                     DisclosureGroup("試行履歴") {
@@ -230,6 +243,8 @@ private struct AgentTaskReportView: View {
             switch try await AgentApplicationAutonomy.shared.run(taskID: id) {
             case .requiresUserDecision:
                 executionMessage = "許可範囲または重大な変更の判定を確認してください。"
+            case .waitingForActions:
+                executionMessage = "CIの監視時間に達しました。保存したRunを後で再取得できます。"
             case .actionsFailed:
                 executionMessage = "CIが失敗しました。確認済みの必須チェック以外の失敗は自動修正しません。"
             case .quiescent(.waitingForReconciliation):

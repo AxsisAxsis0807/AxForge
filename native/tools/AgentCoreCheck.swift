@@ -779,6 +779,40 @@ import Foundation
         let diagnosedStep = try await afterRestart.inspectAutonomousTask(taskID: planTaskID, revision: staleRevision,
                                                                         target: autonomousTarget).step
         require(diagnosedStep == .runRole(.coder))
+        let settingsMapping = AgentExecutionSettings(
+            workflow: 80, job: "", step: "", contextLimit: 1024, maximumNewTokens: 256,
+            checksByRequirement: ["A": .init(job: "build", step: "Compile"),
+                                  "B": .init(job: "test", step: "Run")])
+        require(settingsMapping.resolveChecks(for: ["A"]) == nil)
+        require(settingsMapping.resolveChecks(for: ["A", "B"])?.values.count == 2)
+        require(settingsMapping.resolveChecks(for: ["A", "B"])?["B"]?.step == "Run")
+
+        let timeout = AgentTaskFault.classify(URLError(.timedOut))
+        require(timeout == .timedOut)
+        try await afterRestart.recordAutonomousFault(taskID: planTaskID, component: .reviewer, kind: timeout)
+        let failedReport = try await otherStore.report(planTaskID)
+        require(failedReport.faults?.last?.component == .reviewer)
+        require(failedReport.faults?.last?.recovery == .resumeFromCheckpoint)
+        require(failedReport.phase == .implementing && failedReport.gitOperations?.last?.commit == staleRevision)
+        let faultID = try await otherStore.update(planTaskID) { state in state.beginFaultRecovery() }
+        guard let faultID else { fatalError("Missing fault recovery record") }
+        try await otherStore.update(planTaskID) { state in state.finishFaultRecovery(faultID, outcome: "checkpoint resumed") }
+        let recoveredReport = try await store.report(planTaskID)
+        require(recoveredReport.faults?.last?.recoveryAttempts == 1)
+        require(recoveredReport.faults?.last?.recoveryResult == "checkpoint resumed")
+
+        let invalidDirectory = directory.appendingPathComponent("file-instead-of-directory")
+        let marker = Data("must survive".utf8)
+        try marker.write(to: invalidDirectory)
+        let refusingStore = AgentTaskStore(directory: invalidDirectory)
+        do {
+            try await refusingStore.create(try AgentTaskState(requirements: ["A"], limits: limits))
+            fatalError("Unexpected write through broken checkpoint storage")
+        } catch {}
+        let survivingBytes = try Data(contentsOf: invalidDirectory)
+        require(survivingBytes == marker)
+        let unaffected = try await store.load(recoveryID)
+        require(unaffected.id == recoveryID)
         print("Agent core checks passed")
     }
 }

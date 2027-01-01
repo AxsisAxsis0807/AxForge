@@ -236,6 +236,11 @@ actor AgentCoordinator {
         }
     }
 
+    func recordAutonomousFault(taskID: UUID, component: AgentTaskFault.Component,
+                               kind: AgentTaskFault.Kind) async throws {
+        try await store.update(taskID) { state in state.recordFault(component: component, kind: kind) }
+    }
+
     func replanAfterAutonomousFailure(taskID: UUID, operationID: UUID, observationID: UUID,
                                       revision: String, target: AgentFindingTarget, failures: [AgentFailedCheck],
                                       diagnostics: [AgentFailureDiagnostic] = []) async throws {

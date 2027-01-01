@@ -7,8 +7,7 @@ struct AgentExecutionSettingsView: View {
 
     @State private var token = ""
     @State private var workflow = ""
-    @State private var job = ""
-    @State private var step = ""
+    @State private var checks: [String: AgentCheckBinding] = [:]
     @State private var retryStartupFailures = false
     @State private var context = "4096"
     @State private var generation = "1024"
@@ -16,9 +15,9 @@ struct AgentExecutionSettingsView: View {
     @State private var failed = false
 
     private var settings: AgentExecutionSettings {
-        AgentExecutionSettings(workflow: Int(workflow) ?? 0, job: job, step: step,
+        AgentExecutionSettings(workflow: Int(workflow) ?? 0, job: "", step: "",
                                contextLimit: Int(context) ?? 0, maximumNewTokens: Int(generation) ?? 0,
-                               retryStartupFailures: retryStartupFailures)
+                               retryStartupFailures: retryStartupFailures, checksByRequirement: checks)
     }
 
     var body: some View {
@@ -36,11 +35,15 @@ struct AgentExecutionSettingsView: View {
                 }
                 Section("Actionsの必須チェック") {
                     TextField("ワークフローID", text: $workflow).keyboardType(.numberPad)
-                    TextField("ジョブ名", text: $job)
-                    TextField("ステップ名", text: $step)
                     Toggle("Runner起動失敗の再試行を許可", isOn: $retryStartupFailures)
-                    Text("すべての許可済み要件を検証できる既存のpushチェックを指定してください。")
+                    Text("要件ごとに実際に検証する既存のpushチェックを指定してください。")
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(requirementIDs.sorted(), id: \.self) { id in
+                    Section(id) {
+                        TextField("ジョブ名", text: binding(id, field: \.job))
+                        TextField("ステップ名", text: binding(id, field: \.step))
+                    }
                 }
                 Section("固定モデルのトークン上限") {
                     TextField("コンテキスト", text: $context).keyboardType(.numberPad)
@@ -48,7 +51,7 @@ struct AgentExecutionSettingsView: View {
                 }
                 Section {
                     Button("接続と実行設定を保存") { save() }
-                        .disabled(!settings.isValid || saving)
+                        .disabled(settings.resolveChecks(for: requirementIDs) == nil || saving)
                     if failed { Text("保存できませんでした。トークンとタスク状態を確認してください。") }
                 }
             }
@@ -58,8 +61,7 @@ struct AgentExecutionSettingsView: View {
             .onAppear {
                 guard let saved = report.executionSettings else { return }
                 workflow = String(saved.workflow)
-                job = saved.job
-                step = saved.step
+                checks = saved.resolveChecks(for: requirementIDs) ?? [:]
                 retryStartupFailures = saved.retryStartupFailures == true
                 context = String(saved.contextLimit)
                 generation = String(saved.maximumNewTokens)
@@ -67,8 +69,19 @@ struct AgentExecutionSettingsView: View {
         }
     }
 
+    private var requirementIDs: Set<String> { report.autonomy?.requirements ?? [] }
+
+    private func binding(_ id: String, field: WritableKeyPath<AgentCheckBinding, String>) -> Binding<String> {
+        Binding(get: { (checks[id] ?? AgentCheckBinding())[keyPath: field] },
+                set: { value in
+                    var check = checks[id] ?? AgentCheckBinding()
+                    check[keyPath: field] = value
+                    checks[id] = check
+                })
+    }
+
     @MainActor private func save() {
-        guard !saving, let authorization = report.autonomy, settings.isValid else { return }
+        guard !saving, let authorization = report.autonomy, settings.resolveChecks(for: requirementIDs) != nil else { return }
         saving = true
         failed = false
         let configuration = settings

@@ -38,6 +38,7 @@ struct AgentTaskState: Codable {
     private(set) var previousRepairs: [AgentRepairContext]?
     private(set) var autonomy: AgentAutonomyAuthorization?
     private(set) var executionSettings: AgentExecutionSettings?
+    private(set) var faults: [AgentTaskFault]?
     private(set) var specificationApproval: AgentSpecificationApproval?
     private(set) var independentInvestigation: Bool?
     private(set) var patchReview: AgentPatchReview?
@@ -91,8 +92,44 @@ struct AgentTaskState: Codable {
         workPlan = plan
     }
 
+    mutating func recordFault(component: AgentTaskFault.Component, kind: AgentTaskFault.Kind) {
+        let pendingGit = (gitOperations ?? []).filter { $0.commit == nil }.map(\.id)
+        let pendingCI = (actionsObservations ?? []).flatMap { $0.retries ?? [] }
+            .filter { $0.observedAttempt == nil }.map(\.id)
+        let pendingRoles = (roleAttempts ?? []).filter { $0.result == .pending }.map(\.id)
+        let recovery: AgentTaskFault.Recovery
+        if !pendingGit.isEmpty || !pendingCI.isEmpty { recovery = .reconcileRemote }
+        else if component == .actions { recovery = .waitForVerification }
+        else if component == .inference { recovery = .inspectModel }
+        else if kind == .deniedOrLimited { recovery = .inspectConfiguration }
+        else { recovery = .resumeFromCheckpoint }
+        let incident = AgentTaskFault(id: UUID(), time: Date(), taskID: id, component: component, phase: phase,
+                                      kind: kind, candidateCause: nil, confirmedCause: nil, affectedWorkID: activeWorkID,
+                                      relatedFiles: patchReview?.patch.changes.map(\.path) ?? [],
+                                      availableFunctions: ["saved task browsing", "diagnostics", "settings"],
+                                      lastVerifiedRevision: evidenceRevision,
+                                      pendingOperationIDs: pendingGit + pendingCI + pendingRoles, recovery: recovery,
+                                      recoveryAttempts: 0,
+                                      recoveryResult: nil, resumePhase: resumePhase ?? phase)
+        faults = (faults ?? []) + [incident]
+    }
+
+    mutating func beginFaultRecovery() -> UUID? {
+        guard var records = faults, let index = records.lastIndex(where: { $0.recoveryResult == nil }) else { return nil }
+        records[index].recoveryAttempts += 1
+        let id = records[index].id
+        faults = records
+        return id
+    }
+
+    mutating func finishFaultRecovery(_ id: UUID, outcome: String) {
+        guard var records = faults, let index = records.firstIndex(where: { $0.id == id }) else { return }
+        records[index].recoveryResult = outcome
+        faults = records
+    }
+
     mutating func configureExecution(_ settings: AgentExecutionSettings) throws {
-        guard autonomy != nil, settings.isValid, phase == .queued,
+        guard let autonomy, settings.resolveChecks(for: autonomy.requirements) != nil, phase == .queued,
               !hasPendingAttempt else { throw AgentStateError.invalidTransition }
         executionSettings = settings
     }
