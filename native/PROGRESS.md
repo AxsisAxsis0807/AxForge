@@ -585,3 +585,16 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 文書タスク連携の実装 `890f18863f242d6766f9eb5de7e79941536e8065` は [Agent Core 53152671169](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152671169) と [Native IPA 53152671127](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152671127) を起動済み。
 - PDFのページ抽出をUIのタスクから分離し、元ファイルと抽出テキストを明示的な8 MiB上限で検査する。ページを無断で省略しない。会話のインラインMarkdown、端末・ライト・ダークの外観設定、保存済みモデルの起動時非同期ロード設定を追加。既存の手動起動を維持するため初期値はオフ。モデルの追加ダウンロードは開始しない。
 - ブロックを含むMarkdown、会話中心のメイン画面、プロジェクトとタスクの永続紐付け、会話中のOS中断からの復旧、要求抽出とGuardianの入力連携は残る。実機UIとモデルロード時の操作は未検証。仮完成未達、No-Go。
+
+### iPhone 16e 検証待ち
+
+1. 既存の固定モデルが検証・保存済みの端末でモデルを解放し、「CPU方式の比較」を実行して結果を共有する。各方式の同一入力ID、16ステップのgreedy候補、候補ごとの65テンソルの誤差、各方式の8ステップ後の再生結果を確認する。
+2. 全体・分割保持・逐次解放を別々の起動で選び、同じ入力・生成条件で通常の診断も実行する。比較のI/Oを含む同一プロセスのサンプル値と、方式ごとに分離した通常時のピーク・時間を区別する。
+3. 逐次実行を停止し、OSによる中断・終了・再起動後の再開、長時間、背景と前景の切り替え、温度警告とメモリ警告を記録する。
+4. 会話の子フォルダ作成・移動・再起動復元、正常と画像のみのPDF、文書からの未承認タスク、既存GitHub範囲承認画面の到達、起動時ロード中の操作を確認する。
+
+### 検証結果と再開地点
+
+- 文書からの未承認タスク準備を含む [IPA 53152671127](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152671127) は成功。[Core 53152671169](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152671169) は確認時点で `queued`。
+- 実装 `ae87a4d379a44e4a2e1e058c3fac805e8c885f8b` の [Native IPA 53152854442](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152854442) は成功。固定トークナイザ、チェックポイント、分割ワークスペース、会話ライブラリ回復のホスト検査とiOSビルド・梱包を確認。[署名なしIPA 18407596501](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152854442/artifacts/18407596501)。端末上での機能検証は未実施。
+- 再開順は `AgentDocumentTaskView.swift` の要件自動抽出と原文照合、会話生成の永続チェックポイントとプロジェクト／タスクの紐付け、会話中心UIの統合、Phase Iの全要求単位の検証状態付け。現在はPhase H部分実装、Phase I予備照合のみ。仮完成未達、通常監査0/5、最終監査0/10、配布No-Go。
