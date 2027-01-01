@@ -539,3 +539,11 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 回収テストを含む実装コミット `269f98f318f4ad63618940edb3b4886d34e7d091`。[Native IPA 53147443046](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53147443046) は記録時点で `pending`、先行ビルド [53147329814](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53147329814) は `queued`。
 - 固定レシピの静的照合で、3段すべての出力型はFLOAT16・FLOAT・INT32、最大rankは4でコピー処理の範囲内。65最終出力が揃い、10境界テンソルの解放時点がレシピの最終消費段と一致した。
 - 次回は上記Runの結論とIPAを確認し、`ORTBridge.m` のトークン確定直前で同一入力のlogits・64状態を採取できる比較診断を接続する。現時点の端末向け最新確認済みIPAは先行保持方式の `18404731273`。
+
+### Phase G 3方式の数値比較診断
+
+- 基準 `4a7664f0dbad7ea26065a2989e736e80adbbaf30`。既存 [IPA 53147329814](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53147329814) と [IPA 53147443046](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53147443046) は両方成功。回収テストを含めて基礎検証済み。再実行なし。
+- モデルを解放した状態から起動する診断で、全体、分割保持、逐次解放を一度に一方式ずつ読み込む。固定入力から16ステップを評価し、全体方式のトークンで3方式の入力を揃える。各ステップのgreedy候補は別途記録する。
+- 型・形状・有限性を確認したlogitsと64状態を、トークン確定前に比較する。全体方式の参照を一時領域へTensor単位で書き出し、候補ごとに最大絶対誤差、RMS、FP16のビット差を出力する。許容差が決まっていない指標の合否は判定しない。通常推論では書き出し・比較を行わない。
+- 8ステップ後に一度ORT状態を破棄し、同じ入力をリプレイしてgreedy候補を照合する。これは診断中の復元検査。実OS割り込み・長時間・永続チェックポイントからの端末再開は実機待ち。ロード時間、比較I/Oを除く推論時間、診断実行中のサンプルピークを記録する。端末のメモリ値と数値誤差は未取得。
+- 残る工程はPhase Hの会話・階層フォルダ・文書統合とPhase Iの要件照合。仮完成未達、通常監査0/5、最終監査0/10、配布No-Go。

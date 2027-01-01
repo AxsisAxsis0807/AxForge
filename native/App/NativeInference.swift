@@ -26,6 +26,7 @@ actor NativeInference {
     private let worker = CPUExecutor()
     private(set) var status = InferenceStatus.idle
     private var lease: UUID?
+    private var comparisonControl: RunControl?
     private var discardLoadingSession = false
     private var active: (id: UUID, control: RunControl, task: Task<Void, Never>, persistsCheckpoint: Bool)?
 
@@ -161,6 +162,62 @@ actor NativeInference {
         }
     }
 
+    func compareCPU() async throws -> String {
+        guard canPrepare else { throw InferenceFailure(detail: "Release the loaded model before comparing modes.") }
+        let control = RunControl()
+        comparisonControl = control
+        status = .loading
+        defer {
+            comparisonControl = nil
+            status = .idle
+        }
+        let store = try ModelStore.shared.get()
+        let acquired = try await store.acquireModel()
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("AxForgeCPUComparison", isDirectory: true)
+        do {
+            do {
+                try FileManager.default.removeItem(at: scratch)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {}
+            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            await store.relinquishModel(acquired.id)
+            throw error
+        }
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        do {
+            let report = try await withTaskCancellationHandler {
+                var baseline: [Int64]?
+                var sections: [String] = []
+                for (label, partitioned, sequential) in [
+                    ("Full graph", false, false), ("Held partitions", true, false),
+                    ("Sequential partitions", true, true)
+                ] {
+                    try control.check()
+                    let start = ProcessInfo.processInfo.systemUptime
+                    try await worker.load(directory: acquired.directory, partitioned: partitioned, sequential: sequential)
+                    let loadTime = ProcessInfo.processInfo.systemUptime - start
+                    let result = try await worker.compare(reference: scratch, baseline: baseline, control: control)
+                    await worker.unload()
+                    let samples = await worker.measurements()
+                    if baseline == nil { baseline = result.tokens }
+                    sections.append(([label, "Load seconds: " + String(loadTime)] + result.lines + samples)
+                        .joined(separator: "\n"))
+                }
+                return sections.joined(separator: "\n\n")
+            } onCancel: {
+                control.cancel()
+            }
+            await store.relinquishModel(acquired.id)
+            return report
+        } catch {
+            await worker.unload()
+            await store.relinquishModel(acquired.id)
+            throw error
+        }
+    }
+
     func measurements() async throws -> [String] {
         guard active == nil else { throw InferenceFailure(detail: "Measurements are available after generation.") }
         return await worker.measurements()
@@ -168,6 +225,7 @@ actor NativeInference {
 
     func handleResourcePressure() async -> Bool {
         if case .loading = status {
+            comparisonControl?.cancel(reason: "Resource pressure during CPU comparison.")
             discardLoadingSession = true
             return false
         }
@@ -275,6 +333,82 @@ private final class CPUExecutor: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    private struct ComparisonRun {
+        let tokens: [Int64]
+        let lines: [String]
+    }
+
+    func compare(reference: URL, baseline: [Int64]?, control: RunControl) async throws
+        -> (tokens: [Int64], lines: [String]) {
+        let result: ComparisonRun = try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    guard let tokenizer = self.tokenizer else {
+                        throw InferenceFailure(detail: "Tokenizer is not loaded.")
+                    }
+                    let messages = [ModelMessage(role: .user, content: "Explain why the sky is blue in one sentence.")]
+                    let input = try tokenizer.encode(tokenizer.format(messages))
+                    try control.check()
+                    if let error = self.cpu.beginGeneration() { throw InferenceFailure(detail: error) }
+                    control.attach(self.cpu)
+                    defer {
+                        control.attach(nil)
+                        self.cpu.finishGeneration()
+                    }
+                    func step(_ window: [Int64], record: Bool) throws -> (Int64, Double, [String]) {
+                        try control.check()
+                        let result = autoreleasepool {
+                            self.cpu.step(window.map { NSNumber(value: $0) }, reference: reference, record: record)
+                        }
+                        try control.check()
+                        if result["cancelled"] as? Bool == true { throw CancellationError() }
+                        if let error = result["error"] as? String { throw InferenceFailure(detail: error) }
+                        guard let token = (result["token"] as? NSNumber)?.int64Value,
+                              let time = (result["milliseconds"] as? NSNumber)?.doubleValue,
+                              let differences = result["comparison"] as? [String],
+                              record || differences.count == 65 else {
+                            throw InferenceFailure(detail: "Incomplete CPU comparison result.")
+                        }
+                        return (token, time, differences)
+                    }
+                    var window = input
+                    var windows: [[Int64]] = []
+                    var tokens: [Int64] = []
+                    var lines = ["Input IDs: " + input.map { String($0) }.joined(separator: ", ")]
+                    for index in 0..<16 {
+                        if index == 8 {
+                            // Discard transient state and replay the same accepted input windows.
+                            self.cpu.cancel()
+                            self.cpu.finishGeneration()
+                            try control.check()
+                            if let error = self.cpu.beginGeneration() { throw InferenceFailure(detail: error) }
+                            control.attach(self.cpu)
+                            for (replayed, priorWindow) in windows.enumerated() {
+                                let (token, _, _) = try step(priorWindow, record: false)
+                                guard token == tokens[replayed] else {
+                                    throw InferenceFailure(detail: "CPU replay token diverged.")
+                                }
+                            }
+                            lines.append("Replay after discarding state: first eight greedy outputs matched.")
+                        }
+                        windows.append(window)
+                        let (token, time, differences) = try step(window, record: baseline == nil)
+                        tokens.append(token)
+                        let expected = baseline?[index] ?? token
+                        lines.append("Step \(index + 1): token \(token), reference \(expected), inference \(time) ms")
+                        lines.append(contentsOf: differences)
+                        window = [expected]
+                    }
+                    if let baseline { lines.append("Greedy token matches: \(zip(tokens, baseline).filter { $0.0 == $0.1 }.count)/16") }
+                    continuation.resume(returning: ComparisonRun(tokens: tokens, lines: lines))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+        return (result.tokens, result.lines)
     }
 
     func generate(_ checkpoint: InferenceCheckpoint, control: RunControl, persistsCheckpoint: Bool,

@@ -421,6 +421,44 @@ static BOOL AxDetach(Runtime rt, OrtValue *source, OrtValue **output, NSString *
     return YES;
 }
 
+// The caller has already verified FP16 type and the exact expected shape for this window.
+static BOOL AxCompareSnapshot(Runtime rt, OrtValue *value, size_t count, NSURL *path, BOOL record,
+                              NSMutableArray<NSString *> *metrics, NSString *__strong *error) {
+    void *buffer = NULL;
+    if (!Check(rt.api, rt.api->GetTensorMutableData(value, &buffer), @"Read diagnostic tensor", error)) return NO;
+    const _Float16 *actual = buffer;
+    for (size_t i = 0; i < count; i++) {
+        if (!isfinite((float)actual[i])) {
+            *error = [@"Non-finite diagnostic tensor: " stringByAppendingString:path.lastPathComponent];
+            return NO;
+        }
+    }
+    NSError *io = nil;
+    if (record) {
+        NSData *view = [NSData dataWithBytesNoCopy:buffer length:count * sizeof(_Float16) freeWhenDone:NO];
+        if ([view writeToURL:path options:NSDataWritingWithoutOverwriting error:&io]) return YES;
+    } else {
+        NSData *reference = [NSData dataWithContentsOfURL:path options:NSDataReadingMappedIfSafe error:&io];
+        if (reference.length == count * sizeof(_Float16)) {
+            const _Float16 *expected = reference.bytes;
+            double maxAbsolute = 0, sumSquared = 0;
+            size_t bitDifferences = 0;
+            const uint16_t *actualBits = buffer, *expectedBits = reference.bytes;
+            for (size_t i = 0; i < count; i++) {
+                double delta = fabs((double)actual[i] - (double)expected[i]);
+                maxAbsolute = fmax(maxAbsolute, delta);
+                sumSquared += delta * delta;
+                bitDifferences += actualBits[i] != expectedBits[i];
+            }
+            [metrics addObject:[NSString stringWithFormat:@"%@: max abs %.9g, RMS %.9g, bits changed %zu/%zu",
+                path.lastPathComponent, maxAbsolute, sqrt(sumSquared / count), bitDifferences, count]];
+            return YES;
+        }
+    }
+    *error = io.localizedDescription ?: @"Reference tensor size changed.";
+    return NO;
+}
+
 @implementation AxForgeCPU {
     Runtime _runtime;
     OrtSession *_embedding;
@@ -681,6 +719,10 @@ static BOOL AxDetach(Runtime rt, OrtValue *source, OrtValue **output, NSString *
 }
 
 - (NSDictionary<NSString *, id> *)step:(NSArray<NSNumber *> *)ids {
+    return [self step:ids reference:nil record:NO];
+}
+
+- (NSDictionary<NSString *, id> *)step:(NSArray<NSNumber *> *)ids reference:(NSURL *)directory record:(BOOL)record {
     if (!_run || !ids.count || ids.count > 262144 || _past + (int64_t)ids.count > 262144 ||
         (_past != 0 && ids.count != 1)) return @{@"error": @"Invalid fixed-model inference window."};
 
@@ -709,6 +751,7 @@ static BOOL AxDetach(Runtime rt, OrtValue *source, OrtValue **output, NSString *
     float runnerUp = -INFINITY;
     NSDictionary *report = nil;
     double started = Now();
+    NSMutableArray<NSString *> *metrics = directory ? [NSMutableArray array] : nil;
 
     [self savePhase:[phase stringByAppendingString:@": embedding and input preparation"]];
     if (!AxAllocate(rt, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, inputDims, 2, &embedInput, &idBuffer,
@@ -782,6 +825,21 @@ static BOOL AxDetach(Runtime rt, OrtValue *source, OrtValue **output, NSString *
     }
 
     Sample(_log, [phase stringByAppendingString:@": validated outputs"], &_peak);
+    double inferenceMilliseconds = Now() - started;
+    if (directory) {
+        for (size_t i = 0; i < 65; i++) {
+            size_t count = AxVocabulary;
+            if (i) {
+                AxStateSpec spec = _specs[i - 1];
+                if (spec.grows) spec.dims[2] = total;
+                count = 1;
+                for (size_t dimension = 0; dimension < spec.rank; dimension++) count *= (size_t)spec.dims[dimension];
+            }
+            NSURL *path = [directory URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"%lld-%s.f16", total, outputs[i]]];
+            if (!AxCompareSnapshot(rt, result[i], count, path, record, metrics, &error)) goto done;
+        }
+    }
     [_cancelLock lock];
     if (!_cancelled) {
         for (size_t i = 0; i < AxStateCount; i++) {
@@ -791,7 +849,7 @@ static BOOL AxDetach(Runtime rt, OrtValue *source, OrtValue **output, NSString *
         }
         _past = total;
         report = @{@"token": @(best), @"logit": @(maximum), @"margin": @(maximum - runnerUp),
-                   @"milliseconds": @(Now() - started)};
+                   @"milliseconds": @(inferenceMilliseconds), @"comparison": metrics ?: @[]};
     }
     [_cancelLock unlock];
 

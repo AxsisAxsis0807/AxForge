@@ -11,6 +11,9 @@ NSDictionary<NSString *, id> * _Nonnull axforgeORTTest(NSString * _Nonnull name)
                            sequential:(BOOL)sequential;
 - (nullable NSString *)beginGeneration;
 - (NSDictionary<NSString *, id> * _Nonnull)step:(NSArray<NSNumber *> * _Nonnull)ids;
+- (NSDictionary<NSString *, id> * _Nonnull)step:(NSArray<NSNumber *> * _Nonnull)ids
+                                      reference:(NSURL * _Nullable)directory
+                                         record:(BOOL)record;
 - (void)cancel;
 - (void)finishGeneration;
 - (void)unload;

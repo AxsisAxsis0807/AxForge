@@ -28,6 +28,9 @@ struct DiagnosticView: View {
     @AppStorage("diagnosticCounter") private var counter = 0
     @AppStorage(NativeInference.sequentialPreference) private var sequentialCPU = false
     @AppStorage(NativeInference.partitionPreference) private var partitionedCPU = false
+    @State private var comparison: Task<Void, Never>?
+    @State private var comparisonReport = ""
+    @State private var comparisonStatus = ""
     @State private var report = "Not tested"
     @State private var showTasks = false
     @State private var pending = Set<ORTTest>()
@@ -103,6 +106,31 @@ struct DiagnosticView: View {
                         .disabled(!partitionedCPU)
                     Text("設定は次回のモデル読み込み時に適用します。")
                         .font(.caption)
+                }
+                Section("CPU方式の比較") {
+                    if comparison != nil {
+                        Button("比較を停止") { comparison?.cancel() }
+                    } else {
+                        Button("全体・分割保持・逐次解放を比較") {
+                            comparisonStatus = "比較中"
+                            comparisonReport = ""
+                            comparison = Task { @MainActor in
+                                defer { comparison = nil }
+                                do {
+                                    comparisonReport = try await NativeInference.shared.compareCPU()
+                                    comparisonStatus = "比較結果を保存できます"
+                                } catch is CancellationError {
+                                    comparisonStatus = "比較を停止しました"
+                                } catch {
+                                    comparisonStatus = error.localizedDescription
+                                }
+                            }
+                        }
+                    }
+                    if !comparisonStatus.isEmpty { Text(comparisonStatus) }
+                    if !comparisonReport.isEmpty {
+                        ShareLink(item: comparisonReport) { Label("比較結果を共有", systemImage: "square.and.arrow.up") }
+                    }
                 }
                 InferenceDiagnosticSection()
                 Section("ORT Test 01") {
