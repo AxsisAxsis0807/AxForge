@@ -95,7 +95,15 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
            let host = signed.host?.lowercased(),
            host.hasSuffix(".blob.core.windows.net") || host.hasSuffix(".actions.githubusercontent.com") {
             // Use a fresh request without Authorization and refuse a second redirect.
-            return try await receive(URLRequest(url: signed), allowLogRedirect: false)
+            do {
+                return try await receive(URLRequest(url: signed), allowLogRedirect: false)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                // Do not expose the presigned URL through an underlying transport error.
+                throw AgentGitReadError.invalidResponse
+            }
         }
         guard http.statusCode == 200 else { throw AgentGitReadError.httpStatus(http.statusCode) }
         let limit = 2_000_000

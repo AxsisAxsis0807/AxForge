@@ -79,7 +79,7 @@ actor AgentCoordinator {
                problem: String, attempt: AgentAttempt) async throws {
         guard attempt == .repair || attempt == .alternativeRepair else { throw AgentCoordinatorError.denied }
         let plan = try await writer.prepare(taskID: taskID, expectedHEAD: expectedHEAD, changes: changes)
-        let repair = AgentRepairIdentity(problem: problem, change: plan.changeIdentity)
+        let repair = AgentRepairIdentity(problem: problem, change: plan.editIdentity ?? plan.changeIdentity)
         try await run(taskID: taskID, role: .git, operation: .writeBranch, attempt: attempt,
                       repair: repair, plan: plan) { count in
             let oid = try await writer.send(plan)

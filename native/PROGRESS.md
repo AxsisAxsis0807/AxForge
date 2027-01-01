@@ -217,3 +217,8 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 書き込みアダプタの [Agent Core 53090943616](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53090943616) は成功。Actions 読み取りには旧コミット・許可外ワークフローの拒否、ジョブ試行番号とタイムアウトの保持をモックで確認するチェックを追加。
 - HTTP モックで実際の GraphQL リクエストを検査し、固定エンドポイント、期待HEAD、対象リポジトリとブランチ、追加ファイルの Base64 を確認する。
 - [Agent Core 53091073295](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53091073295) で対象SHA・許可リスト・試行番号の読み取りチェックが成功した。対象 Run と照合済みの失敗ジョブに限りログ取得を追加。署名付きログURLに移る場合は認証ヘッダーを破棄し、転送先とサイズを制限する。署名付き実URLの動作は未検証。dispatch と再試行は引き続き未実装。
+
+### Phase B 重複差分の追加判定
+
+- 書き込みアダプタの [IPA 53090943613](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53090943613) は成功。修正済み差分の判定に、変更バイト範囲と直近の文脈を使用する。変更箇所から離れた未変更文脈に差がある場合も同じ変更と認識する。完全な前後ハッシュは台帳とリモート照合に引き続き保持する。
+- 複数の離れた変更を一つの変更範囲として扱う。コードの意味を解析する判定は対象外。以前の識別子で保存した履歴との完全な同等判定は未検証。Phase C の dispatch・再試行、Phase D〜I、通常・最終監査と実機検証が残る。

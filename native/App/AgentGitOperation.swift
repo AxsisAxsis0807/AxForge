@@ -26,6 +26,7 @@ struct AgentGitOperation: Codable, Sendable {
     let changes: [FileIdentity]
     let changeIdentity: String
     let diff: [AgentGitFileChange]?
+    let editIdentity: String?
     private(set) var commit: String?
     private(set) var attemptKind: AgentAttempt?
     private(set) var attemptNumber: Int?
@@ -62,9 +63,11 @@ struct AgentGitOperation: Codable, Sendable {
         }.sorted { $0.path < $1.path }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
+        let ordered = changes.sorted { $0.path < $1.path }
         self.changes = identities
-        diff = changes.sorted { $0.path < $1.path }
+        diff = ordered
         changeIdentity = Self.digest(try encoder.encode(identities))
+        editIdentity = Self.digest(try encoder.encode(ordered.map(Self.edit)))
     }
 
     mutating func confirm(commit: String) throws {
@@ -72,6 +75,39 @@ struct AgentGitOperation: Codable, Sendable {
             throw AgentGitOperationError.invalidCommit
         }
         self.commit = commit
+    }
+
+    private struct Edit: Encodable {
+        let path: String
+        let removed: String?
+        let inserted: String?
+        let leftContext: String
+        let rightContext: String
+    }
+
+    // Fingerprint the changed byte span with local context. Unchanged bytes outside that
+    // context do not alter the identity, and whitespace within the edit stays significant.
+    private static func edit(_ change: AgentGitFileChange) -> Edit {
+        guard let old = change.before, let new = change.after else {
+            return Edit(path: change.path, removed: change.before.map(digest), inserted: change.after.map(digest),
+                        leftContext: "", rightContext: "")
+        }
+        let before = Data(old)
+        let after = Data(new)
+        let limit = min(before.count, after.count)
+        var left = 0
+        while left < limit && before[left] == after[left] { left += 1 }
+        var right = 0
+        while right < limit - left && before[before.count - 1 - right] == after[after.count - 1 - right] {
+            right += 1
+        }
+        let end = before.count - right
+        let bounded = 32
+        return Edit(path: change.path,
+                    removed: digest(before.subdata(in: left..<end)),
+                    inserted: digest(after.subdata(in: left..<(after.count - right))),
+                    leftContext: digest(before.subdata(in: max(0, left - bounded)..<left)),
+                    rightContext: digest(before.subdata(in: end..<min(before.count, end + bounded))))
     }
 
     private static func isCommit(_ value: String) -> Bool {

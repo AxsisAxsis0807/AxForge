@@ -267,6 +267,20 @@ import Foundation
         }
         let created = try await wireRemote.create(operation)
         require(created == staleRevision)
+        let context = String(repeating: "x", count: 48)
+        let editA = AgentGitFileChange(path: change.path,
+                                       before: Data((context + "old").utf8),
+                                       after: Data((context + "new").utf8))
+        let editB = AgentGitFileChange(path: change.path,
+                                       before: Data(("unrelated" + context + "old").utf8),
+                                       after: Data(("unrelated" + context + "new").utf8))
+        let diffA = try AgentGitOperation(taskID: concurrentID, scope: scope, defaultBranch: "main",
+                                          expectedHEAD: revision, observedHEAD: revision,
+                                          phase: .implementing, changes: [editA])
+        let diffB = try AgentGitOperation(taskID: concurrentID, scope: scope, defaultBranch: "main",
+                                          expectedHEAD: staleRevision, observedHEAD: staleRevision,
+                                          phase: .implementing, changes: [editB])
+        require(diffA.changeIdentity != diffB.changeIdentity && diffA.editIdentity == diffB.editIdentity)
         print("Agent core checks passed")
     }
 }
