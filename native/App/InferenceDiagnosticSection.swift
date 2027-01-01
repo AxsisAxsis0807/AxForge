@@ -17,6 +17,7 @@ struct InferenceDiagnosticSection: View {
     @State private var steps: [Step] = []
     @State private var inputIDs: [Int64] = []
     @State private var runLimit = 0
+    @State private var executionLog = ""
 
     private struct Comparison: Encodable {
         let inputIDs: [Int64]
@@ -66,6 +67,14 @@ struct InferenceDiagnosticSection: View {
                     }
                 }
                 .disabled(requestID != nil)
+            }
+            Button("Read execution log") { executionLog = AxForgeLifecycle.executionLog() }
+            Button("Copy execution log") {
+                executionLog = AxForgeLifecycle.executionLog()
+                UIPasteboard.general.string = executionLog
+            }
+            if !executionLog.isEmpty {
+                Text(executionLog).font(.caption.monospaced()).textSelection(.enabled)
             }
             Button("Read last inference stage") { readLastPhase() }
             if !metrics.isEmpty {
@@ -120,6 +129,7 @@ struct InferenceDiagnosticSection: View {
         guard requestID == nil, !loading else { return }
         do {
             guard var record = try InferenceCheckpoint.read() else { return }
+            AxForgeLifecycle.log("Recovery check: \(record.state.rawValue), \(record.stage), tokens=\(record.tokens.count), attempt=\(record.attempts)")
             output = record.text
             guard record.state == .running || record.state == .paused else {
                 if record.state == .failed || record.state == .stopped {
@@ -181,6 +191,12 @@ struct InferenceDiagnosticSection: View {
         defer {
             AxForgeLifecycle.shared?.finish(request.id, success: success)
             requestID = nil
+            AxForgeLifecycle.log("Run ended: \(result), tokens=\(tokenCount)")
+            if !success && scenePhase == .active,
+               let saved = try? InferenceCheckpoint.read(), saved.state == .paused,
+               saved.error == "Foreground mode ended when the app moved to the background." {
+                Task { await recover() }
+            }
         }
         do {
             let stream = await NativeInference.shared.generate(request, restoring: checkpoint)
@@ -192,6 +208,7 @@ struct InferenceDiagnosticSection: View {
                 case .token(let token, let count, let elapsed, _, let logit, let margin):
                     steps.append(Step(token: token, logit: logit, margin: margin))
                     tokenCount = max(tokenCount, count)
+                    AxForgeLifecycle.log("Token event: \(count)/\(runLimit)")
                     AxForgeLifecycle.shared?.updateProgress(request.id, completedUnits: tokenCount)
                     if count == 1 { firstTokenSeconds = elapsed }
                 case .textDelta(let text): output += text
@@ -213,6 +230,7 @@ struct InferenceDiagnosticSection: View {
             result = error.localizedDescription
         }
         metrics = (try? await NativeInference.shared.measurements()) ?? []
+        AxForgeLifecycle.log(metrics.joined(separator: " | "))
     }
 
     @MainActor
