@@ -470,7 +470,88 @@ import Foundation
         let next = try await otherStore.update(plannedID) { state in try state.claimWork() }
         require(next?.id == secondID)
         let proposed = try await coordinator.executeRole(taskID: plannedID, workID: secondID, role: .coder,
-                                                         revision: revision, phas…1499 tokens truncated…)
+                                                         revision: revision, phase: .implementing, requirements: ["B"]) {
+            AgentBoundRoleResponse(role: .coder, taskID: plannedID, workID: secondID, revision: revision,
+                                   summary: "Proposal only", requirementIDs: ["B"], evidenceReferences: [],
+                                   findings: [], proposedActions: [.proposePatch], unresolved: [])
+        }
+        require(proposed.workID == secondID)
+        let recorded = try await otherStore.report(plannedID)
+        require(recorded.roleAttempts?.first?.result == .proposed)
+        do {
+            _ = try await reopened.executeRole(taskID: plannedID, workID: secondID, role: .coder,
+                                               revision: revision, phase: .implementing, requirements: ["B"]) {
+                fatalError("Model started after its durable budget was exhausted")
+            }
+            fatalError("Role budget did not block execution")
+        } catch AgentStateError.exhausted {}
+        let blockedRole = try await store.report(plannedID)
+        require(blockedRole.phase == .blocked && blockedRole.roleAttempts?.count == 1)
+        var recovering = try AgentTaskState(requirements: ["A"], limits: limits)
+        try recovering.configureRoleBudget(4)
+        try recovering.transition(to: .planning)
+        try recovering.installWorkPlan(AgentWorkPlan(units: [first]))
+        try recovering.transition(to: .implementing)
+        _ = try recovering.claimWork()
+        let recoveryID = recovering.id
+        try await store.create(recovering)
+        do {
+            let lease = try await store.acquireRoleLease(recoveryID)
+            defer { withExtendedLifetime(lease) {} }
+            _ = try await store.update(recoveryID) { state in
+                try state.reserveRole(.coder, workID: firstID, revision: revision,
+                                      expectedPhase: .implementing, requirementIDs: ["A"])
+            }
+            do {
+                _ = try await otherStore.recoverRoleAttempt(recoveryID)
+                fatalError("Recovery interrupted a live role")
+            } catch AgentCoordinatorError.busy {}
+        }
+        let didRecover = try await otherStore.recoverRoleAttempt(recoveryID)
+        require(didRecover)
+        let recovered = try await store.load(recoveryID)
+        require(recovered.roleAttempts?.count == 1 && recovered.roleAttempts?.first?.result == .interrupted)
+        require(recovered.phase == .implementing && recovered.activeWorkID == firstID)
+        let didRecoverAgain = try await otherStore.recoverRoleAttempt(recoveryID)
+        require(!didRecoverAgain)
+        let nextCoder = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
+        require(nextCoder?.role == .coder)
+        _ = try await coordinator.executeRole(taskID: recoveryID, workID: firstID, role: .coder,
+                                               revision: revision, phase: .implementing, requirements: ["A"],
+                                               followSchedule: true) {
+            AgentBoundRoleResponse(role: .coder, taskID: recoveryID, workID: firstID, revision: revision,
+                                   summary: "Proposed", requirementIDs: ["A"], evidenceReferences: [],
+                                   findings: [], proposedActions: [.proposePatch], unresolved: [])
+        }
+        let unchecked = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
+        require(unchecked == nil)
+        let reviewRemote = AgentGitTestRemote(initial: revision, updated: staleRevision, mode: .lostResponse)
+        let reviewWriter = AgentGitWriter(scope: scope, remote: reviewRemote)
+        try await coordinator.stagePatchForReview(taskID: recoveryID, writer: reviewWriter,
+                                                  expectedHEAD: revision, changes: [change])
+        let nextReviewer = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
+        require(nextReviewer?.role == .reviewer && nextReviewer?.proposals.count == 1)
+        guard let firstPatch = nextReviewer?.patch else { fatalError("Missing staged patch") }
+        _ = try await coordinator.executeRole(taskID: recoveryID, workID: firstID, role: .reviewer,
+                                               revision: revision, phase: .implementing, requirements: ["A"],
+                                               followSchedule: true, patchID: firstPatch.id) {
+            AgentBoundRoleResponse(role: .reviewer, taskID: recoveryID, workID: firstID, revision: revision,
+                                   summary: "Rejected", requirementIDs: ["A"], evidenceReferences: [],
+                                   findings: ["Missing evidence"], proposedActions: [], unresolved: [],
+                                   reviewAccepted: false)
+        }
+        let rejectedPlan = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
+        require(rejectedPlan == nil)
+        let newRevision = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: staleRevision)
+        require(newRevision?.role == .coder && newRevision?.proposals.isEmpty == true)
+        var repairLimits = limits
+        repairLimits[.repair] = 2
+        var newPlanTask = try AgentTaskState(requirements: ["A"], limits: repairLimits)
+        try newPlanTask.configureRoleBudget(4)
+        let sourceRequirement = AgentInstruction.Requirement(id: "A", page: 1, firstLine: 1, lastLine: 1,
+                                                              original: "Add the file", description: "Add the file",
+                                                              mandatory: true, constraints: [], dependencies: [],
+                                                              paths: [change.path], verification: "Verify file")
         try newPlanTask.bindInstruction(AgentInstruction(id: UUID(), pages: [.init(number: 1, text: "Add the file")],
                                                         requirements: [sourceRequirement]))
         let originalAuthorization = AgentAutonomyAuthorization(

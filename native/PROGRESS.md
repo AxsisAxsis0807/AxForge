@@ -410,3 +410,4 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 接続設定の明示オプションでのみ、同一Runの Runner startup_failure に既存の永続化済み再試行を使う。製品の必須チェック失敗は別経路の修正へ渡し、同じ失敗したRunを再実行しない。
 - 応答が失われた再試行は同じRunの試行番号だけをバックオフ付きで照合し、一定回数で画面へ制御を返す。新しい試行を確認する前に新規再試行を送らない。旧設定は再試行無効として復号する。
 - 任意の workflow_dispatch、実アカウントのActions書き込み、端末でのポーリング・再起動の実測は引き続き未完了または未検証。
+- [Core 53111682381](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53111682381) は検証ソース転送の途中に省略文字が入り失敗。対象コミットの全変更ファイルをローカルの Git blob SHA と照合し、差異があった Core 検査ファイルを完全な内容で復元した。検証は復元後のHEADで取り直す。
