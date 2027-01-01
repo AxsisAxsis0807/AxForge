@@ -82,7 +82,7 @@ struct AgentTaskState: Codable {
         guard approval.matches(finding, taskID: id, currentRevision: currentRevision) else {
             throw AgentStateError.staleApproval
         }
-        guard findings.contains(where: { $0.id == finding.id && $0.revision == finding.revision }) else { throw AgentStateError.staleApproval }
+        guard findings.contains(finding) else { throw AgentStateError.staleApproval }
         evidence.removeAll()
         phase = .implementing
     }
