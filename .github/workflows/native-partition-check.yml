@@ -23,6 +23,39 @@ jobs:
         run: |
           python native/tools/reconstruct_partitions.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/partitions"
           test "$(find "$RUNNER_TEMP/partitions" -name '*.onnx' | wc -l)" -eq 3
+      - name: Compare original graph nodes and initializer metadata
+        run: |
+          python -m pip install onnx==1.20.1
+          python - <<'PY'
+          import collections, json, os
+          from pathlib import Path
+          import onnx
+          root = Path(os.environ["RUNNER_TEMP"])
+          plan = json.loads(Path("src/inference/threeStage/qwenRecipe.json").read_text())
+          original = onnx.load(root / "model" / plan["source_graph"], load_external_data=False)
+          def encoded(items):
+              return [item.SerializeToString(deterministic=True) for item in items]
+          weights = {t.name: t.SerializeToString(deterministic=True) for t in original.graph.initializer}
+          used_weights = set()
+          nodes = []
+          available = {v.name for v in original.graph.input}
+          outputs = set()
+          for stage in plan["stages"]:
+              graph = onnx.load(root / "partitions" / f"stage-{stage['stage']}.onnx", load_external_data=False)
+              assert encoded(graph.opset_import) == encoded(original.opset_import)
+              assert graph.ir_version == original.ir_version
+              assert len(graph.graph.node) == stage["node_count"]
+              assert all(v.name in available for v in graph.graph.input)
+              assert all(weights[t.name] == t.SerializeToString(deterministic=True) for t in graph.graph.initializer)
+              used_weights.update(t.name for t in graph.graph.initializer)
+              nodes.extend(encoded(graph.graph.node))
+              available.update(v.name for v in graph.graph.output)
+              outputs.update(v.name for v in graph.graph.output)
+          assert collections.Counter(nodes) == collections.Counter(encoded(original.graph.node))
+          assert {v.name for v in original.graph.output} <= outputs
+          print("Original node multiset, initializer metadata, stage dependencies and output names verified")
+          print("Unused original initializers:", sorted(set(weights) - used_weights))
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: native-verified-partition-graphs
