@@ -440,6 +440,33 @@ import Foundation
         } catch AgentActionsError.denied {}
         let retryCalls = await retryRemote.calls
         require(retryCalls == 1)
+        var planned = try AgentTaskState(requirements: ["A", "B"], limits: limits)
+        try planned.transition(to: .planning)
+        let firstID = UUID()
+        let secondID = UUID()
+        let first = AgentWorkPlan.Unit(id: firstID, title: "First", requirements: ["A"], dependencies: [])
+        let second = AgentWorkPlan.Unit(id: secondID, title: "Second", requirements: ["B"], dependencies: [firstID])
+        rejects { try planned.installWorkPlan(AgentWorkPlan(units: [first])) }
+        let cycle = AgentWorkPlan.Unit(id: firstID, title: "First", requirements: ["A"], dependencies: [secondID])
+        rejects { try planned.installWorkPlan(AgentWorkPlan(units: [cycle, second])) }
+        try planned.installWorkPlan(AgentWorkPlan(units: [second, first]))
+        try planned.transition(to: .implementing)
+        let claimed = try planned.claimWork()
+        require(claimed?.id == firstID)
+        rejects { _ = try planned.claimWork() }
+        try planned.transition(to: .verifying)
+        try planned.beginAttempt(.audit)
+        try planned.recordOutcome(AgentHistoryEntry(kind: .audit, attempt: 1, revision: revision,
+                                                     summary: "Verified", outcome: "passed", evidence: ["run/6"]))
+        try planned.recordEvidence(requirement: "A", reference: "run/6", currentRevision: revision)
+        try planned.transition(to: .reviewing)
+        rejects { try planned.complete(currentRevision: revision) }
+        try planned.verifyActiveWork(revision: revision)
+        try planned.beginNextWork()
+        let plannedID = planned.id
+        try await store.create(planned)
+        let next = try await otherStore.update(plannedID) { state in try state.claimWork() }
+        require(next?.id == secondID)
         print("Agent core checks passed")
     }
 }

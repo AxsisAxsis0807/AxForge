@@ -14,6 +14,8 @@ struct AgentStopReport: Codable {
     let findings: [AgentFinding]
     let gitOperations: [AgentGitOperation]?
     let actionsObservations: [AgentActionsObservation]?
+    let activeWorkID: UUID?
+    let verifiedWork: [UUID: AgentWorkVerification]?
 
     init(state: AgentTaskState) {
         taskID = state.id
@@ -28,6 +30,8 @@ struct AgentStopReport: Codable {
         findings = state.findings
         gitOperations = state.gitOperations
         actionsObservations = state.actionsObservations
+        activeWorkID = state.activeWorkID
+        verifiedWork = state.verifiedWork
     }
 }
 
@@ -95,7 +99,7 @@ actor AgentTaskStore {
                   let used = state.attempts[$0, default: 0]
                   return limit > 0 && used >= 0 && used <= limit
               }),
-              Set(state.evidence.keys).isSubset(of: state.requirements),
+              Set(state.evidence.keys).isSubset(of: state.requirements.union(state.instruction?.requirements.map(\.id) ?? [])),
               state.phase != .completed || state.requirements.isSubset(of: Set(state.evidence.keys))
         else { throw AgentStateError.invalidBudget }
         return state

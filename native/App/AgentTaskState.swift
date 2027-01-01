@@ -33,6 +33,9 @@ struct AgentTaskState: Codable {
     private(set) var gitOperations: [AgentGitOperation]?
     private(set) var actionsObservations: [AgentActionsObservation]?
     private(set) var instruction: AgentInstruction?
+    private(set) var workPlan: AgentWorkPlan?
+    private(set) var activeWorkID: UUID?
+    private(set) var verifiedWork: [UUID: AgentWorkVerification]?
     private(set) var approvedRepair: AgentRepairApproval?
     private(set) var approvedRepairTarget: AgentFindingTarget?
     private(set) var stopReason: String?
@@ -64,6 +67,54 @@ struct AgentTaskState: Codable {
         self.instruction = instruction
     }
 
+    mutating func installWorkPlan(_ plan: AgentWorkPlan) throws {
+        guard phase == .planning, !hasPendingAttempt, workPlan == nil else {
+            throw AgentStateError.invalidTransition
+        }
+        let known = Set(instruction?.requirements.map(\.id) ?? Array(requirements))
+        try plan.validate(required: requirements, known: known)
+        workPlan = plan
+    }
+
+    mutating func claimWork() throws -> AgentWorkPlan.Unit? {
+        guard phase == .implementing, !hasPendingAttempt, let workPlan, activeWorkID == nil else {
+            throw AgentStateError.invalidTransition
+        }
+        let completed = Set(verifiedWork?.keys.map { $0 } ?? [])
+        let unit = workPlan.next(after: completed)
+        activeWorkID = unit?.id
+        return unit
+    }
+
+    mutating func verifyActiveWork(revision: String) throws {
+        guard phase == .reviewing, !hasPendingAttempt, let activeWorkID,
+              let unit = workPlan?.units.first(where: { $0.id == activeWorkID }),
+              evidenceRevision == revision else { throw AgentStateError.invalidTransition }
+        var references: [String: String] = [:]
+        for requirement in unit.requirements {
+            // Optional work requirements count only when they have the same independent evidence as mandatory work.
+            guard let reference = evidence[requirement],
+                  hasPassingAudit(reference: reference, revision: revision) else {
+                throw AgentStateError.missingEvidence
+            }
+            references[requirement] = reference
+        }
+        var completed = verifiedWork ?? [:]
+        completed[activeWorkID] = AgentWorkVerification(revision: revision, evidence: references)
+        verifiedWork = completed
+        self.activeWorkID = nil
+    }
+
+    mutating func beginNextWork() throws {
+        guard phase == .reviewing, !hasPendingAttempt, activeWorkID == nil,
+              let plan = workPlan, plan.next(after: Set(verifiedWork?.keys.map { $0 } ?? [])) != nil else {
+            throw AgentStateError.invalidTransition
+        }
+        evidence.removeAll()
+        evidenceRevision = nil
+        phase = .implementing
+    }
+
     mutating func transition(to next: AgentPhase) throws {
         guard !hasPendingAttempt else { throw AgentStateError.pendingAttempt }
         let allowed: [AgentPhase]
@@ -87,6 +138,11 @@ struct AgentTaskState: Codable {
 
     mutating func complete(currentRevision: String) throws {
         guard phase == .reviewing, !hasPendingAttempt else { throw AgentStateError.invalidTransition }
+        if let workPlan {
+            guard activeWorkID == nil, verifiedWork?.count == workPlan.units.count else {
+                throw AgentStateError.missingEvidence
+            }
+        }
         guard evidenceRevision == currentRevision, hasCompletionEvidence(for: currentRevision) else {
             throw AgentStateError.missingEvidence
         }
@@ -110,7 +166,8 @@ struct AgentTaskState: Codable {
     // The host supplies the current revision and records independently verified audit outcomes.
     mutating func recordEvidence(requirement: String, reference: String, currentRevision: String) throws {
         guard phase == .verifying || phase == .reviewing,
-              requirements.contains(requirement), !reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              (requirements.contains(requirement) || instruction?.requirements.contains(where: { $0.id == requirement }) == true),
+              !reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               currentRevision.utf8.count == 40,
               currentRevision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               hasPassingAudit(reference: reference, revision: currentRevision) else {

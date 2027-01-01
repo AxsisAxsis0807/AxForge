@@ -171,7 +171,7 @@ actor AgentCoordinator {
         }
         let kind: AgentAttempt = finalAudit ? .finalAudit : .audit
         let count = try await store.update(taskID) { state in
-            guard Set(requirements.keys).isSubset(of: state.requirements) else { throw AgentCoordinatorError.denied }
+            guard Set(requirements.keys).isSubset(of: state.requirements.union(state.instruction?.requirements.map(\.id) ?? [])) else { throw AgentCoordinatorError.denied }
             try state.beginAttempt(kind)
             return state.attempts[kind, default: 0]
         }
@@ -280,6 +280,8 @@ actor AgentCoordinator {
             guard AgentPermission.allows(operation, role: role, phase: state.phase) else {
                 throw AgentCoordinatorError.denied
             }
+            if state.workPlan != nil, operation == .writeBranch || operation == .proposePatch,
+               state.activeWorkID == nil { throw AgentCoordinatorError.denied }
             if let plan, let target = state.approvedRepairTarget {
                 guard target.repository == plan.repository, target.branch == plan.branch,
                       state.approvedRepair?.revision == plan.expectedHEAD else {
