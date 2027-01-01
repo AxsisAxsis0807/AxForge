@@ -159,3 +159,6 @@
 ## 実機登録失敗の修正候補 (2027-01-01)
 - 実機ログ: registration=false、1/16と8/16で中断、2回の復旧後16/16完了、通知成功、最大2947.97 MiB、thermal nominal。
 - Apple WWDC25 227に沿って開始時登録へ変更、完全一致識別子を追加、実行時Bundle ID・許可一覧・モードを記録。IPA検査に完全一致項目を追加。即時実行戦略は維持し、登録失敗と要求拒否を区別する。モデル・Webは変更しない。実機登録・開始・バックグラウンド継続は未確認。
+
+## Background pressure investigation (2027-01-01)
+Device: runtime bundle differs from original; dynamic registration, submit and handler succeeded. Four tokens before resource-pressure release; peak 2836.57 MiB, after release 467.60 MiB, sampled thermal nominal. Exact warning previously ambiguous. Diagnostic now logs memory versus thermal warning and scene/thermal state; safety policy unchanged. Reviewed native ORTBridge session creation, NativeInference pressure handling, Web outputHead.ts graph splitting/integrity, partitionLoad.ts and stageWorkerJob.ts excerpts. Native CPU uses default session options. Next: verify arena/prepacking/thread options against pinned ORT API, measure parity and memory; investigate recipe-based graph partition if insufficient. No partition implementation or measured reduction yet. Preserve fixed model and foreground baseline.
