@@ -9,7 +9,7 @@ struct AgentGitScope: Codable {
     let branch: String
     let allowedDirectories: [String]
 
-    private static func validPath(_ path: String) -> Bool {
+    static func validPath(_ path: String) -> Bool {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         return !parts.isEmpty && parts.allSatisfy {
             !$0.isEmpty && $0 != "." && $0 != ".." && $0.lowercased() != ".git"

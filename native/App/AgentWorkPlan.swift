@@ -55,6 +55,26 @@ struct AgentAutonomyAuthorization: Codable, Sendable {
     let filePaths: Set<String>
     let requirements: Set<String>
 
+    var isValid: Bool {
+        let repository = target.repository.split(separator: "/", omittingEmptySubsequences: false)
+        let branch = target.branch
+        let namesValid = repository.count == 2 && repository.allSatisfy { component in
+            !component.isEmpty && component != "." && component != ".." &&
+            component.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) ||
+                (97...122).contains($0) || [45, 46, 95].contains($0) }
+        }
+        let allowed = directories.union(filePaths)
+        return namesValid && AgentGitScope.validPath(branch) && !branch.hasPrefix("-") &&
+            !["main", "master"].contains(branch) && !branch.hasPrefix("refs/") && !branch.contains("..") &&
+            !branch.contains("@{") && !branch.hasSuffix(".") && branch.split(separator: "/").allSatisfy {
+                !$0.hasPrefix(".") && !$0.hasSuffix(".lock")
+            } && branch.rangeOfCharacter(from: CharacterSet(charactersIn: "~^:?*[ ")
+                .union(.whitespacesAndNewlines)) == nil &&
+            !allowed.isEmpty && allowed.allSatisfy {
+                AgentGitScope.validPath($0) && $0.lowercased() != ".github" && !$0.lowercased().hasPrefix(".github/")
+            }
+    }
+
     func allows(_ path: String) -> Bool {
         filePaths.contains(path) || directories.contains { path.hasPrefix($0 + "/") }
     }

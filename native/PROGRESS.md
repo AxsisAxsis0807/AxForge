@@ -359,3 +359,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - `11a5b8e` の [Core 53105628955](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105628955) と [IPA 53105629045](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105629045) は成功。範囲外のコード取得と差分ID差し替えを拒否する。
 - 最新実装HEAD `d021eae0df10b03ff8f2f0ad92f31830304d59d3` の [Core 53105777299](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105777299) と [IPA 53105777237](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105777237) は成功。[署名なしIPA](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53105777237/artifacts/18388088009) を生成した。Core では別差分の承認を拒否し、正しい個別承認が送信前に消費されることを確認した。
 - 次は初回許可・例外承認のUIと通常モードの連続実行を接続し、ユーザー操作は例外時の承認に限定する。端末上のロール、実GitHub、Phase C dispatch、通常5周・最終10周は引き続き未検証または未完了。固定モデル、量子化、Web版への変更なし。配布は No-Go。
+
+### Phase H 初回許可と例外承認
+
+- 基準 `91e8d52`。保存済みタスクの詳細から、初回のみリポジトリ・作業ブランチ・許可ディレクトリと個別ファイルを入力し、必須要件を表示したうえで許可を保存できるようにした。入力の形式と危険なパスは UI と Store で検証する。
+- 例外操作として、同一HEADに対するレビュー済み変更の前後全文とハッシュを確認し、ユーザーの明示操作で個別承認を保存する。保存しただけでは送信しない。
+- 通常の自動承認にこの画面での差分承認は不要。初回モデル準備、タスク作成と会話、実行開始UI、Keychain設定、実機操作は未統合または未検証。配布は No-Go。

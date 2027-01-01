@@ -92,9 +92,7 @@ struct AgentTaskState: Codable {
         let known = Set(instruction?.requirements.map(\.id) ?? Array(requirements))
         guard phase == .queued, autonomy == nil, requirements.isSubset(of: authorization.requirements),
               authorization.requirements.isSubset(of: known),
-              !authorization.target.repository.isEmpty, !authorization.target.branch.isEmpty,
-              !["main", "master"].contains(authorization.target.branch),
-              !authorization.directories.isEmpty || !authorization.filePaths.isEmpty else {
+              authorization.isValid else {
             throw AgentStateError.invalidTransition
         }
         autonomy = authorization
@@ -130,6 +128,13 @@ struct AgentTaskState: Codable {
             throw AgentStateError.staleApproval
         }
         try requireReviewedPatch(patch)
+    }
+
+    func specificationReviewCandidate() -> AgentPatchReview? {
+        guard phase == .implementing, !hasPendingAttempt, let review = patchReview,
+              (try? validateSpecificationScope(review.patch)) != nil,
+              (try? requireReviewedPatch(review.patch)) != nil else { return nil }
+        return review
     }
 
     mutating func recordSpecificationApproval(_ approval: AgentSpecificationApproval) throws {

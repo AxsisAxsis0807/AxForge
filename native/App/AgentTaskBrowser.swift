@@ -55,6 +55,8 @@ private struct AgentTaskReportView: View {
     @State private var acting = false
     @State private var actionError: String?
     @State private var confirmStop = false
+    @State private var showAuthorization = false
+    @State private var showSpecification = false
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -103,6 +105,27 @@ private struct AgentTaskReportView: View {
                     if let actionError { Text(actionError).foregroundStyle(.secondary) }
                 }
                 .disabled(acting)
+            }
+            if let authorization = report.autonomy {
+                Section("自律開発の許可") {
+                    LabeledContent("リポジトリ", value: authorization.target.repository)
+                    LabeledContent("ブランチ", value: authorization.target.branch)
+                    ForEach(authorization.directories.sorted(), id: \.self) { path in Text(path + "/") }
+                    ForEach(authorization.filePaths.sorted(), id: \.self) { path in Text(path) }
+                }
+            } else if report.phase == .queued {
+                Section("自律開発の許可") {
+                    Button("初回の作業範囲を設定") { showAuthorization = true }
+                }
+            }
+            if report.reviewForSpecificationApproval != nil {
+                Section("例外操作") {
+                    if report.specificationApproval != nil {
+                        Text("個別承認を保存済み").foregroundStyle(.secondary)
+                    } else {
+                        Button("重大な変更を確認") { showSpecification = true }
+                    }
+                }
             }
             Section("要件") {
                 ForEach(report.verifiedEvidence.keys.sorted(), id: \.self) { id in
@@ -155,6 +178,16 @@ private struct AgentTaskReportView: View {
             }
         }
         .navigationTitle("タスク詳細")
+        .sheet(isPresented: $showAuthorization) {
+            AgentInitialAuthorizationView(taskID: report.taskID,
+                                          requirements: Set(report.unresolved).union(report.verifiedEvidence.keys),
+                                          didSave: refresh)
+        }
+        .sheet(isPresented: $showSpecification) {
+            if let review = report.reviewForSpecificationApproval {
+                AgentSpecificationApprovalView(review: review, didSave: refresh)
+            }
+        }
         .refreshable { await refresh() }
         .confirmationDialog("このタスクを停止しますか？", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("タスクを停止", role: .destructive) { perform(.stop) }

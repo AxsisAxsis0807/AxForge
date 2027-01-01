@@ -555,6 +555,13 @@ import Foundation
         let originalAuthorization = AgentAutonomyAuthorization(
             target: AgentFindingTarget(repository: scope.repository, branch: scope.branch),
             directories: [], filePaths: [change.path], requirements: ["A"])
+        require(originalAuthorization.isValid)
+        for unsafePath in ["native/../package.json", ".github/workflows/build.yml", "/native", "native//App.swift"] {
+            require(!AgentAutonomyAuthorization(target: originalAuthorization.target,
+                                                 directories: [], filePaths: [unsafePath], requirements: ["A"]).isValid)
+        }
+        require(!AgentAutonomyAuthorization(target: .init(repository: "owner/repository", branch: "main"),
+                                             directories: ["native"], filePaths: [], requirements: ["A"]).isValid)
         try newPlanTask.authorizeAutonomy(originalAuthorization)
         rejects {
             try newPlanTask.authorizeAutonomy(AgentAutonomyAuthorization(

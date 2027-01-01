@@ -17,6 +17,9 @@ struct AgentStopReport: Codable {
     let activeWorkID: UUID?
     let verifiedWork: [UUID: AgentWorkVerification]?
     let roleAttempts: [AgentRoleAttemptRecord]?
+    let autonomy: AgentAutonomyAuthorization?
+    let reviewForSpecificationApproval: AgentPatchReview?
+    let specificationApproval: AgentSpecificationApproval?
 
     init(state: AgentTaskState) {
         taskID = state.id
@@ -34,6 +37,9 @@ struct AgentStopReport: Codable {
         activeWorkID = state.activeWorkID
         verifiedWork = state.verifiedWork
         roleAttempts = state.roleAttempts
+        autonomy = state.autonomy
+        specificationApproval = state.specificationApproval
+        reviewForSpecificationApproval = state.specificationReviewCandidate()
     }
 }
 
