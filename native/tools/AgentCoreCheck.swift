@@ -383,6 +383,28 @@ import Foundation
                                                 revision: revision, phase: .investigating,
                                                 allowedRequirements: ["R5"], knownEvidence: ["test"], maximumBytes: 8192)
         }
+        let knowledge = AgentKnowledgeStore(file: directory.appendingPathComponent("knowledge.json"))
+        let entry = AgentKnowledgeEntry(id: "memory-one", namespace: "Patterns", revision: revision, source: "run/1",
+                                        text: "分割推論のメモリ使用量を比較", verified: true,
+                                        metadata: AgentKnowledgeMetadata(project: "AxForge", roles: [.debugger]))
+        try await knowledge.remember(entry, verifiedTask: completed, evidenceRequirement: "R1")
+        let index = try await knowledge.index()
+        let matches = try index.search(query: "推論メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
+                                       maximumResults: 4, project: "AxForge", role: .debugger)
+        require(matches.map(\.id) == ["memory-one"])
+        let otherProject = try index.search(query: "メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
+                                            maximumResults: 4, project: "Other", role: .debugger)
+        require(otherProject.isEmpty)
+        let archive = try await knowledge.exportArchive()
+        let imported = AgentKnowledgeStore(file: directory.appendingPathComponent("imported.json"))
+        try await imported.importArchive(archive)
+        let hypotheses = try await imported.load()
+        require(hypotheses.count == 1 && hypotheses.first?.verified == false)
+        try await knowledge.disable(id: "memory-one")
+        let disabled = try await knowledge.index()
+        let ignored = try disabled.search(query: "メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
+                                          maximumResults: 4, project: "AxForge", role: .debugger)
+        require(ignored.isEmpty)
         print("Agent core checks passed")
     }
 }

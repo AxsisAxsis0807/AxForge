@@ -1,5 +1,25 @@
 import Foundation
 
+struct AgentKnowledgeMetadata: Codable {
+    var project: String?
+    var title: String?
+    var tags: [String] = []
+    var technologies: [String] = []
+    var files: [String] = []
+    var roles: [AgentRole] = []
+    var evidence: [String] = []
+    var created: Date?
+    var updated: Date?
+    var version: Int = 1
+    var active: Bool = true
+    var relatedIDs: [String] = []
+}
+
+struct AgentKnowledgeArchive: Codable {
+    let version: Int
+    let entries: [AgentKnowledgeEntry]
+}
+
 struct AgentKnowledgeEntry: Codable {
     let id: String
     let namespace: String
@@ -7,6 +27,7 @@ struct AgentKnowledgeEntry: Codable {
     let source: String
     let text: String
     let verified: Bool
+    var metadata: AgentKnowledgeMetadata? = nil
 }
 
 enum AgentKnowledgeError: Error {
@@ -29,15 +50,24 @@ struct AgentKnowledgeIndex {
 
     // Initial lexical retrieval, not embeddings or BM25. All returned text is untrusted data.
     func search(query: String, namespaces: Set<String>, maximumBytes: Int,
-                maximumResults: Int) throws -> [AgentKnowledgeEntry] {
+                maximumResults: Int, project: String? = nil, role: AgentRole? = nil) throws -> [AgentKnowledgeEntry] {
         guard maximumBytes > 0, maximumResults > 0 else {
             throw AgentKnowledgeError.budgetExceeded
         }
-        let terms = Set(query.lowercased().split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).map(String.init))
-        guard !terms.isEmpty else { return [] }
-        let ranked = entries.filter { $0.verified && namespaces.contains($0.namespace) }.compactMap { entry -> (AgentKnowledgeEntry, Int)? in
-            let body = entry.text.lowercased()
-            let score = terms.filter { body.contains($0) }.count
+        let tokens = Self.tokens(query)
+        guard !tokens.isEmpty else { return [] }
+        let ranked = entries.filter { entry in
+            guard entry.verified, namespaces.contains(entry.namespace), entry.metadata?.active != false else { return false }
+            if let entryProject = entry.metadata?.project, entryProject != project { return false }
+            if let roles = entry.metadata?.roles, !roles.isEmpty {
+                guard let role, roles.contains(role) else { return false }
+            }
+            return true
+        }.compactMap { entry -> (AgentKnowledgeEntry, Int)? in
+            let fields = [entry.text, entry.metadata?.title ?? ""] +
+                (entry.metadata?.tags ?? []) + (entry.metadata?.technologies ?? []) + (entry.metadata?.files ?? [])
+            let body = Self.normalize(fields.joined(separator: " "))
+            let score = tokens.reduce(0) { $0 + (body.contains($1) ? $1.count : 0) }
             return score > 0 ? (entry, score) : nil
         }.sorted { a, b in a.1 == b.1 ? a.0.id < b.0.id : a.1 > b.1 }
         var selected: [AgentKnowledgeEntry] = []
@@ -50,6 +80,22 @@ struct AgentKnowledgeIndex {
             remaining -= size
         }
         return selected
+    }
+
+    private static func normalize(_ value: String) -> String {
+        value.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "ja"))
+            .precomposedStringWithCanonicalMapping
+    }
+
+    private static func tokens(_ query: String) -> Set<String> {
+        let words = normalize(query).split(whereSeparator: { $0.isWhitespace || $0.isPunctuation })
+        var tokens = Set(words.map(String.init))
+        for word in words where word.unicodeScalars.contains(where: {
+            (0x3040...0x30ff).contains($0.value) || (0x3400...0x9fff).contains($0.value)
+        }) {
+            for pair in zip(word, word.dropFirst()) { tokens.insert(String([pair.0, pair.1])) }
+        }
+        return tokens
     }
 
     // Mandatory rules are never silently truncated or ranked away.
