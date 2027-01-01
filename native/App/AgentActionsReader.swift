@@ -26,6 +26,7 @@ actor AgentActionsReader {
     struct Job: Decodable, Sendable {
         let id: Int
         let run_id: Int
+        let name: String
         let head_sha: String
         let status: String
         let conclusion: String?
@@ -88,6 +89,10 @@ actor AgentActionsReader {
 
     func jobs(runID: Int, workflow: Int, revision: String) async throws -> [Job] {
         let run = try await run(id: runID, workflow: workflow, revision: revision)
+        return try await jobs(for: run, revision: revision)
+    }
+
+    private func jobs(for run: Run, revision: String) async throws -> [Job] {
         let data = try await get(["actions", "runs", String(run.id), "attempts", String(run.run_attempt), "jobs"], [URLQueryItem(name: "per_page", value: "100")])
         let result = try JSONDecoder().decode(Jobs.self, from: data)
         guard result.total_count == result.jobs.count else { throw AgentActionsError.incompletePage }
@@ -103,6 +108,33 @@ actor AgentActionsReader {
         let result = try JSONDecoder().decode(Artifacts.self, from: data)
         guard result.total_count == result.artifacts.count else { throw AgentActionsError.incompletePage }
         return result.artifacts
+    }
+
+    struct Requirement: Sendable {
+        let job: String
+        let step: String
+    }
+
+    // A trusted host maps each mandatory requirement to a named check.
+    func evidence(runID: Int, workflow: Int, revision: String,
+                  requirements: [String: Requirement]) async throws -> [String: String] {
+        guard !requirements.isEmpty else { throw AgentActionsError.denied }
+        let selected = try await run(id: runID, workflow: workflow, revision: revision)
+        guard selected.status == "completed", selected.conclusion == "success" else {
+            throw AgentActionsError.denied
+        }
+        let jobs = try await jobs(for: selected, revision: revision)
+        return try requirements.mapValues { requirement in
+            let matchingJobs = jobs.filter { $0.name == requirement.job }
+            guard matchingJobs.count == 1, let job = matchingJobs.first, job.status == "completed",
+                  job.conclusion == "success", let steps = job.steps else { throw AgentActionsError.denied }
+            let matchingSteps = steps.filter { $0.name == requirement.step }
+            guard matchingSteps.count == 1, let step = matchingSteps.first,
+                  step.status == "completed", step.conclusion == "success" else {
+                throw AgentActionsError.denied
+            }
+            return "actions/run/\(runID)/attempt/\(selected.run_attempt)/job/\(job.id)/step/\(step.number)"
+        }
     }
 
     func failureLog(jobID: Int, runID: Int, workflow: Int, revision: String) async throws -> String {

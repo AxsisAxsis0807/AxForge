@@ -213,7 +213,7 @@ import Foundation
             if path.last == "jobs" {
                 precondition(path == ["actions", "runs", "3", "attempts", "2", "jobs"])
                 return Data("""
-                    {"total_count":1,"jobs":[{"id":4,"run_id":3,"head_sha":"\(revision)",
+                    {"total_count":1,"jobs":[{"id":4,"run_id":3,"name":"check","head_sha":"\(revision)",
                     "status":"completed","conclusion":"timed_out","steps":[]}]}
                     """.utf8)
             }
@@ -281,6 +281,39 @@ import Foundation
                                           expectedHEAD: staleRevision, observedHEAD: staleRevision,
                                           phase: .implementing, changes: [editB])
         require(diffA.changeIdentity != diffB.changeIdentity && diffA.editIdentity == diffB.editIdentity)
+        let pass = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [8]) { path, _ in
+            if path.last == "jobs" {
+                return Data("""
+                    {"total_count":1,"jobs":[{"id":4,"run_id":3,"name":"check","head_sha":"\(revision)",
+                    "status":"completed","conclusion":"success","steps":[
+                    {"name":"Verify","number":1,"status":"completed","conclusion":"success"}]}]}
+                    """.utf8)
+            }
+            return Data("""
+                {"id":3,"workflow_id":8,"head_sha":"\(revision)","head_branch":"native/phase1",
+                "event":"push","status":"completed","conclusion":"success","run_attempt":2}
+                """.utf8)
+        }
+        var verificationLimits = limits
+        verificationLimits[.audit] = 2
+        var verifying = try AgentTaskState(requirements: ["R4"], limits: verificationLimits)
+        try verifying.transition(to: .planning)
+        try verifying.transition(to: .implementing)
+        try verifying.transition(to: .verifying)
+        let verifyingID = verifying.id
+        try await store.create(verifying)
+        do {
+            try await coordinator.verifyActions(taskID: verifyingID, actions: pass, runID: 3, workflow: 8,
+                                                revision: revision, requirements: ["R4": .init(job: "check", step: "Missing")],
+                                                finalAudit: false)
+            fatalError("Missing step accepted as verification evidence")
+        } catch AgentActionsError.denied {}
+        try await coordinator.verifyActions(taskID: verifyingID, actions: pass, runID: 3, workflow: 8,
+                                            revision: revision, requirements: ["R4": .init(job: "check", step: "Verify")],
+                                            finalAudit: false)
+        let verified = try await store.load(verifyingID)
+        require(verified.attempts[.audit] == 2 && verified.history.count == 2)
+        require(verified.evidence["R4"] == "actions/run/3/attempt/2/job/4/step/1")
         print("Agent core checks passed")
     }
 }

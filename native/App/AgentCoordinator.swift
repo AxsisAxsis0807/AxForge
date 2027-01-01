@@ -66,6 +66,45 @@ actor AgentCoordinator {
         try await complete(taskID: taskID) { try await writer.currentHEAD() }
     }
 
+    func verifyActions(taskID: UUID, actions: AgentActionsReader, runID: Int, workflow: Int,
+                       revision: String, requirements: [String: AgentActionsReader.Requirement],
+                       finalAudit: Bool) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        guard revision.utf8.count == 40,
+              revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw AgentCoordinatorError.denied
+        }
+        let kind: AgentAttempt = finalAudit ? .finalAudit : .audit
+        let count = try await store.update(taskID) { state in
+            guard Set(requirements.keys).isSubset(of: state.requirements) else { throw AgentCoordinatorError.denied }
+            try state.beginAttempt(kind)
+            return state.attempts[kind, default: 0]
+        }
+        let evidence: [String: String]
+        do {
+            evidence = try await actions.evidence(runID: runID, workflow: workflow, revision: revision,
+                                                  requirements: requirements)
+            try Task.checkCancellation()
+        } catch {
+            try await store.update(taskID) { state in
+                try state.recordOutcome(AgentHistoryEntry(kind: kind, attempt: count, revision: revision,
+                                                           summary: "Actions verification failed", outcome: "failed",
+                                                           evidence: ["No successful check evidence accepted"]))
+            }
+            throw error
+        }
+        try await store.update(taskID) { state in
+            try state.recordOutcome(AgentHistoryEntry(kind: kind, attempt: count, revision: revision,
+                                                       summary: "Verified GitHub Actions checks", outcome: "passed",
+                                                       evidence: evidence.values.sorted()))
+            for (requirement, reference) in evidence {
+                try state.recordEvidence(requirement: requirement, reference: reference, currentRevision: revision)
+            }
+        }
+    }
+
     func execute(taskID: UUID, role: AgentRole, operation: AgentOperation,
                  attempt: AgentAttempt, repair: AgentRepairIdentity? = nil,
                  perform: @escaping @Sendable () async throws -> AgentHistoryEntry) async throws {
