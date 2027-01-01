@@ -64,8 +64,12 @@ struct AgentKnowledgeIndex {
             }
             return true
         }.compactMap { entry -> (AgentKnowledgeEntry, Int)? in
-            let fields = [entry.text, entry.metadata?.title ?? ""] +
-                (entry.metadata?.tags ?? []) + (entry.metadata?.technologies ?? []) + (entry.metadata?.files ?? [])
+            var fields = [entry.text, entry.metadata?.title ?? ""]
+            if let metadata = entry.metadata {
+                fields.append(contentsOf: metadata.tags)
+                fields.append(contentsOf: metadata.technologies)
+                fields.append(contentsOf: metadata.files)
+            }
             let body = Self.normalize(fields.joined(separator: " "))
             let score = tokens.reduce(0) { $0 + (body.contains($1) ? $1.count : 0) }
             return score > 0 ? (entry, score) : nil

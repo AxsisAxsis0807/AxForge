@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 oracle = runpy.run_path(str(ROOT / "native/tools/reference-cpu.py"))
 recipe = runpy.run_path(str(ROOT / "native/tools/reconstruct_partitions.py"))
 
-def run(directory, ids, limit, sequential=False):
+def run(directory, ids, limit, sequential=False, capture=None):
     plan = json.loads((ROOT / "src/inference/threeStage/qwenRecipe.json").read_text())
     source = (directory / plan["source_graph"]).read_bytes()
     if recipe["digest"](source) != oracle["FILES"][oracle["DECODER"]][1]:
@@ -78,10 +78,34 @@ def run(directory, ids, limit, sequential=False):
             flat = logits[0,0]
             token = int(np.argmax(flat))
             steps.append(dict(token=token, logit=float(flat[token]), margin=float(flat[token])-float(np.partition(flat,-2)[-2])))
+            if capture is not None:
+                capture(len(steps), logits, next_state, token)
             if token in (248046,248044):
                 break
             state, past, ids = next_state, total, [token]
         return steps
+
+def compare_snapshot(path, logits, state):
+    tensors = dict(state, logits=logits)
+    comparison = {}
+    with np.load(path, allow_pickle=False) as reference:
+        if set(reference.files) != set(tensors):
+            raise ValueError(f"Tensor names differ at {path.name}")
+        for name, actual in sorted(tensors.items()):
+            expected = reference[name]
+            if expected.shape != actual.shape or expected.dtype != actual.dtype:
+                raise ValueError(f"Tensor schema differs for {name} at {path.name}")
+            if not np.isfinite(expected).all() or not np.isfinite(actual).all():
+                raise ValueError(f"Nonfinite tensor {name} at {path.name}")
+            diff = actual.astype(np.float32) - expected.astype(np.float32)
+            comparison[name] = {
+                "max_abs": float(np.max(np.abs(diff), initial=0)),
+                "rmse": float(np.sqrt(np.mean(np.square(diff), dtype=np.float64))) if diff.size else 0.0,
+                "different_elements": int(np.count_nonzero(diff)),
+                "elements": int(diff.size),
+            }
+    return comparison
+
 
 def main():
     p = argparse.ArgumentParser()
@@ -90,11 +114,28 @@ def main():
     p.add_argument("--limit", type=int, default=16)
     p.add_argument("--sequential", action="store_true")
     p.add_argument("--baseline", type=Path, help="Previously verified full CPU JSON; avoids contaminating candidate peak RSS")
+    p.add_argument("--snapshot-directory", type=Path)
+    p.add_argument("--numeric-report", type=Path)
     a = p.parse_args()
+    if a.snapshot_directory and (not a.baseline or not a.numeric_report):
+        p.error("--snapshot-directory requires --baseline and --numeric-report")
     ids = json.loads(a.input_ids.read_text())
     baseline = json.loads(a.baseline.read_text())["steps"] if a.baseline else oracle["run"](a.directory, ids, a.limit)
     started = time.monotonic()
-    candidate = run(a.directory, ids, a.limit, a.sequential)
+    numeric = []
+    capture = None
+    if a.snapshot_directory:
+        def capture(step, logits, state, token):
+            # Compare the divergence step itself, then stop comparing different token contexts.
+            if numeric and not numeric[-1]["token_matches"]:
+                return
+            matches = step <= len(baseline) and baseline[step - 1]["token"] == token
+            if step <= len(baseline):
+                tensors = compare_snapshot(a.snapshot_directory / f"{step:04d}.npz", logits, state)
+                numeric.append({"step": step, "token_matches": matches, "tensors": tensors})
+    candidate = run(a.directory, ids, a.limit, a.sequential, capture=capture)
+    if a.numeric_report:
+        a.numeric_report.write_text(json.dumps(numeric, indent=2) + "\n")
     print(json.dumps({"candidate_seconds": time.monotonic()-started, "process_peak_rss_linux_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, "sequential": a.sequential}))
     print(json.dumps({"baseline":baseline,"partition":candidate,"logit_deltas":[b["logit"]-a["logit"] for a,b in zip(baseline,candidate)],"margin_deltas":[b["margin"]-a["margin"] for a,b in zip(baseline,candidate)]}, indent=2))
     if [s["token"] for s in baseline] != [s["token"] for s in candidate]:

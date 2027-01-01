@@ -7,6 +7,9 @@ reported separately from exact greedy-token agreement.
 import argparse
 import hashlib
 import json
+import resource
+import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +27,7 @@ FILES = {
 }
 
 
-def run(directory, ids, limit):
+def run(directory, ids, limit, capture=None):
     if ort.__version__ != "1.30.0":
         raise ValueError("Expected ONNX Runtime 1.30.0")
     if not ids or any(type(token) is not int or not 0 <= token < 248320 for token in ids):
@@ -86,6 +89,8 @@ def run(directory, ids, limit):
         token = int(np.argmax(flat))
         second = np.partition(flat, -2)[-2]
         steps.append(dict(token=token, logit=float(flat[token]), margin=float(flat[token]) - float(second)))
+        if capture is not None:
+            capture(len(steps), logits, dict(zip(mapping, next_state, strict=True)))
         if token in (248046, 248044):
             break
         state = dict(zip(mapping, next_state, strict=True))
@@ -100,6 +105,7 @@ def main():
     parser.add_argument("input_ids", type=Path, nargs="?")
     parser.add_argument("--limit", type=int, default=16)
     parser.add_argument("--device", type=Path)
+    parser.add_argument("--snapshot-directory", type=Path)
     args = parser.parse_args()
     device = json.loads(args.device.read_text()) if args.device else None
     if device:
@@ -108,8 +114,17 @@ def main():
         ids, limit = json.loads(args.input_ids.read_text()), args.limit
     else:
         parser.error("Provide input_ids or --device.")
-    steps = run(args.directory, ids, limit)
-    print(json.dumps(dict(revision=REVISION, ort=ort.__version__, steps=steps), indent=2))
+    capture = None
+    if args.snapshot_directory is not None:
+        args.snapshot_directory.mkdir()
+        def capture(step, logits, states):
+            np.savez(args.snapshot_directory / f"{step:04d}.npz", logits=logits, **states)
+    started = time.monotonic()
+    steps = run(args.directory, ids, limit, capture=capture)
+    print(json.dumps(dict(revision=REVISION, ort=ort.__version__, steps=steps,
+                          elapsed_seconds=time.monotonic()-started,
+                          peak_rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                          rss_units="KiB" if sys.platform.startswith("linux") else "platform-native"), indent=2))
     if device:
         candidate = device["steps"]
         matched = len(steps) == len(candidate)

@@ -2,7 +2,7 @@ name: Native fixed CPU reference
 on:
   push:
     branches: [native/phase1]
-    paths: ['.github/workflows/native-cpu-reference.yml', 'native/tools/reference-partition.py']
+    paths: ['.github/workflows/native-cpu-reference.yml', 'native/tools/reference-partition.py', 'native/tools/reference-cpu.py']
   workflow_dispatch:
     inputs:
       full_reference:
@@ -127,7 +127,7 @@ jobs:
           PY
       - name: Execute fixed CPU prefill and 16 greedy decode steps
         run: |
-          python -u native/tools/reference-cpu.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json"             --limit 16 > "$RUNNER_TEMP/reference/cpu.json"
+          python -u native/tools/reference-cpu.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json"             --limit 16 --snapshot-directory "$RUNNER_TEMP/baseline-tensors" > "$RUNNER_TEMP/reference/cpu.json"
           cat "$RUNNER_TEMP/reference/cpu.json"
           python - "$RUNNER_TEMP/reference/cpu.json" <<'PY'
           import json
@@ -139,11 +139,11 @@ jobs:
           PY
       - name: Compare partition CPU inference
         run: |
-          python -u native/tools/reference-partition.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json" --limit 16 --baseline "$RUNNER_TEMP/reference/cpu.json" > "$RUNNER_TEMP/reference/partition.json.txt"
+          python -u native/tools/reference-partition.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json" --limit 16 --baseline "$RUNNER_TEMP/reference/cpu.json" --snapshot-directory "$RUNNER_TEMP/baseline-tensors" --numeric-report "$RUNNER_TEMP/reference/partition-numeric.json" > "$RUNNER_TEMP/reference/partition.json.txt"
           cat "$RUNNER_TEMP/reference/partition.json.txt"
       - name: Compare sequential session release in a fresh process
         run: |
-          python -u native/tools/reference-partition.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json" --limit 16 --baseline "$RUNNER_TEMP/reference/cpu.json" --sequential > "$RUNNER_TEMP/reference/partition-sequential.json.txt"
+          python -u native/tools/reference-partition.py "$RUNNER_TEMP/model" "$RUNNER_TEMP/reference/input-ids.json" --limit 16 --baseline "$RUNNER_TEMP/reference/cpu.json" --sequential --snapshot-directory "$RUNNER_TEMP/baseline-tensors" --numeric-report "$RUNNER_TEMP/reference/partition-sequential-numeric.json" > "$RUNNER_TEMP/reference/partition-sequential.json.txt"
           cat "$RUNNER_TEMP/reference/partition-sequential.json.txt"
       - uses: actions/upload-artifact@v4
         with:
