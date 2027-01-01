@@ -467,3 +467,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 
 - 停止・ブロック・原因究明・一時停止のタスクで、タスクID、工程と再開地点、要件、試行数、Runと操作、対象コードの位置と原因の確実性を含む引き継ぎをプレビューし、ユーザー操作で共有できるようにした。ソース本文、差分バイト、モデルの自由記述、CI生ログ、認証情報をまとめて持ち出す経路にはしない。
 - 原因箇所・既存タスクの未解決要件が入り、引用コードの本文が入らないことを Core で確認する。外部AIの結果取り込み、実機共有操作、未実施の障害注入と監査は残る。
+
+### 検証結果と再開地点
+
+- Phase C 実装 `63a9a86` の [Core 53122943123](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53122943123) と [IPA 53122943115](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53122943115) は成功。実dispatchは信頼済み対象リポジトリの設定待ち。
+- Phase D 実装 `19320af` の [Core 53123206216](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53123206216) と [IPA 53123206254](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53123206254) は成功。失敗証跡を引き継ぐ修正Planner、範囲逸脱の拒否、同じ作業単位への復帰を模擬確認した。
+- Phase E 最新実装 `ce150e306f6df797ce0ed319bce26172a11ef255` の [Core 53123486122](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53123486122) は成功。[IPA 53123486157](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53123486157) はランナー待ち。実機での共有操作は保留。
+- 次はPhase Eの独立原因究明開始から候補の保存・検証済み修正までを接続し、誤承認と再試行の回帰を検証する。その後Phase Fのロール別RAGと必須ルールの失敗時停止、Phase G/HのiOS統合へ進む。通常監査0/5、最終監査0/10、配布はNo-Go。
