@@ -1,0 +1,90 @@
+"""Compare sequential CPU partitions with the unchanged full CPU reference."""
+import argparse
+import json
+import runpy
+import tempfile
+from pathlib import Path
+import numpy as np
+import onnxruntime as ort
+
+ROOT = Path(__file__).resolve().parents[2]
+oracle = runpy.run_path(str(ROOT / "native/tools/reference-cpu.py"))
+recipe = runpy.run_path(str(ROOT / "native/tools/reconstruct_partitions.py"))
+
+def run(directory, ids, limit):
+    plan = json.loads((ROOT / "src/inference/threeStage/qwenRecipe.json").read_text())
+    source = (directory / plan["source_graph"]).read_bytes()
+    if recipe["digest"](source) != oracle["FILES"][oracle["DECODER"]][1]:
+        raise ValueError("Source mismatch")
+    provider = ["CPUExecutionProvider"]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for stage in plan["stages"]:
+            (root / f"stage-{stage['stage']}.onnx").write_bytes(recipe["reconstruct"](source, stage))
+            for location in stage["external_locations"]:
+                if Path(location).name != location:
+                    raise ValueError("Unexpected external path")
+                link = root / location
+                if not link.exists():
+                    link.symlink_to((directory / "onnx" / location).resolve(strict=True))
+        embedding = ort.InferenceSession(str(directory / oracle["EMBED"]), providers=provider)
+        sessions = [ort.InferenceSession(str(root / f"stage-{s['stage']}.onnx"), providers=provider) for s in plan["stages"]]
+        state, mapping = {}, {}
+        for session in sessions:
+            for item in session.get_inputs():
+                name = item.name
+                if name.startswith("past_key_values."):
+                    output, shape = "present." + name.removeprefix("past_key_values."), (1,4,0,256)
+                elif name.startswith("past_conv."):
+                    output, shape = name.replace("past_", "present_", 1), (1,8192,3)
+                elif name.startswith("past_recurrent."):
+                    output, shape = name.replace("past_", "present_", 1), (1,32,128,128)
+                else:
+                    continue
+                if name in state or item.type != "tensor(float16)":
+                    raise ValueError("Invalid state: " + name)
+                state[name], mapping[name] = np.zeros(shape, np.float16), output
+        assert len(state) == 64
+        past, steps = 0, []
+        for _ in range(limit):
+            total = past + len(ids)
+            embeds, = embedding.run(["inputs_embeds"], {"input_ids": np.asarray([ids], np.int64)})
+            values = dict(state, inputs_embeds=embeds, attention_mask=np.ones((1,total), np.int64),
+                          position_ids=np.tile(np.arange(past,total,dtype=np.int64),(3,1,1)),
+                          num_logits_to_keep=np.asarray(1,np.int64))
+            for session in sessions:
+                names = [v.name for v in session.get_outputs()]
+                feeds = {v.name: values[v.name] for v in session.get_inputs()}
+                values.update(zip(names, session.run(names, feeds), strict=True))
+            next_state = {}
+            for name, output in mapping.items():
+                value = values[output]
+                shape = (1,4,total,256) if name.startswith("past_key_values.") else state[name].shape
+                assert value.shape == shape and value.dtype == np.float16 and np.isfinite(value).all(), name
+                next_state[name] = value
+            logits = values["logits"]
+            assert logits.shape == (1,1,248320) and logits.dtype == np.float16 and np.isfinite(logits).all()
+            flat = logits[0,0]
+            token = int(np.argmax(flat))
+            steps.append(dict(token=token, logit=float(flat[token]), margin=float(flat[token])-float(np.partition(flat,-2)[-2])))
+            if token in (248046,248044):
+                break
+            state, past, ids = next_state, total, [token]
+        return steps
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("directory", type=Path)
+    p.add_argument("input_ids", type=Path)
+    p.add_argument("--limit", type=int, default=16)
+    a = p.parse_args()
+    ids = json.loads(a.input_ids.read_text())
+    baseline = oracle["run"](a.directory, ids, a.limit)
+    candidate = run(a.directory, ids, a.limit)
+    print(json.dumps({"baseline":baseline,"partition":candidate}, indent=2))
+    if [s["token"] for s in baseline] != [s["token"] for s in candidate]:
+        raise SystemExit("Partition greedy token mismatch")
+    print("Greedy parity passed; numeric deltas require separate review")
+
+if __name__ == "__main__":
+    main()
