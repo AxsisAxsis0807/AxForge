@@ -75,6 +75,15 @@ struct AgentTaskState: Codable {
         attempts[kind] = used + 1
     }
 
+    mutating func approveRepair(_ approval: AgentRepairApproval, finding: AgentFinding, currentRevision: String) throws {
+        guard phase == .repairApproval else { throw AgentStateError.invalidTransition }
+        guard approval.matches(finding, taskID: id, currentRevision: currentRevision) else {
+            throw AgentStateError.staleApproval
+        }
+        evidence.removeAll()
+        phase = .implementing
+    }
+
     mutating func pause() throws {
         guard [.planning, .implementing, .verifying, .reviewing, .investigating].contains(phase) else {
             throw AgentStateError.invalidTransition
