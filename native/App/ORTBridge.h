@@ -7,7 +7,8 @@ NSDictionary<NSString *, id> * _Nonnull axforgeORTTest(NSString * _Nonnull name)
 - (nullable NSString *)loadEmbedding:(NSString * _Nonnull)embedding
                              decoder:(NSString * _Nonnull)decoder;
 - (nullable NSString *)loadEmbedding:(NSString * _Nonnull)embedding
-                       decoderStages:(NSArray<NSString *> * _Nonnull)stages;
+                       decoderStages:(NSArray<NSString *> * _Nonnull)stages
+                           sequential:(BOOL)sequential;
 - (nullable NSString *)beginGeneration;
 - (NSDictionary<NSString *, id> * _Nonnull)step:(NSArray<NSNumber *> * _Nonnull)ids;
 - (void)cancel;

@@ -26,6 +26,7 @@ struct AxForgeApp: App {
 
 struct DiagnosticView: View {
     @AppStorage("diagnosticCounter") private var counter = 0
+    @AppStorage(NativeInference.sequentialPreference) private var sequentialCPU = false
     @AppStorage(NativeInference.partitionPreference) private var partitionedCPU = false
     @State private var report = "Not tested"
     @State private var showTasks = false
@@ -98,6 +99,8 @@ struct DiagnosticView: View {
                 ModelStorageSection()
                 Section("CPU推論方式") {
                     Toggle("分割セッションを使う", isOn: $partitionedCPU)
+                    Toggle("ステージごとにセッションを解放", isOn: $sequentialCPU)
+                        .disabled(!partitionedCPU)
                     Text("設定は次回のモデル読み込み時に適用します。")
                         .font(.caption)
                 }

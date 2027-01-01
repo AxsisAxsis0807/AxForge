@@ -96,6 +96,20 @@ final class NativePartitionWorkspace {
 
     deinit { try? FileManager.default.removeItem(at: directory) }
 
+    /// Called on the sole CPU executor before loading, with no sessions holding this scratch root.
+    static func recoverScratch() throws -> URL {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("AxForgePartitionScratch", isDirectory: true)
+        do {
+            try files.removeItem(at: root)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            // Fresh installation or an OS-purged temporary directory.
+        }
+        try files.createDirectory(at: root, withIntermediateDirectories: false,
+                                  attributes: [.posixPermissions: 0o700])
+        return root
+    }
+
     static func prepare(verifiedModelDirectory: URL, recipeData: Data, scratchParent: URL) throws -> NativePartitionWorkspace {
         let recipe = try NativePartitionRecipe.pinned(recipeData)
         let sourceURL = verifiedModelDirectory.appendingPathComponent(recipe.source_graph)

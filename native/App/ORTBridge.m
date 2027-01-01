@@ -379,10 +379,53 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
     return ok;
 }
 
+// Detach CPU outputs while their producing session is still alive.
+static BOOL AxDetach(Runtime rt, OrtValue *source, OrtValue **output, NSString *__strong *error) {
+    const OrtApi *api = rt.api;
+    OrtTensorTypeAndShapeInfo *info = NULL;
+    ONNXTensorElementDataType type;
+    int64_t dims[4];
+    size_t rank, count, width = 0;
+    void *from = NULL, *to = NULL;
+    NSString *label = @"Detach decoder stage output";
+    BOOL ok = Check(api, api->GetTensorTypeAndShape(source, &info), label, error) &&
+              Check(api, api->GetDimensionsCount(info, &rank), label, error);
+    if (ok && rank > 4) {
+        *error = @"Unexpected decoder stage output rank.";
+        ok = NO;
+    }
+    if (ok) ok = Check(api, api->GetTensorElementType(info, &type), label, error) &&
+                 Check(api, api->GetDimensions(info, dims, rank), label, error) &&
+                 Check(api, api->GetTensorShapeElementCount(info, &count), label, error);
+    if (info) api->ReleaseTensorTypeAndShapeInfo(info);
+    if (!ok) return NO;
+    switch (type) {
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: width = 2; break;
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: width = 4; break;
+        default:
+            *error = @"Unexpected decoder stage output type.";
+            return NO;
+    }
+    if (count > SIZE_MAX / width) {
+        *error = @"Decoder stage output size overflows.";
+        return NO;
+    }
+    if (!AxAllocate(rt, type, dims, rank, output, &to, label, error) ||
+        !Check(api, api->GetTensorMutableData(source, &from), label, error)) {
+        if (*output) api->ReleaseValue(*output);
+        *output = NULL;
+        return NO;
+    }
+    if (count) memcpy(to, from, count * width);
+    return YES;
+}
+
 @implementation AxForgeCPU {
     Runtime _runtime;
     OrtSession *_embedding;
     OrtSession *_stages[3];
+    NSArray<NSString *> *_sequentialPaths;
     NSArray<NSArray<NSString *> *> *_stageInputs;
     NSArray<NSArray<NSString *> *> *_stageOutputs;
     OrtValue *_states[AxStateCount];
@@ -406,15 +449,15 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
 }
 
 - (NSString *)loadEmbedding:(NSString *)embedding decoder:(NSString *)decoder {
-    return [self loadEmbedding:embedding decoder:decoder stages:nil];
+    return [self loadEmbedding:embedding decoder:decoder stages:nil sequential:NO];
 }
 
-- (NSString *)loadEmbedding:(NSString *)embedding decoderStages:(NSArray<NSString *> *)stages {
+- (NSString *)loadEmbedding:(NSString *)embedding decoderStages:(NSArray<NSString *> *)stages sequential:(BOOL)sequential {
     if (stages.count != 3) return @"Expected three fixed decoder stages.";
-    return [self loadEmbedding:embedding decoder:nil stages:stages];
+    return [self loadEmbedding:embedding decoder:nil stages:stages sequential:sequential];
 }
 
-- (NSString *)loadEmbedding:(NSString *)embedding decoder:(NSString *)decoder stages:(NSArray<NSString *> *)stages {
+- (NSString *)loadEmbedding:(NSString *)embedding decoder:(NSString *)decoder stages:(NSArray<NSString *> *)stages sequential:(BOOL)sequential {
     if (_runtime.env) return @"Sessions are already loaded.";
     _runtime.api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
     if (!_runtime.api || ![axforgeORTVersion() isEqualToString:@"1.30.0"]) {
@@ -458,6 +501,10 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
                                               _runtime.options, &_stages[i]), phase, &error)) break;
             NSArray *ins = [self namesForSession:_stages[i] input:YES error:&error];
             NSArray *outs = ins ? [self namesForSession:_stages[i] input:NO error:&error] : nil;
+            if (sequential) {
+                api->ReleaseSession(_stages[i]);
+                _stages[i] = NULL;
+            }
             if (!outs) break;
             [inputs addObject:ins];
             [outputs addObject:outs];
@@ -467,6 +514,7 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
             [self unload];
             return error ?: @"Could not load fixed decoder stages.";
         }
+        if (sequential) _sequentialPaths = [stages copy];
         _stageInputs = [inputs copy];
         _stageOutputs = [outputs copy];
     } else {
@@ -521,7 +569,7 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
     const OrtApi *api = _runtime.api;
     NSMutableDictionary<NSString *, NSValue *> *available = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSNumber *> *final = [NSMutableDictionary dictionary];
-    NSMutableArray<NSValue *> *boundaries = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSValue *> *boundaries = [NSMutableDictionary dictionary];
     for (size_t i = 0; i < 68; i++) available[@(inputs[i])] = [NSValue valueWithPointer:feed[i]];
     for (size_t i = 0; i < 65; i++) final[@(outputs[i])] = @(i);
 
@@ -543,8 +591,22 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
         }
         if (!ok) break;
         for (NSUInteger i = 0; i < outs.count; i++) outputNames[i] = outs[i].UTF8String;
+        [_cancelLock lock];
+        BOOL cancelled = _cancelled;
+        [_cancelLock unlock];
+        if (cancelled) { ok = NO; break; }
+
         [self savePhase:phase];
-        ok = Check(api, api->Run(_stages[stage], _run, inputNames, values, ins.count,
+        double started = Now();
+        OrtSession *session = _stages[stage];
+        if (_sequentialPaths && !Check(api, api->CreateSession(_runtime.env,
+                _sequentialPaths[stage].fileSystemRepresentation, _runtime.options, &session), phase, error)) {
+            if (session) api->ReleaseSession(session);
+            ok = NO;
+            break;
+        }
+        if (_sequentialPaths) Sample(_log, [phase stringByAppendingString:@": loaded"], &_peak);
+        ok = Check(api, api->Run(session, _run, inputNames, values, ins.count,
                                  outputNames, outs.count, produced), phase, error);
         for (NSUInteger i = 0; i < outs.count; i++) {
             OrtValue *value = produced[i];
@@ -554,24 +616,46 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
                 *error = [phase stringByAppendingString:@": missing or duplicate output tensor"];
                 ok = NO;
             }
+            if (ok && _sequentialPaths) {
+                OrtValue *detached = NULL;
+                ok = AxDetach(_runtime, value, &detached, error);
+                api->ReleaseValue(value);
+                value = detached;
+            }
             if (ok && index) {
                 result[index.unsignedIntegerValue] = value;
             } else if (ok) {
                 NSValue *reference = [NSValue valueWithPointer:value];
                 available[name] = reference;
-                [boundaries addObject:reference];
+                boundaries[name] = reference;
             } else if (value) {
                 api->ReleaseValue(value);
             }
         }
         Sample(_log, phase, &_peak);
+        if (_sequentialPaths) {
+            api->ReleaseSession(session);
+            Sample(_log, [phase stringByAppendingString:@": released"], &_peak);
+        }
+        [_log addObject:[NSString stringWithFormat:@"%@: %.1f ms", phase, Now() - started]];
+        for (NSString *name in boundaries.allKeys) {
+            BOOL usedAgain = NO;
+            for (NSUInteger next = stage + 1; next < 3; next++) {
+                if ([_stageInputs[next] containsObject:name]) { usedAgain = YES; break; }
+            }
+            if (!usedAgain) {
+                api->ReleaseValue(boundaries[name].pointerValue);
+                [boundaries removeObjectForKey:name];
+                [available removeObjectForKey:name];
+            }
+        }
     }
-    for (NSValue *boundary in boundaries) api->ReleaseValue(boundary.pointerValue);
+    for (NSValue *boundary in boundaries.allValues) api->ReleaseValue(boundary.pointerValue);
     return ok;
 }
 
 - (NSString *)beginGeneration {
-    if ((!_runtime.session && !_stages[2]) || _run) return @"Cannot start generation in the current state.";
+    if ((!_runtime.session && !_stageInputs) || _run) return @"Cannot start generation in the current state.";
     NSString *error = nil;
     [_cancelLock lock];
     _cancelled = NO;
@@ -658,7 +742,7 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
         feed[4 + i] = _states[i];
     }
     [self savePhase:[phase stringByAppendingString:@": decoder Run"]];
-    BOOL decoded = _stages[2] ? [self runStages:inputs feed:feed outputs:outputs result:result error:&error]
+    BOOL decoded = _stageInputs ? [self runStages:inputs feed:feed outputs:outputs result:result error:&error]
                              : Check(api, api->Run(rt.session, _run, inputs, feed, 68, outputs, 65, result), phase, &error);
     if (!decoded ||
         !AxTensor(rt, result[0], ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, logitsDims, 3, @"Logits", &error) ||
@@ -668,7 +752,7 @@ static BOOL AxTensor(Runtime rt, OrtValue *value, ONNXTensorElementDataType want
         if (spec.grows) spec.dims[2] = total;
         if (!AxTensor(rt, result[1 + i], ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, spec.dims, spec.rank,
                       [NSString stringWithUTF8String:spec.output], &error)) goto done;
-        if (_stages[2]) {
+        if (_stageInputs) {
             void *state = NULL;
             if (!Check(api, api->GetTensorMutableData(result[1 + i], &state), @"Read state", &error)) goto done;
             size_t elements = 1;
@@ -778,6 +862,7 @@ done:
         if (_stages[i]) api->ReleaseSession(_stages[i]);
         _stages[i] = NULL;
     }
+    _sequentialPaths = nil;
     _stageInputs = nil;
     _stageOutputs = nil;
     if (_embedding) api->ReleaseSession(_embedding);
