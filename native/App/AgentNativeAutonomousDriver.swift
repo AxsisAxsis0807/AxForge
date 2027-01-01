@@ -1,0 +1,86 @@
+import Foundation
+
+struct AgentNativeAutonomousPolicy: Sendable {
+    let sourcePaths: [String]
+    let contextLimit: Int
+    let maximumNewTokens: Int
+    let maximumOutputBytes: Int
+    let workflow: Int
+    let checks: [String: AgentActionsReader.Requirement]
+    // Trusted host policy. These decisions must not come directly from model text.
+    let assessPlan: @Sendable (AgentWorkPlan) -> AgentChangeImpact
+    let assessPatch: @Sendable (AgentGitOperation) -> AgentChangeImpact
+}
+
+enum AgentAutonomousAdvance: Sendable {
+    case advanced
+    case waitingForActions
+    case actionsFailed
+    case requiresUserDecision
+    case quiescent(AgentAutonomousStep)
+}
+
+/// Advances one bounded step so a host can resume by consulting the checkpoint.
+/// Intermediate decisions do not require input from the user.
+extension AgentCoordinator {
+    func advanceNativeAutonomy(taskID: UUID, writer: AgentGitWriter, actions: AgentActionsReader,
+                               policy: AgentNativeAutonomousPolicy) async throws -> AgentAutonomousAdvance {
+        try Task.checkCancellation()
+        let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
+        let revision = try await writer.currentHEAD()
+        let state = try await inspectAutonomousTask(taskID: taskID, revision: revision, target: target)
+        switch state.step {
+        case .startPlanning, .startImplementation, .claimWork, .startVerification, .finishWork, .nextWork:
+            try await advanceAutonomousCheckpoint(taskID: taskID, step: state.step, revision: revision, target: target)
+        case .proposePlan:
+            _ = try await proposeNativeWorkPlan(taskID: taskID, writer: writer, contextLimit: policy.contextLimit,
+                                                maximumNewTokens: policy.maximumNewTokens,
+                                                maximumOutputBytes: policy.maximumOutputBytes)
+        case .acceptPlan(let id):
+            let plan = try await autonomousPlannerCandidate(taskID: taskID, attemptID: id)
+            let impact = policy.assessPlan(plan)
+            guard impact == .withinApprovedRequirements else { return .requiresUserDecision }
+            try await acceptAutonomousPlannerProposal(taskID: taskID, attemptID: id, writer: writer, impact: impact)
+        case .runRole:
+            guard try await executeNextAutonomousRole(taskID: taskID, writer: writer, sourcePaths: policy.sourcePaths,
+                                                      contextLimit: policy.contextLimit,
+                                                      maximumNewTokens: policy.maximumNewTokens,
+                                                      maximumOutputBytes: policy.maximumOutputBytes) != nil else {
+                throw AgentStateError.invalidTransition
+            }
+        case .stageCoder:
+            try await stageCoderProposal(taskID: taskID, writer: writer, expectedHEAD: revision)
+        case .write(let patchID):
+            let checks = policy.checks.filter { state.requirements.contains($0.key) }
+            guard let workID = state.workID, !checks.isEmpty, Set(checks.keys) == state.requirements,
+                  await actions.allowsMonitoring(target: target, workflow: policy.workflow) else {
+                throw AgentStateError.missingEvidence
+            }
+            let patch = try await autonomousPatchCandidate(taskID: taskID, patchID: patchID)
+            let impact = policy.assessPatch(patch)
+            guard impact == .withinApprovedRequirements else { return .requiresUserDecision }
+            try await writeAutonomously(taskID: taskID, writer: writer, expectedPatchID: patchID,
+                                        problem: workID.uuidString, attempt: .repair, impact: impact)
+        case .verify(let operationID):
+            if !state.evidenceReady {
+                let observation = try await refreshActions(taskID: taskID, operationID: operationID,
+                                                           workflow: policy.workflow, actions: actions)
+                guard let run = observation.run, run.status == "completed" else { return .waitingForActions }
+                guard run.conclusion == "success" else { return .actionsFailed }
+                let checks = policy.checks.filter { state.requirements.contains($0.key) }
+                guard Set(checks.keys) == state.requirements, !checks.isEmpty else {
+                    throw AgentStateError.missingEvidence
+                }
+                try await verifyActions(taskID: taskID, actions: actions, runID: run.id, workflow: policy.workflow,
+                                        revision: revision, requirements: checks, finalAudit: false)
+            }
+            let latest = try await writer.currentHEAD()
+            guard latest == revision else { throw AgentStateError.staleApproval }
+            try await advanceAfterAutonomousVerification(taskID: taskID, operationID: operationID,
+                                                          revision: latest, target: target, required: state.requirements)
+        case .waitingForReconciliation, .waitingForReview, .readyForFinalAudit, .inactive:
+            return .quiescent(state.step)
+        }
+        return .advanced
+    }
+}

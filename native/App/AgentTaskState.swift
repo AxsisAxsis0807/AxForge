@@ -88,6 +88,48 @@ struct AgentTaskState: Codable {
         workPlan = plan
     }
 
+    func nextAutonomousStep(revision: String, target: AgentFindingTarget) throws -> AgentAutonomousStep {
+        _ = try validateAutonomousTarget(target)
+        guard [.queued, .planning, .implementing, .verifying, .reviewing].contains(phase) else { return .inactive }
+        if hasPendingAttempt { return .waitingForReconciliation }
+        let currentOperation = gitOperations?.last {
+            $0.workID != nil && $0.workID == activeWorkID &&
+            $0.repository == target.repository && $0.branch == target.branch && $0.commit == revision
+        }
+        switch phase {
+        case .queued:
+            guard instruction != nil, roleBudget != nil else { throw AgentStateError.invalidTransition }
+            return .startPlanning
+        case .planning:
+            if workPlan != nil { return .startImplementation }
+            let planner = roleAttempts?.last { $0.role == .planner && $0.revision == revision && $0.result == .proposed }
+            return planner.map { .acceptPlan($0.id) } ?? .proposePlan
+        case .implementing:
+            guard let workID = activeWorkID else { return .claimWork }
+            if let currentOperation { return .startVerification(currentOperation.id) }
+            // A branch that advanced past a recorded write requires reconciliation before new work.
+            if gitOperations?.contains(where: { $0.workID == workID && $0.commit != nil }) == true {
+                return .waitingForReconciliation
+            }
+            if let role = try nextImplementationRole(revision: revision) { return .runRole(role) }
+            if let patch = currentPatchReview(revision: revision)?.patch {
+                return (try? requireReviewedPatch(patch)) != nil ? .write(patch.id) : .waitingForReview
+            }
+            return .stageCoder
+        case .verifying:
+            guard let currentOperation else { return .waitingForReconciliation }
+            return .verify(currentOperation.id)
+        case .reviewing:
+            if activeWorkID != nil {
+                return currentOperation != nil ? .finishWork : .waitingForReconciliation
+            }
+            let finished = Set(verifiedWork?.keys.map { $0 } ?? [])
+            return workPlan?.next(after: finished) != nil ? .nextWork : .readyForFinalAudit
+        default:
+            return .inactive
+        }
+    }
+
     mutating func authorizeAutonomy(_ authorization: AgentAutonomyAuthorization) throws {
         let known = Set(instruction?.requirements.map(\.id) ?? Array(requirements))
         guard phase == .queued, autonomy == nil, requirements.isSubset(of: authorization.requirements),

@@ -11,6 +11,7 @@ struct AgentInitialAuthorizationView: View {
     @State private var branch = ""
     @State private var directories = ""
     @State private var paths = ""
+    @State private var roleBudget = ""
     @State private var saving = false
     @State private var confirmation = false
     @State private var saveFailed = false
@@ -42,13 +43,17 @@ struct AgentInitialAuthorizationView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
 
+                Section("ロール実行の上限") {
+                    TextField("回数を入力", text: $roleBudget).keyboardType(.numberPad)
+                }
+
                 Section("必須要件") {
                     ForEach(requirements.sorted(), id: \.self) { Text($0) }
                 }
 
                 Section {
                     Button("この範囲で自律開発を許可") { confirmation = true }
-                        .disabled(!authorization.isValid || saving)
+                        .disabled(!authorization.isValid || (Int(roleBudget) ?? 0) <= 0 || saving)
                     if saveFailed { Text("許可を保存できませんでした。タスクの状態と入力を確認してください。") }
                 }
             }
@@ -69,13 +74,13 @@ struct AgentInitialAuthorizationView: View {
     }
 
     @MainActor private func save(_ authorization: AgentAutonomyAuthorization) {
-        guard !saving else { return }
+        guard !saving, let limit = Int(roleBudget), limit > 0 else { return }
         saving = true
         saveFailed = false
         Task {
             defer { saving = false }
             do {
-                try await AgentCoordinator.application.authorizeTaskAutonomy(taskID: taskID, userAuthorization: authorization)
+                try await AgentCoordinator.application.authorizeTaskAutonomy(taskID: taskID, userAuthorization: authorization, roleBudget: limit)
                 await didSave()
                 dismiss()
             } catch {

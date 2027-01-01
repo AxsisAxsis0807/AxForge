@@ -30,13 +30,15 @@ struct AgentGitOperation: Codable, Sendable {
     private(set) var commit: String?
     private(set) var attemptKind: AgentAttempt?
     private(set) var attemptNumber: Int?
+    private(set) var workID: UUID?
 
-    mutating func bindAttempt(_ kind: AgentAttempt, count: Int) throws {
+    mutating func bindAttempt(_ kind: AgentAttempt, count: Int, workID: UUID? = nil) throws {
         guard attemptKind == nil, attemptNumber == nil, count > 0 else {
             throw AgentGitOperationError.invalidChange
         }
         attemptKind = kind
         attemptNumber = count
+        self.workID = workID
     }
 
     init(id: UUID = UUID(), taskID: UUID, scope: AgentGitScope, defaultBranch: String,

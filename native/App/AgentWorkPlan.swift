@@ -90,3 +90,10 @@ struct AgentSpecificationApproval: Codable, Sendable {
     let patchID: UUID
     let changeIdentity: String
 }
+
+enum AgentAutonomousStep: Equatable, Sendable {
+    case startPlanning, proposePlan, acceptPlan(UUID), startImplementation, claimWork
+    case runRole(AgentRole), stageCoder, write(UUID), startVerification(UUID), verify(UUID)
+    case finishWork, nextWork, readyForFinalAudit
+    case waitingForReconciliation, waitingForReview, inactive
+}

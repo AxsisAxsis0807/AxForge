@@ -642,6 +642,9 @@ import Foundation
         } catch AgentStateError.staleApproval {}
         let sendsAfterMismatch = await reviewRemote.writes
         require(sendsAfterMismatch == 0)
+        let target = originalAuthorization.target
+        let ready = try await coordinator.inspectAutonomousTask(taskID: planTaskID, revision: revision, target: target)
+        require(ready.step == .write(reviewed.id) && ready.requirements == ["A"])
         let manualStore = AgentTaskStore(directory: directory.appendingPathComponent("manual"))
         let manualCoordinator = AgentCoordinator(store: manualStore)
         try await manualStore.create(try await store.load(planTaskID))
@@ -686,6 +689,22 @@ import Foundation
         } catch is URLError {}
         let sendsAfterApproval = await reviewRemote.writes
         require(sendsAfterApproval == 1)
+        let pendingState = try await store.load(planTaskID)
+        guard let pendingWrite = pendingState.gitOperations?.last else { fatalError("Missing operation ID") }
+        require(pendingWrite.workID == firstID)
+        let waitingForRemote = try await coordinator.inspectAutonomousTask(taskID: planTaskID, revision: staleRevision,
+                                                                           target: target)
+        require(waitingForRemote.step == .waitingForReconciliation)
+        try await coordinator.reconcileGit(taskID: planTaskID, operationID: pendingWrite.id, writer: reviewWriter)
+        let afterRestart = AgentCoordinator(store: otherStore)
+        let committedStep = try await afterRestart.inspectAutonomousTask(taskID: planTaskID, revision: staleRevision,
+                                                                        target: target).step
+        require(committedStep == .startVerification(pendingWrite.id))
+        try await afterRestart.advanceAutonomousCheckpoint(taskID: planTaskID, step: committedStep,
+                                                            revision: staleRevision, target: target)
+        let verifyStep = try await afterRestart.inspectAutonomousTask(taskID: planTaskID, revision: staleRevision,
+                                                                     target: target).step
+        require(verifyStep == .verify(pendingWrite.id))
         print("Agent core checks passed")
     }
 }

@@ -133,6 +133,11 @@ actor AgentActionsReader {
         return updated
     }
 
+    func allowsMonitoring(target: AgentFindingTarget, workflow: Int) -> Bool {
+        repository == target.repository && branch == target.branch &&
+        workflow > 0 && allowedWorkflows.contains(workflow)
+    }
+
     func runs(workflow: Int, revision: String) async throws -> [Run] {
         try authorize(workflow: workflow, revision: revision)
         let data = try await get(["actions", "workflows", String(workflow), "runs"], [

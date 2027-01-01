@@ -179,8 +179,69 @@ actor AgentCoordinator {
     }
 
     // Called by the deterministic host policy after initial user authorization.
-    func authorizeTaskAutonomy(taskID: UUID, userAuthorization: AgentAutonomyAuthorization) async throws {
-        try await store.update(taskID) { state in try state.authorizeAutonomy(userAuthorization) }
+    func authorizeTaskAutonomy(taskID: UUID, userAuthorization: AgentAutonomyAuthorization,
+                               roleBudget: Int? = nil) async throws {
+        try await store.update(taskID) { state in
+            if let roleBudget { try state.configureRoleBudget(roleBudget) }
+            try state.authorizeAutonomy(userAuthorization)
+        }
+    }
+
+    func inspectAutonomousTask(taskID: UUID, revision: String, target: AgentFindingTarget) async throws
+        -> (step: AgentAutonomousStep, workID: UUID?, requirements: Set<String>, evidenceReady: Bool) {
+        let state = try await store.load(taskID)
+        let requirements = state.workPlan?.units.first { $0.id == state.activeWorkID }?.requirements ?? []
+        let evidenceReady = !requirements.isEmpty && state.evidenceRevision == revision &&
+            requirements.isSubset(of: Set(state.evidence.keys))
+        return (try state.nextAutonomousStep(revision: revision, target: target), state.activeWorkID, requirements, evidenceReady)
+    }
+
+    func autonomousPlannerCandidate(taskID: UUID, attemptID: UUID) async throws -> AgentWorkPlan {
+        let state = try await store.load(taskID)
+        guard let plan = state.roleAttempts?.first(where: { $0.id == attemptID && $0.role == .planner })?.proposal?.workPlan else {
+            throw AgentStateError.missingEvidence
+        }
+        return plan
+    }
+
+    func autonomousPatchCandidate(taskID: UUID, patchID: UUID) async throws -> AgentGitOperation {
+        let state = try await store.load(taskID)
+        guard let patch = state.patchReview?.patch, patch.id == patchID else {
+            throw AgentStateError.staleApproval
+        }
+        return patch
+    }
+
+    func advanceAutonomousCheckpoint(taskID: UUID, step: AgentAutonomousStep, revision: String,
+                                     target: AgentFindingTarget) async throws {
+        try await store.update(taskID) { state in
+            guard try state.nextAutonomousStep(revision: revision, target: target) == step else {
+                throw AgentStateError.invalidTransition
+            }
+            switch step {
+            case .startPlanning: try state.transition(to: .planning)
+            case .startImplementation: try state.transition(to: .implementing)
+            case .claimWork:
+                guard try state.claimWork() != nil else { throw AgentStateError.invalidTransition }
+            case .startVerification: try state.transition(to: .verifying)
+            case .finishWork: try state.verifyActiveWork(revision: revision)
+            case .nextWork: try state.beginNextWork()
+            default: throw AgentStateError.invalidTransition
+            }
+        }
+    }
+
+    func advanceAfterAutonomousVerification(taskID: UUID, operationID: UUID, revision: String,
+                                           target: AgentFindingTarget, required: Set<String>) async throws {
+        try await store.update(taskID) { state in
+            guard try state.nextAutonomousStep(revision: revision, target: target) == .verify(operationID),
+                  state.evidenceRevision == revision, !required.isEmpty,
+                  required.isSubset(of: Set(state.evidence.keys)),
+                  state.workPlan?.units.first(where: { $0.id == state.activeWorkID })?.requirements == required else {
+                throw AgentStateError.missingEvidence
+            }
+            try state.transition(to: .reviewing)
+        }
     }
 
     func acceptAutonomousPlannerProposal(taskID: UUID, attemptID: UUID, writer: AgentGitWriter,
@@ -500,7 +561,7 @@ actor AgentCoordinator {
             try state.beginAttempt(attempt, repair: repair)
             let count = state.attempts[attempt, default: 0]
             if var plan {
-                try plan.bindAttempt(attempt, count: count)
+                try plan.bindAttempt(attempt, count: count, workID: state.activeWorkID)
                 try state.reserveGitOperation(plan)
             }
             return count
