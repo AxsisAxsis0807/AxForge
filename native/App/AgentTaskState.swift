@@ -64,7 +64,8 @@ struct AgentTaskState: Codable {
     private var hasPendingAttempt: Bool {
         roleAttempts?.contains(where: { $0.result == .pending }) == true ||
         gitOperations?.contains(where: { $0.commit == nil }) == true ||
-        actionsObservations?.contains(where: { $0.retries?.contains(where: { $0.observedAttempt == nil }) == true }) == true ||
+        actionsObservations?.contains(where: { ($0.dispatchIntent != nil && $0.run == nil) ||
+            $0.retries?.contains(where: { $0.observedAttempt == nil }) == true }) == true ||
         attempts.contains { kind, count in
             count > 0 && !history.contains { $0.kind == kind && $0.attempt == count }
         }
@@ -95,7 +96,8 @@ struct AgentTaskState: Codable {
     mutating func recordFault(component: AgentTaskFault.Component, kind: AgentTaskFault.Kind) {
         let pendingGit = (gitOperations ?? []).filter { $0.commit == nil }.map(\.id)
         let pendingCI = (actionsObservations ?? []).flatMap { $0.retries ?? [] }
-            .filter { $0.observedAttempt == nil }.map(\.id)
+            .filter { $0.observedAttempt == nil }.map(\.id) +
+            (actionsObservations ?? []).filter { $0.run == nil }.compactMap { $0.dispatchIntent?.id }
         let pendingRoles = (roleAttempts ?? []).filter { $0.result == .pending }.map(\.id)
         let recovery: AgentTaskFault.Recovery
         if !pendingGit.isEmpty || !pendingCI.isEmpty { recovery = .reconcileRemote }
@@ -709,6 +711,17 @@ struct AgentTaskState: Codable {
         return observation
     }
 
+    mutating func reserveActionsDispatch(_ observationID: UUID) throws -> AgentActionsObservation {
+        guard phase == .verifying, !hasPendingAttempt, var observations = actionsObservations,
+              let index = observations.firstIndex(where: { $0.id == observationID }),
+              observations[index].run == nil, observations[index].dispatchIntent == nil else {
+            throw AgentStateError.invalidTransition
+        }
+        observations[index].dispatchIntent = AgentActionsDispatch(id: UUID(), createdAt: Date())
+        actionsObservations = observations
+        return observations[index]
+    }
+
     mutating func reserveActionsRetry(_ observationID: UUID, expectedAttempt: Int) throws -> AgentActionsObservation {
         guard phase == .verifying, var observations = actionsObservations,
               let index = observations.firstIndex(where: { $0.id == observationID }),
@@ -738,12 +751,18 @@ struct AgentTaskState: Codable {
         }
         if previous.run?.run_attempt == observation.run?.run_attempt, previous.run?.status == "completed",
            observation.run?.status != "completed" { throw AgentStateError.invalidTransition }
+        if let intent = previous.dispatchIntent, let run = observation.run {
+            guard run.event == "workflow_dispatch", run.display_title == intent.label,
+                  run.head_sha == previous.revision, run.workflow_id == previous.workflow,
+                  run.head_branch == previous.branch else { throw AgentStateError.invalidTransition }
+        }
         var merged = observation
         if previous.run?.run_attempt == observation.run?.run_attempt {
             merged.jobs = observation.jobs ?? previous.jobs
             merged.artifacts = observation.artifacts ?? previous.artifacts
         }
         merged.retries = previous.retries
+        merged.dispatchIntent = previous.dispatchIntent
         if let run = observation.run, var retries = previous.retries,
            let pending = retries.firstIndex(where: { $0.observedAttempt == nil }),
            run.run_attempt > retries[pending].sourceAttempt {

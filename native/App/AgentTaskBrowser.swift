@@ -67,7 +67,8 @@ private struct AgentTaskReportView: View {
 
     private var hasUnresolvedOperation: Bool {
         report.gitOperations?.contains(where: { $0.commit == nil }) == true ||
-        report.actionsObservations?.contains(where: { $0.retries?.contains { $0.observedAttempt == nil } == true }) == true ||
+        report.actionsObservations?.contains(where: { ($0.dispatchIntent != nil && $0.run == nil) ||
+            $0.retries?.contains { $0.observedAttempt == nil } == true }) == true ||
         report.roleAttempts?.contains(where: { $0.result == .pending }) == true ||
         report.attempts.contains { kind, count in
             count > 0 && !report.history.contains { $0.kind == kind && $0.attempt == count }

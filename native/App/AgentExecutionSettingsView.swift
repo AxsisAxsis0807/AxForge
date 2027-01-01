@@ -9,15 +9,20 @@ struct AgentExecutionSettingsView: View {
     @State private var workflow = ""
     @State private var checks: [String: AgentCheckBinding] = [:]
     @State private var retryStartupFailures = false
+    @State private var allowDispatch = false
+    @State private var dispatchPath = ""
     @State private var context = "4096"
     @State private var generation = "1024"
     @State private var saving = false
     @State private var failed = false
 
     private var settings: AgentExecutionSettings {
-        AgentExecutionSettings(workflow: Int(workflow) ?? 0, job: "", step: "",
+        let workflowID = Int(workflow) ?? 0
+        let policy = allowDispatch ? AgentActionsDispatchPolicy(workflow: workflowID, path: dispatchPath,
+            workflowSHA256: AgentActionsDispatchPolicy.guardedWorkflowSHA256) : nil
+        return AgentExecutionSettings(workflow: workflowID, job: "", step: "",
                                contextLimit: Int(context) ?? 0, maximumNewTokens: Int(generation) ?? 0,
-                               retryStartupFailures: retryStartupFailures, checksByRequirement: checks)
+                               retryStartupFailures: retryStartupFailures, checksByRequirement: checks, dispatchPolicy: policy)
     }
 
     var body: some View {
@@ -36,6 +41,14 @@ struct AgentExecutionSettingsView: View {
                 Section("Actionsの必須チェック") {
                     TextField("ワークフローID", text: $workflow).keyboardType(.numberPad)
                     Toggle("Runner起動失敗の再試行を許可", isOn: $retryStartupFailures)
+                    Toggle("保護済みdispatchワークフローを許可", isOn: $allowDispatch)
+                    if allowDispatch {
+                        TextField(".github/workflows/ファイル名", text: $dispatchPath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Text("既定ブランチと作業ブランチの両方に、AxForgeのSHAガード付き定義が必要です。ワークフローは信頼する管理者だけが変更できるよう保護してください。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Text("要件ごとに実際に検証する既存のpushチェックを指定してください。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -63,6 +76,8 @@ struct AgentExecutionSettingsView: View {
                 workflow = String(saved.workflow)
                 checks = saved.resolveChecks(for: requirementIDs) ?? [:]
                 retryStartupFailures = saved.retryStartupFailures == true
+                allowDispatch = saved.dispatchPolicy != nil
+                dispatchPath = saved.dispatchPolicy?.path ?? ""
                 context = String(saved.contextLimit)
                 generation = String(saved.maximumNewTokens)
             }

@@ -43,6 +43,15 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
         try await request(url: endpoint(segments, query: query))
     }
 
+    func repositoryMetadata() async throws -> Data {
+        var url = URLComponents()
+        url.scheme = "https"
+        url.host = "api.github.com"
+        url.path = "/repos/" + repository
+        guard let endpoint = url.url else { throw AgentGitReadError.invalidInput }
+        return try await request(url: endpoint)
+    }
+
     func jobLog(id: Int) async throws -> String {
         let url = try endpoint(["actions", "jobs", String(id), "logs"])
         let data = try await request(url: url, allowLogRedirect: true)
@@ -58,6 +67,14 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
             throw AgentGitReadError.invalidResponse
         }
         return value
+    }
+
+    func dispatchActions(workflow: Int, branch: String, revision: String, operation: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "ref": branch, "inputs": ["expected_sha": revision, "axforge_operation": operation]
+        ])
+        _ = try await request(url: endpoint(["actions", "workflows", String(workflow), "dispatches"]),
+                              body: body, successStatus: 204)
     }
 
     func rerunActions(id: Int) async throws {

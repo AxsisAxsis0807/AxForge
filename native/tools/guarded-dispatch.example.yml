@@ -1,0 +1,31 @@
+# Install this exact file as a trusted, dispatch-only workflow on the default and work branches.
+name: AxForge guarded native check
+run-name: ${{ inputs.axforge_operation }}
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        required: true
+        type: string
+      axforge_operation:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Verify requested revision
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_SHA"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compile and run isolated core
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          swiftc native/App/AgentTaskState.swift native/App/AgentTaskStore.swift native/App/AgentPermission.swift native/App/AgentCoordinator.swift native/App/AgentRolePrompt.swift native/App/AgentInstruction.swift native/App/AgentWorkPlan.swift native/App/AgentFault.swift native/App/AgentKnowledge.swift native/App/AgentKnowledgeStore.swift native/App/AgentGitScope.swift native/App/AgentGitOperation.swift native/App/AgentGitWriter.swift native/App/AgentActionsReader.swift native/App/AgentGitReader.swift native/App/AgentGitCredentials.swift native/tools/AgentCoreCheck.swift -o "$RUNNER_TEMP/agent-core-check"
+          "$RUNNER_TEMP/agent-core-check"

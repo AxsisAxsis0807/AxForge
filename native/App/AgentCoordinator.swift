@@ -447,6 +447,57 @@ actor AgentCoordinator {
         }
     }
 
+    // Discovery is repeated immediately before reservation. Once reserved, even an
+    // unknown network outcome is reconciled without submitting a second request.
+    func dispatchActionsIfNeeded(taskID: UUID, observationID: UUID, actions: AgentActionsReader) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        controlledTask = taskID
+        defer {
+            observationTask = nil
+            controlledTask = nil
+            interruptionRequested = false
+            busy = false
+        }
+        let state = try await store.load(taskID)
+        guard state.phase == .verifying,
+              let prior = state.actionsObservations?.first(where: { $0.id == observationID }),
+              prior.dispatchIntent == nil else { throw AgentActionsError.denied }
+        let current = try await actions.observe(prior)
+        if current.run != nil {
+            try await store.update(taskID) { state in try state.saveActions(current) }
+            return
+        }
+        try await actions.authorizeDispatch(current)
+        try Task.checkCancellation()
+        guard !interruptionRequested else { throw CancellationError() }
+        let intent = try await store.update(taskID) { state in try state.reserveActionsDispatch(observationID) }
+        try Task.checkCancellation()
+        guard !interruptionRequested else { throw CancellationError() }
+        let work = Task {
+            try await actions.sendDispatch(intent)
+            return intent
+        }
+        observationTask = work
+        _ = try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    func reconcileActionsDispatch(taskID: UUID, observationID: UUID, actions: AgentActionsReader) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        let state = try await store.load(taskID)
+        guard let prior = state.actionsObservations?.first(where: { $0.id == observationID }),
+              prior.dispatchIntent != nil, prior.run == nil else { throw AgentCoordinatorError.reconciliationRequired }
+        let observed = try await actions.observe(prior)
+        try Task.checkCancellation()
+        try await store.update(taskID) { state in try state.saveActions(observed) }
+    }
+
     func verifyActions(taskID: UUID, actions: AgentActionsReader, runID: Int, workflow: Int,
                        revision: String, requirements: [String: AgentActionsReader.Requirement],
                        finalAudit: Bool) async throws {

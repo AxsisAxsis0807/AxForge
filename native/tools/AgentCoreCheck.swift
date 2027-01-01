@@ -813,7 +813,68 @@ import Foundation
         require(survivingBytes == marker)
         let unaffected = try await store.load(recoveryID)
         require(unaffected.id == recoveryID)
+        try await checkDispatchRecovery(coordinator: coordinator, reopened: reopened, store: store,
+                                        taskID: concurrentID, operationID: operation.id, revision: staleRevision)
         print("Agent core checks passed")
+    }
+}
+
+private func checkDispatchRecovery(coordinator: AgentCoordinator, reopened: AgentCoordinator,
+                                   store: AgentTaskStore, taskID: UUID, operationID: UUID, revision: String) async throws {
+    let fixture = AgentDispatchFixture(revision: revision)
+    let dispatchPolicy = AgentActionsDispatchPolicy(workflow: 89, path: ".github/workflows/guarded.yml",
+                                                     workflowSHA256: AgentActionsDispatchPolicy.guardedWorkflowSHA256)
+    let actions = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [89], dispatchPolicy: dispatchPolicy,
+                                     checkDispatch: { _, _ in },
+                                     dispatch: { _, intent in try await fixture.send(intent) }) { path, _ in
+        try await fixture.get(path)
+    }
+    let observation = try await coordinator.refreshActions(taskID: taskID, operationID: operationID,
+                                                            workflow: 89, actions: actions)
+    precondition(observation.run == nil)
+    do {
+        try await coordinator.dispatchActionsIfNeeded(taskID: taskID, observationID: observation.id, actions: actions)
+        fatalError("Expected lost dispatch response")
+    } catch is URLError {}
+    try await reopened.reconcileActionsDispatch(taskID: taskID, observationID: observation.id, actions: actions)
+    let uncertain = try await store.load(taskID).actionsObservations?.first { $0.id == observation.id }
+    precondition(uncertain?.run == nil && uncertain?.dispatchIntent != nil)
+    do {
+        try await reopened.dispatchActionsIfNeeded(taskID: taskID, observationID: observation.id, actions: actions)
+        fatalError("Sent a second dispatch")
+    } catch AgentActionsError.denied {}
+    await fixture.showMatchingRun()
+    try await reopened.reconcileActionsDispatch(taskID: taskID, observationID: observation.id, actions: actions)
+    let confirmed = try await store.load(taskID).actionsObservations?.first { $0.id == observation.id }
+    let sends = await fixture.sends
+    precondition(confirmed?.run?.id == 414 && sends == 1)
+}
+
+private actor AgentDispatchFixture {
+    let revision: String
+    private var label: String?
+    private var visible = false
+    private(set) var sends = 0
+
+    init(revision: String) { self.revision = revision }
+
+    func send(_ intent: AgentActionsDispatch) throws {
+        sends += 1
+        label = intent.label
+        throw URLError(.networkConnectionLost)
+    }
+
+    func showMatchingRun() { visible = true }
+
+    func get(_ path: [String]) throws -> Data {
+        precondition(path == ["actions", "workflows", "89", "runs"])
+        guard label != nil else { return Data(#"{"total_count":0,"workflow_runs":[]}"#.utf8) }
+        let title = visible ? (label ?? "") : "Unrelated dispatch"
+        return Data("""
+            {"total_count":1,"workflow_runs":[{"id":414,"workflow_id":89,
+            "head_sha":"\(revision)","head_branch":"native/phase1","event":"workflow_dispatch",
+            "status":"queued","run_attempt":1,"display_title":"\(title)"}]}
+            """.utf8)
     }
 }
 

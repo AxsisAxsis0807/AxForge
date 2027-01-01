@@ -22,7 +22,7 @@ actor AgentApplicationAutonomy {
         let writer = AgentGitWriter(scope: scope, remote: remote)
         let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [settings.workflow],
                                             retryWorkflows: settings.retryStartupFailures == true ? [settings.workflow] : [],
-                                            token: token)
+                                            dispatchPolicy: settings.dispatchPolicy, token: token)
         let checks = bindings.mapValues { AgentActionsReader.Requirement(job: $0.job, step: $0.step) }
         let paths = Set(instruction.requirements.flatMap(\.paths)).sorted()
         let policy = AgentNativeAutonomousPolicy(
@@ -73,6 +73,15 @@ actor AgentApplicationAutonomy {
                     } catch AgentGitWriteError.unresolved {
                         return result
                     }
+                } else if let observation = latest.actionsObservations?.first(where: {
+                    $0.dispatchIntent != nil && $0.run == nil
+                }), reconciliationReads < 12 {
+                    reconciliationReads += 1
+                    try await AgentCoordinator.application.reconcileActionsDispatch(taskID: taskID,
+                                                                                    observationID: observation.id,
+                                                                                    actions: actions)
+                    try await Task.sleep(nanoseconds: interval)
+                    interval = min(interval * 2, 30_000_000_000)
                 } else if let observation = latest.actionsObservations?.first(where: {
                     $0.retries?.contains(where: { $0.observedAttempt == nil }) == true
                 }), reconciliationReads < 12 {

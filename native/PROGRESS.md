@@ -442,3 +442,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 
 - 実装HEAD `ed4f6f3e6c7a42e031a84ed2c4d610a72f331473` の [Agent Core 53118596822](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53118596822) は成功。模擬CIの失敗からDebuggerへ移行し、証拠がない候補を拒否し、証跡に紐付いた候補の後にCoderへ戻ることを確認した。診断メッセージの差を署名で区別すること、要件別CI入力、障害と再開の記録、保存不能時の既存バイト保持をホストで確認。
 - [Native IPA 53118596823](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53118596823) はランナー待ち。最新実装のiOSビルドと実機は未検証。
+
+### Phase C SHAガード付きdispatchと失われた応答の照合
+
+- 基準 `d2ea192`。既存push Runを探してから、明示許可したdispatch専用ワークフローだけを候補にする。GitHub上のリポジトリ、対象ブランチ、期待HEAD、Workflow ID・パスと、既定・作業両ブランチの完全一致した定義を照合する。操作IDは送信前に同じCI観測へ保存し、ランタイムでもSHA一致までチェックアウト・検証を行わない。
+- 応答消失後は同じSHAとdisplay titleの操作IDに一致するRunだけを確定する。照合が未完了の状態では再送しない。通常のpush・リトライ機能を維持。対象定義例は `native/tools/guarded-dispatch.example.yml`。信頼する管理者が既定・作業ブランチへ設置し保護する必要があり、今回の作業は既定ブランチに書き込んでいない。
+- Coreでは応答消失、関係ないdispatch Runの拒否、再送の拒否、正しいRunの後日取得を模擬検証する。実際のセットアップ、GitHub上でのdispatch、ブランチ保護条件の実運用、端末は未検証。現時点で Phase C は実環境確認が残る。

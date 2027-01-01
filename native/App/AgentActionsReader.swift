@@ -16,6 +16,7 @@ actor AgentActionsReader {
         let run_attempt: Int
         let run_started_at: String?
         let updated_at: String?
+        let display_title: String?
     }
 
     struct Step: Codable, Sendable {
@@ -53,19 +54,31 @@ actor AgentActionsReader {
     private let repository: String
     private let allowedWorkflows: Set<Int>
     private let retryWorkflows: Set<Int>
+    private let dispatchPolicy: AgentActionsDispatchPolicy?
+    private let checkDispatch: (@Sendable (AgentActionsObservation, AgentActionsDispatchPolicy) async throws -> Void)?
+    private let dispatch: (@Sendable (AgentActionsObservation, AgentActionsDispatch) async throws -> Void)?
     private let rerun: (@Sendable (Int) async throws -> Void)?
 
-    init(scope: AgentGitScope, allowedWorkflows: Set<Int>, retryWorkflows: Set<Int> = [], token: String) throws {
+    init(scope: AgentGitScope, allowedWorkflows: Set<Int>, retryWorkflows: Set<Int> = [], dispatchPolicy: AgentActionsDispatchPolicy? = nil, token: String) throws {
         let reader = try AgentGitReader(repository: scope.repository, token: token)
         self.init(repository: scope.repository, branch: scope.branch, allowedWorkflows: allowedWorkflows,
                   retryWorkflows: retryWorkflows, rerun: { id in try await reader.rerunActions(id: id) },
-                  log: { id in try await reader.jobLog(id: id) }) { path, query in
+                  dispatchPolicy: dispatchPolicy,
+                  checkDispatch: { observation, policy in
+                      try await Self.checkGitHubDispatch(observation, policy: policy, reader: reader)
+                  }, dispatch: { observation, intent in
+                      try await reader.dispatchActions(workflow: observation.workflow, branch: observation.branch,
+                                                       revision: observation.revision, operation: intent.label)
+                  }, log: { id in try await reader.jobLog(id: id) }) { path, query in
             try await reader.get(path, query: query)
         }
     }
 
     init(repository: String = "owner/repository", branch: String, allowedWorkflows: Set<Int>,
          retryWorkflows: Set<Int> = [], rerun: (@Sendable (Int) async throws -> Void)? = nil,
+         dispatchPolicy: AgentActionsDispatchPolicy? = nil,
+         checkDispatch: (@Sendable (AgentActionsObservation, AgentActionsDispatchPolicy) async throws -> Void)? = nil,
+         dispatch: (@Sendable (AgentActionsObservation, AgentActionsDispatch) async throws -> Void)? = nil,
          log: (@Sendable (Int) async throws -> String)? = nil, get: @escaping Get) {
         self.get = get
         self.log = log
@@ -74,6 +87,57 @@ actor AgentActionsReader {
         self.allowedWorkflows = allowedWorkflows
         self.retryWorkflows = retryWorkflows
         self.rerun = rerun
+        self.dispatchPolicy = dispatchPolicy
+        self.checkDispatch = checkDispatch
+        self.dispatch = dispatch
+    }
+
+    private struct DispatchWorkflow: Decodable {
+        let id: Int
+        let path: String
+        let state: String
+    }
+    private struct DispatchRepository: Decodable {
+        let full_name: String
+        let default_branch: String
+    }
+
+    private static func checkGitHubDispatch(_ observation: AgentActionsObservation, policy: AgentActionsDispatchPolicy,
+                                            reader: AgentGitReader) async throws {
+        let repo = try JSONDecoder().decode(DispatchRepository.self, from: await reader.repositoryMetadata())
+        let workflow = try JSONDecoder().decode(DispatchWorkflow.self, from: await reader.get(
+            ["actions", "workflows", String(observation.workflow)]))
+        guard repo.full_name == observation.repository, repo.default_branch != observation.branch,
+              !["main", "master"].contains(observation.branch), workflow.id == observation.workflow,
+              workflow.path == policy.path, workflow.state == "active",
+              try await reader.head(branch: observation.branch) == observation.revision else {
+            throw AgentActionsError.denied
+        }
+        let current = try await reader.read(path: policy.path, revision: observation.revision)
+        let defaultHEAD = try await reader.head(branch: repo.default_branch)
+        let registered = try await reader.read(path: policy.path, revision: defaultHEAD)
+        guard AgentGitOperation.digest(current) == policy.workflowSHA256,
+              AgentGitOperation.digest(registered) == policy.workflowSHA256 else { throw AgentActionsError.denied }
+    }
+
+    func automaticDispatchEnabled(workflow: Int) -> Bool {
+        dispatchPolicy?.workflow == workflow && dispatch != nil
+    }
+
+    func authorizeDispatch(_ observation: AgentActionsObservation) async throws {
+        guard observation.repository == repository, observation.branch == branch,
+              let policy = dispatchPolicy, policy.workflow == observation.workflow,
+              policy.isValid, let checkDispatch, dispatch != nil,
+              observation.run == nil else { throw AgentActionsError.denied }
+        try authorize(workflow: observation.workflow, revision: observation.revision)
+        try await checkDispatch(observation, policy)
+    }
+
+    func sendDispatch(_ observation: AgentActionsObservation) async throws {
+        try await authorizeDispatch(observation)
+        guard let intent = observation.dispatchIntent, let dispatch else { throw AgentActionsError.denied }
+        try Task.checkCancellation()
+        try await dispatch(observation, intent)
     }
 
     func authorizeRetry(_ observation: AgentActionsObservation) async throws {
@@ -101,8 +165,13 @@ actor AgentActionsReader {
         if let id = observation.run?.id {
             selected = try await run(id: id, workflow: observation.workflow, revision: observation.revision)
         } else {
-            let candidates = try await runs(workflow: observation.workflow, revision: observation.revision)
-                .filter { $0.event == "push" }
+            let runs = try await runs(workflow: observation.workflow, revision: observation.revision)
+            let candidates: [Run]
+            if let intent = observation.dispatchIntent {
+                candidates = runs.filter { $0.event == "workflow_dispatch" && $0.display_title == intent.label }
+            } else {
+                candidates = runs.filter { $0.event == "push" }
+            }
             guard !candidates.isEmpty else { return updated }
             guard candidates.count == 1, let first = candidates.first else {
                 throw AgentActionsError.mismatchedRun
@@ -259,6 +328,7 @@ struct AgentActionsObservation: Codable, Sendable {
     var jobs: [AgentActionsReader.Job]?
     var artifacts: [AgentActionsReader.Artifact]?
     var retries: [AgentActionsRetry]?
+    var dispatchIntent: AgentActionsDispatch?
 }
 
 struct AgentActionsRetry: Codable, Sendable {
@@ -267,4 +337,25 @@ struct AgentActionsRetry: Codable, Sendable {
     let budgetAttempt: Int
     let createdAt: Date
     var observedAttempt: Int?
+}
+
+struct AgentActionsDispatch: Codable, Sendable {
+    let id: UUID
+    let createdAt: Date
+    var label: String { "AxForge " + id.uuidString.lowercased() }
+}
+
+// An explicit host approval for a dispatch-only, SHA-guarded workflow definition.
+// The host must establish that untrusted actors cannot replace this workflow on the branch.
+struct AgentActionsDispatchPolicy: Codable, Sendable {
+    static let guardedWorkflowSHA256 = "4ab9b2255aff1d996772586375e963564d79466920884a03ba94be13bad63530"
+    let workflow: Int
+    let path: String
+    let workflowSHA256: String
+
+    var isValid: Bool {
+        workflow > 0 && path.hasPrefix(".github/workflows/") &&
+        path.split(separator: "/").count == 3 && AgentGitScope.validPath(path) &&
+        workflowSHA256 == Self.guardedWorkflowSHA256
+    }
 }

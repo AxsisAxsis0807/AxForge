@@ -173,9 +173,11 @@ struct AgentExecutionSettings: Codable, Sendable {
     let maximumNewTokens: Int
     var retryStartupFailures: Bool? = nil
     var checksByRequirement: [String: AgentCheckBinding]? = nil
+    var dispatchPolicy: AgentActionsDispatchPolicy? = nil
 
     var isValid: Bool {
-        workflow > 0 && (1...262_144).contains(contextLimit) && (1...contextLimit).contains(maximumNewTokens)
+        workflow > 0 && (1...262_144).contains(contextLimit) && (1...contextLimit).contains(maximumNewTokens) &&
+        (dispatchPolicy.map { $0.isValid && $0.workflow == workflow } ?? true)
     }
 
     func resolveChecks(for requirements: Set<String>) -> [String: AgentCheckBinding]? {

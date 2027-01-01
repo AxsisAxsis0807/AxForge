@@ -91,7 +91,18 @@ extension AgentCoordinator {
                 if !state.evidenceReady {
                     let observation = try await refreshActions(taskID: taskID, operationID: operationID,
                                                                workflow: policy.workflow, actions: actions)
-                    guard let run = observation.run, run.status == "completed" else { return .waitingForActions }
+                    guard let run = observation.run else {
+                    if await actions.automaticDispatchEnabled(workflow: policy.workflow) {
+                        do {
+                            try await dispatchActionsIfNeeded(taskID: taskID, observationID: observation.id, actions: actions)
+                        } catch is URLError {
+                            try Task.checkCancellation()
+                            // Read the persisted intent on the next iteration; do not resend it.
+                        }
+                    }
+                    return .waitingForActions
+                }
+                guard run.status == "completed" else { return .waitingForActions }
                     let checks = policy.checks.filter { state.requirements.contains($0.key) }
                     guard Set(checks.keys) == state.requirements, !checks.isEmpty else {
                         throw AgentStateError.missingEvidence
