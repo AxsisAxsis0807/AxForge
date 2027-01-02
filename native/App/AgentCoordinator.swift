@@ -610,7 +610,13 @@ actor AgentCoordinator {
     func saveIndependentCandidate(taskID: UUID, writer: AgentGitWriter) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
-        defer { busy = false }
+        controlledTask = taskID
+        interruptionRequested = false
+        defer {
+            controlledTask = nil
+            interruptionRequested = false
+            busy = false
+        }
         let state = try await store.load(taskID)
         let revision = try await writer.currentHEAD()
         let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
@@ -627,6 +633,7 @@ actor AgentCoordinator {
         }
         guard try await writer.currentHEAD() == revision else { throw AgentStateError.staleApproval }
         try Task.checkCancellation()
+        guard !interruptionRequested else { throw CancellationError() }
         try await store.update(taskID) { state in
             try state.saveIndependentCandidate(target: target, revision: revision, diagnostic: diagnostic, sourceLine: line)
         }
