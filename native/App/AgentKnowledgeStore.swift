@@ -54,7 +54,7 @@ actor AgentKnowledgeStore {
 
     func archiveRepairObservations(_ task: AgentTaskState, at date: Date = Date()) throws {
         guard let context = task.repairContext, let target = task.autonomy?.target,
-              !context.failures.isEmpty,
+              !context.evidenceReferences.isEmpty,
               let operation = task.gitOperations?.first(where: {
                   $0.id == context.operationID && $0.commit == context.revision &&
                   $0.repository == target.repository && $0.branch == target.branch
@@ -70,7 +70,7 @@ actor AgentKnowledgeStore {
         let files = operation.changes.map(\.path)
         let evidence = context.evidenceReferences.sorted()
         guard !(requirements + files).contains(where: AgentRoleKnowledgeContext.containsCredentialMarker) else { return }
-        let failedText = "必須チェックが失敗した修正。\n" + evidence.joined(separator: "\n")
+        let failedText = "CI が失敗した修正。\n" + evidence.joined(separator: "\n")
         let metadata = AgentKnowledgeMetadata(project: target.repository, projectID: task.instruction?.source?.project?.id,
             title: "検証に失敗した修正", requirementIDs: requirements, files: files, evidence: evidence,
             created: date, updated: date)

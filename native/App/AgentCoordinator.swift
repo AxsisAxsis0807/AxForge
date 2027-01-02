@@ -269,10 +269,12 @@ actor AgentCoordinator {
     func replanAfterAutonomousFailure(taskID: UUID, operationID: UUID, observationID: UUID,
                                       revision: String, target: AgentFindingTarget, failures: [AgentFailedCheck],
                                       diagnostics: [AgentFailureDiagnostic] = [],
-                                      logFault: AgentTaskFault.Kind? = nil) async throws {
+                                      logFault: AgentTaskFault.Kind? = nil,
+                                      allowAutomaticRepair: Bool = true) async throws {
         try await store.update(taskID) { state in
             try state.replanAfterFailedChecks(operationID: operationID, observationID: observationID,
-                                             revision: revision, target: target, failures: failures, diagnostics: diagnostics)
+                revision: revision, target: target, failures: failures, diagnostics: diagnostics,
+                allowAutomaticRepair: allowAutomaticRepair)
             if let logFault {
                 state.recordFault(component: .actions, kind: logFault)
                 if let id = state.faults?.last?.id {
@@ -761,7 +763,7 @@ actor AgentCoordinator {
                             remote: AgentGitHubWriteRemote) async throws -> AgentPullRequestIntent {
         let state = try await store.load(taskID)
         guard state.pullRequest == nil else { throw AgentStateError.pendingAttempt }
-        let revision = try state.verifiedPullRequestRevision(target: target)
+        let revision = try state.verifiedCompletionRevision(target: target)
         let current = try await remote.target()
         guard current.repository == target.repository, current.head == revision, current.canWrite,
               AgentGitScope.validPath(current.defaultBranch), current.defaultBranch != target.branch else {

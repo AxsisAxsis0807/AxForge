@@ -1312,7 +1312,7 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     let audited = try await coordinator.inspectAutonomousTask(taskID: id, revision: newRevision, target: target)
     precondition(audited.step == .readyForFinalAudit)
     let notCompleted = try await store.load(id)
-    AgentCoreCheck.rejects { _ = try notCompleted.verifiedPullRequestRevision(target: target) }
+    AgentCoreCheck.rejects { _ = try notCompleted.verifiedCompletionRevision(target: target) }
     do {
         try await proposalStore.recordVerifiedCompletion(notCompleted)
         fatalError("Recorded knowledge before final CI verification")

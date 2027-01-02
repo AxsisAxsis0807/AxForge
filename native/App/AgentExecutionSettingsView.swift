@@ -8,6 +8,7 @@ struct AgentExecutionSettingsView: View {
     @State private var token = ""
     @State private var workflow = ""
     @State private var reproductionWorkflow = ""
+    @State private var ipaWorkflow = ""
     @State private var checks: [String: AgentCheckBinding] = [:]
     @State private var retryStartupFailures = false
     @State private var allowDispatch = false
@@ -26,7 +27,8 @@ struct AgentExecutionSettingsView: View {
                                contextLimit: Int(context) ?? 0, maximumNewTokens: Int(generation) ?? 0,
                                retryStartupFailures: retryStartupFailures, checksByRequirement: checks, dispatchPolicy: policy,
                                reproductionWorkflow: reproductionWorkflow.isEmpty ? nil : (Int(reproductionWorkflow) ?? 0),
-                               roleTimeoutSeconds: roleTimeout.isEmpty ? nil : (Int(roleTimeout) ?? 0))
+                               roleTimeoutSeconds: roleTimeout.isEmpty ? nil : (Int(roleTimeout) ?? 0),
+                               ipaWorkflow: ipaWorkflow.isEmpty ? nil : (Int(ipaWorkflow) ?? 0))
     }
 
     var body: some View {
@@ -61,6 +63,11 @@ struct AgentExecutionSettingsView: View {
                     Text("必須チェックとは別に、保護済みの隔離再現ワークフローを指定できます。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                Section("実機検証用 IPA") {
+                    TextField("IPA ワークフロー ID（任意）", text: $ipaWorkflow).keyboardType(.numberPad)
+                    Text("完了したタスクの SHA に対応する既存の push ビルドを照合します。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 ForEach(requirementIDs.sorted(), id: \.self) { id in
                     Section(id) {
                         TextField("ジョブ名", text: binding(id, field: \.job))
@@ -85,6 +92,7 @@ struct AgentExecutionSettingsView: View {
                 guard let saved = report.executionSettings else { return }
                 workflow = String(saved.workflow)
                 reproductionWorkflow = saved.reproductionWorkflow.map { String($0) } ?? ""
+                ipaWorkflow = saved.ipaWorkflow.map { String($0) } ?? ""
                 checks = saved.resolveChecks(for: requirementIDs) ?? [:]
                 retryStartupFailures = saved.retryStartupFailures == true
                 allowDispatch = saved.dispatchPolicy != nil

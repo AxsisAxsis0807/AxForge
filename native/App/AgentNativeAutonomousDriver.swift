@@ -129,7 +129,10 @@ extension AgentCoordinator {
                             return .waitingForActions
                         }
                         let failures = await actions.failedChecks(in: observation, requirements: checks)
-                        guard !failures.isEmpty else { return .actionsFailed }
+                        guard run.conclusion == "failure",
+                              !failures.isEmpty || observation.jobs?.contains(where: { $0.conclusion == "failure" }) == true else {
+                            return .actionsFailed
+                        }
                         let logs = try await actions.collectFailureDiagnostics(failures: failures, run: run,
                             workflow: policy.workflow, revision: revision, allowedPaths: Set(policy.sourcePaths),
                             observedJobs: observation.jobs ?? [])
@@ -140,9 +143,9 @@ extension AgentCoordinator {
                         try await replanAfterAutonomousFailure(taskID: taskID, operationID: operationID,
                                                                observationID: observation.id, revision: revision,
                                                                target: target, failures: failures, diagnostics: logs.diagnostics,
-                                                               logFault: logs.fault)
+                                                               logFault: logs.fault, allowAutomaticRepair: !failures.isEmpty)
                         await saveRepairObservations(taskID: taskID)
-                        return .advanced
+                        return failures.isEmpty ? .actionsFailed : .advanced
                     }
                     component = .tester
                     try await verifyActions(taskID: taskID, actions: actions, runID: run.id, workflow: policy.workflow,

@@ -118,6 +118,25 @@ actor AgentApplicationAutonomy {
         try await AgentCoordinator.application.reconcilePullRequest(taskID: taskID, remote: remote)
     }
 
+    func refreshIPA(taskID: UUID) async throws {
+        guard runningTask == nil else { throw AgentCoordinatorError.busy }
+        runningTask = taskID
+        defer { runningTask = nil }
+        let store = AgentTaskStore.application
+        let state = try await store.load(taskID)
+        guard let target = state.autonomy?.target else { throw AgentStateError.missingEvidence }
+        let previous = try state.ipaObservation(target: target)
+        guard let token = try await AgentGitCredentials().load(repository: target.repository) else {
+            throw AgentStateError.missingEvidence
+        }
+        let actions = try AgentActionsReader(scope: .init(repository: target.repository, branch: target.branch,
+            allowedDirectories: []), allowedWorkflows: [previous.workflow], token: token)
+        let found = try await actions.observe(previous)
+        let result = found.run?.status == "completed" ? try await actions.collect(found) : found
+        try Task.checkCancellation()
+        try await store.update(taskID) { try $0.saveIPAObservation(result) }
+    }
+
     func importIsolatedEvidence(taskID: UUID, data: Data) async throws {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID

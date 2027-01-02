@@ -285,6 +285,7 @@ private struct AgentTaskReportView: View {
                 }
             }
             if report.phase == .completed && report.autonomy != nil {
+                if report.executionSettings?.ipaWorkflow != nil { ipaHandoffSection }
                 Section("検証済み知識") {
                     Button("検証結果をローカル知識へ保存") { saveTaskKnowledge() }
                         .disabled(acting || runningAutonomy)
@@ -610,6 +611,44 @@ private struct AgentTaskReportView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private var ipaHandoffSection: some View {
+        Section("実機検証用 IPA") {
+            if let build = report.ipaBuildObservation, let run = build.run {
+                LabeledContent("Run \(run.id) / 試行 \(run.run_attempt)", value: run.conclusion ?? run.status)
+                Text(build.revision).font(.caption.monospaced()).textSelection(.enabled)
+                if let url = URL(string: "https://github.com/\(build.repository)/actions/runs/\(run.id)/attempts/\(run.run_attempt)") {
+                    Link("Actions のビルド結果を開く", destination: url)
+                }
+                if run.conclusion == "success",
+                   build.artifacts?.contains(where: {
+                       $0.name == "AxForgeNative-unsigned" && !$0.expired && $0.id > 0 && $0.size_in_bytes > 0
+                   }) == true {
+                    Text("Run に署名前 IPA の実機検証用成果物があります。")
+                }
+            } else {
+                Text("対象コミットの IPA ビルドは未確認です。")
+            }
+            Button("既存の IPA ビルドを照合") { refreshIPA() }
+                .disabled(acting || runningAutonomy)
+        }
+    }
+
+    @MainActor private func refreshIPA() {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        let id = report.taskID
+        Task {
+            defer { acting = false }
+            do {
+                try await AgentApplicationAutonomy.shared.refreshIPA(taskID: id)
+                await refresh()
+            } catch {
+                executionMessage = "IPA のビルド情報を照合できませんでした。"
             }
         }
     }

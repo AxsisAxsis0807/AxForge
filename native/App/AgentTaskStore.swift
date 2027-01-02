@@ -64,6 +64,7 @@ struct AgentStopReport: Codable {
     let gitOperations: [AgentGitOperation]?
     let pullRequest: AgentPullRequestIntent?
     let actionsObservations: [AgentActionsObservation]?
+    let ipaBuildObservation: AgentActionsObservation?
     let activeWorkID: UUID?
     let activeWorkTitle: String?
     let mandatoryRequirements: Set<String>?
@@ -103,6 +104,7 @@ struct AgentStopReport: Codable {
         gitOperations = state.gitOperations
         pullRequest = state.pullRequest
         actionsObservations = state.actionsObservations
+        ipaBuildObservation = state.ipaBuildObservation
         activeWorkID = state.activeWorkID
         activeWorkTitle = state.workPlan?.units.first { $0.id == state.activeWorkID }?.title
         mandatoryRequirements = state.requirements

@@ -50,6 +50,7 @@ struct AgentTaskState: Codable {
     private(set) var isolatedEvidence: [AgentIsolatedEvidence]?
     private(set) var readOnlyActionsAudit: AgentActionsAuditReservation?
     private(set) var actionsObservations: [AgentActionsObservation]?
+    private(set) var ipaBuildObservation: AgentActionsObservation?
     private(set) var instruction: AgentInstruction?
     private(set) var workPlan: AgentWorkPlan?
     private(set) var clarifications: [AgentClarification]?
@@ -221,13 +222,14 @@ struct AgentTaskState: Codable {
 
     mutating func replanAfterFailedChecks(operationID: UUID, observationID: UUID, revision: String,
                                           target: AgentFindingTarget, failures: [AgentFailedCheck],
-                                          diagnostics: [AgentFailureDiagnostic] = []) throws {
+                                          diagnostics: [AgentFailureDiagnostic] = [],
+                                          allowAutomaticRepair: Bool = true) throws {
         guard try nextAutonomousStep(revision: revision, target: target) == .verify(operationID),
               let workID = activeWorkID, let unit = workPlan?.units.first(where: { $0.id == workID }),
               let observation = actionsObservations?.first(where: { $0.id == observationID }),
               observation.gitOperationID == operationID, observation.revision == revision,
               let run = observation.run, run.status == "completed", run.conclusion == "failure",
-              let jobs = observation.jobs, !failures.isEmpty,
+              let jobs = observation.jobs, (!failures.isEmpty || !allowAutomaticRepair),
               Set(failures.map(\.requirement)).isSubset(of: unit.requirements),
               repairContext?.operationID != operationID else { throw AgentStateError.missingEvidence }
         for failure in failures {
@@ -246,17 +248,23 @@ struct AgentTaskState: Codable {
         let symptoms = Set(diagnostics.map { "\($0.path):\($0.category):\($0.signature)" })
         let prior = Set(previous?.diagnostics?.map { "\($0.path):\($0.category):\($0.signature)" } ?? [])
         let unchanged: Bool? = symptoms.isEmpty || prior.isEmpty ? nil : symptoms == prior
-        if let previous { previousRepairs = (previousRepairs ?? []) + [previous] }
         let mandatoryJobs = Set(failures.map(\.jobID))
         let additionalJobs = jobs.filter {
             $0.head_sha == revision && $0.run_id == run.id && $0.status == "completed" &&
             $0.conclusion == "failure" && !mandatoryJobs.contains($0.id)
         }.map(\.id).sorted()
+        guard !failures.isEmpty || !additionalJobs.isEmpty else { throw AgentStateError.missingEvidence }
+        if let previous { previousRepairs = (previousRepairs ?? []) + [previous] }
         repairContext = AgentRepairContext(workID: workID, operationID: operationID, runID: run.id,
                                           runAttempt: run.run_attempt, revision: revision, failures: failures,
                                           additionalFailedJobIDs: additionalJobs,
                                           diagnostics: diagnostics, patchIdentity: applied.changeIdentity,
                                           editIdentity: applied.editIdentity, symptomsUnchanged: unchanged)
+        if !allowAutomaticRepair {
+            phase = .blocked
+            stopReason = "CI failed without a verified mandatory step failure. Review the saved jobs before approving a repair."
+            return
+        }
         let sameRepair = (previousRepairs ?? []).contains {
             $0.workID == workID && $0.editIdentity != nil && $0.editIdentity == applied.editIdentity &&
             $0.diagnostics?.isEmpty == false &&
@@ -737,7 +745,7 @@ struct AgentTaskState: Codable {
         }
     }
 
-    func verifiedPullRequestRevision(target: AgentFindingTarget) throws -> String {
+    func verifiedCompletionRevision(target: AgentFindingTarget) throws -> String {
         guard phase == .completed, autonomy?.target == target, !hasPendingAttempt,
               let revision = evidenceRevision, hasFinalActionsEvidence(for: revision),
               let latest = gitOperations?.last, latest.repository == target.repository,
@@ -747,10 +755,40 @@ struct AgentTaskState: Codable {
         return revision
     }
 
+    func ipaObservation(target: AgentFindingTarget) throws -> AgentActionsObservation {
+        let revision = try verifiedCompletionRevision(target: target)
+        guard let workflow = executionSettings?.ipaWorkflow, let operation = gitOperations?.last else {
+            throw AgentStateError.missingEvidence
+        }
+        if let existing = ipaBuildObservation, existing.workflow == workflow, existing.revision == revision {
+            return existing
+        }
+        return AgentActionsObservation(id: UUID(), taskID: id, gitOperationID: operation.id,
+            repository: target.repository, branch: target.branch, revision: revision, workflow: workflow)
+    }
+
+    mutating func saveIPAObservation(_ updated: AgentActionsObservation) throws {
+        let target = AgentFindingTarget(repository: updated.repository, branch: updated.branch)
+        let expected = try ipaObservation(target: target)
+        guard updated.taskID == id, updated.gitOperationID == expected.gitOperationID,
+              updated.workflow == expected.workflow, updated.revision == expected.revision,
+              updated.dispatchIntent == nil, updated.retries == nil,
+              updated.run.map({ $0.event == "push" && $0.workflow_id == expected.workflow &&
+                  $0.head_sha == expected.revision && $0.head_branch == expected.branch }) ?? true else {
+            throw AgentStateError.staleApproval
+        }
+        if let previous = expected.run {
+            guard let run = updated.run, run.id == previous.id, run.run_attempt >= previous.run_attempt else {
+                throw AgentStateError.staleApproval
+            }
+        }
+        ipaBuildObservation = updated
+    }
+
     mutating func reservePullRequest(_ intent: AgentPullRequestIntent) throws {
         guard pullRequest == nil, intent.taskID == id, intent.number == nil,
               AgentGitScope.validPath(intent.base), intent.base != intent.target.branch,
-              try verifiedPullRequestRevision(target: intent.target) == intent.revision else {
+              try verifiedCompletionRevision(target: intent.target) == intent.revision else {
             throw AgentStateError.staleApproval
         }
         pullRequest = intent
