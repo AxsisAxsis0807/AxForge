@@ -670,3 +670,16 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 独立調査では保存済み失敗と同一のRun・attempt・SHAのジョブを読み直し、必須Stepの失敗とコンパイラ診断の構造・ハッシュをメモリ内で再現してから候補を保存する。新規CI、書き込み、製品コードの実行は行わない。証跡には再現したRun/attempt/job/stepと診断ハッシュのみを記録する。これは診断の再現であり、製品の根本原因を隔離環境で再実行する機能は残る。
 - 文書から作ったタスクにファイルが指定されていない場合、初回承認で個別指定されたファイルを作業候補に使う。指示書にファイルがある場合はその一覧を優先し、承認外を拒否する。ディレクトリからの自動展開は行わない。
 - Coreの模擬経路で、異なるattempt・診断の拒否、証跡保存、HEAD競合、明示承認、修正、同一SHAの再検証を扱う。実GitHub、iPhone 16e、全要求単位のPhase Iは未完了。自己開発移行未達、仮完成未達、正式完成未達、配布No-Go。
+
+### 自己開発移行の検証記録
+
+| 要求・根拠 | 実装と検査 | 残り |
+| --- | --- | --- |
+| E — “Read-only evidence collection and isolated non-mutating tests only” | `AgentActionsReader.replayFailureDiagnostic` と `AgentCoordinator.saveIndependentCandidate`。保存済みRunのattempt・SHA・失敗ジョブ・Step・診断ハッシュを照合 | 模擬検査追加。端末からの実ログ再取得と、製品の隔離再実行は未検証または未実装。 |
+| D — “Coder proposes scoped patches.” | `AgentAutonomyAuthorization.developmentPaths` と `AgentApplicationAutonomy.run`。個別承認ファイルの故障回避、範囲外指定とディレクトリのみでの暗黙展開を拒否 | 模擬検査追加。固定モデルで文書から計画・適用・CIまで進むことは未実証。 |
+| D/E — “Repair requires explicit user approval tied to finding ID and revision; stale findings must be revalidated.” | `AgentRepairApproval.matches`、`AgentCoordinator.approveRepair`、`checkIndependentRepair` | 既存Core 53227346089は成功。最新Coreで診断再取得を含む経路を確認する。 |
+| I — 自己開発移行条件 | 承認範囲の事前確認、既知の失敗Runを使う読み取り診断、明示承認、変更SHA一致のCI成功と進捗記録を揃える | 実際の端末・承認済み対象での完走は未実証。P2は引き続き保留。 |
+
+- 基準の確認済み [署名なしIPA 18435584703](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53227346028/artifacts/18435584703) の実装SHAは `bddb66f05d2eb20e2f8754566ab63a4546ae9af9`。今回の変更を含むIPAは後続Runの成果物を使用する。
+- 実装 `8fb8662bb9e4f4e08bb2cc967a30dfa861cd4fd4` の [Core 53228840573](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53228840573) は記録時点で `queued`、[IPA 53228840604](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53228840604) は `queued`。
+- 再開地点は上記Runの確定、`AgentActionsReader.replayFailureDiagnostic` で拒否された際の故障報告と関連試験、隔離環境での製品コード再現、承認対象での端末全工程検証、Phase I要求単位の残り照合。自己開発移行未達、仮完成未達、正式完成未達、配布No-Go。通常0/5、最終0/10。
