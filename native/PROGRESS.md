@@ -744,3 +744,21 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 全作業の終了地点に、既存の同一SHA成功Runを使った必須チェック全件の最終照合と、直前HEAD確認を接続した。全体照合に失敗した場合は完了にしない。自律タスクの最終Actions確認とプロジェクト全体の最終監査10周は別。通常監査0/5、最終監査0/10。
 - CI待機中に独立して、補助ワークフロー構文、入力パス制限、重複、SHA不一致、診断の一致・不一致をローカル検査した。実機以外にも残件があるため自己開発移行・仮完成・正式完成はいずれも未達。配布No-Go。
 - 基準Core 53230429141 のログでFoundationの原子的保存がmacOSの別置き換え領域を使用し、サンドボックス内のチェックポイント更新が失敗することを確認した。タスク・知識保存は同一ディレクトリ内の一時ファイルを同期してから原子的にrenameする方式へ統一した。既存データ形式とファイルロック、隔離領域外への書き込み禁止は維持する（SD-07の障害1件に対応。統合検査待ち）。
+
+### Phase Iの要求・証跡追跡（今回の確認範囲）
+
+| 仕様と要求ID | 既存証跡／今回の実装 | 状態 |
+| --- | --- | --- |
+| NATIVE_REQUIREMENTS 2–3 / G-IDENTITY、G-LOCAL | モデル外部保存、固定q4f16、iOS全体・保持・逐次方式。Run 53095420506のホスト比較と既存IPAを保全 | 固定リビジョンとWeb版は変更なし。実機比較・更新時の署名と保存維持は未検証。 |
+| NATIVE_INFERENCE_CONTRACT 4–10 / G-LIFECYCLE、G-STOP | `NativeInference` の排他、ストリーム、中断、復旧。CoreとIPAの既存結果 | 実際のiPhone 16eでの長時間、警告時、アプリ終了時は未検証。 |
+| AGENT_EXECUTION_SPEC Durable state / A-CHECKPOINT、A-RECOVERY | `AgentTaskStore`、`AgentCheckpointFile`、操作台帳、停止後の復旧ガード | 既存Coreは模擬検証済み。隔離領域での原子保存変更と多重障害後の復旧は再検証待ち。 |
+| AGENT_EXECUTION_SPEC Role permissions / D-BOUNDARY、F-KNOWLEDGE | `AgentPermission`、`AgentCoordinator`、`AgentNativeRoleRunner`、`AgentKnowledgeStore` | 役割別の許可・同一モデル逐次・必須ルール予算あり。実モデルの全役割と成功知識昇格の一連の実証は残る。 |
+| AGENT_EXECUTION_SPEC State transitions / D-COMPLETE | `AgentTaskState.hasFinalActionsEvidence` と `AgentApplicationAutonomy.run` | 今回接続。最終SHAで全必須チェックを照合する。最新Coreと実環境の自律連続運用は未検証。 |
+| AGENT_EXECUTION_SPEC Investigation / E-REPRO、E-APPROVAL | `native-isolated-reproduction.yml`、`isolated-typecheck.py`、`compilerReproductionRequest`、既存の原因全文とHEADによる承認 | コンパイラ診断の共通再現を実装。実行時障害の再現は実装残。補助ワークフローの登録と実Runは外部待ち。 |
+| AGENT_EXECUTION_SPEC Budgets、Stop report / D-BUDGET、D-HANDOFF | `AgentAttempt`、`AgentTaskFault`、`AgentStopReport`。Coreの拒否と故障注入 | 全故障連鎖と実機の履歴復元は未検証。 |
+| NATIVE_REQUIREMENTS 3 と NATIVE_PARALLEL_PLAN UI / H-CHATS、H-DOCUMENT、H-TASK | 会話・階層・PDF・文書タスク・プロジェクト連携・明示再開を実装 | 必須操作の端末確認待ち。メイン画面統合とブロックMarkdownはP2として欠落を記録。 |
+| NATIVE_REQUIREMENTS 5 / I-AUDITS、I-RELEASE | 本記録と既存のPhase別検証結果 | 全原文単位の必要条件の通し照合、通常5周・最終10周および正式判定は未完了。 |
+
+研究メモ・移行計画の既存観測値は実測の範囲で使用した。型検査ワークフローの成果物には診断本文を含めない。手動再現の確認では、保護された補助ワークフローが登録された検証先で、アプリが出力するJSONを入力し、失敗時と結果不一致時に参考証跡から承認・必須合格へ進まないことを確認する。mainへの登録変更は今回の作業範囲外。
+- 一括実装 `3180c7f54f00c3314961fe1c111afbadec6b731d` のCore・IPAは記録時点で [53231400678](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231400678) `in_progress`、[53231400680](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231400680) `pending`。先行Core 53230429141 の隔離内保存失敗を修正済み。修正版の隔離実行、正式なGitHub補助Run、端末への取り込み、最終チェックのCore回帰を分けて確認する。
+- 次の再開地点は最新Coreの実行結果。続いて `.github/workflows/native-isolated-reproduction.yml` の承認済み検証先での動作確認、個別実行時障害の型付き実行契約、Phase I未照合要求の補完。今回の件数は10件中3件の実装不足を解消、検証まで解消0件、移行判定としての残件10件。
