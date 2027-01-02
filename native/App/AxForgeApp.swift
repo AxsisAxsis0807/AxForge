@@ -9,11 +9,15 @@ struct AxForgeApp: App {
     @AppStorage("nativeAppearance") private var appearance = "system"
     @State private var startupLoadStatus = ""
     @State private var recoveryFailed = false
+    @State private var showingSettings = false
 
     var body: some Scene {
         WindowGroup {
-            DiagnosticView(startupLoadStatus: startupLoadStatus)
+            NativeConversationLibraryView(openSettings: { showingSettings = true })
                 .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+                .sheet(isPresented: $showingSettings) {
+                    DiagnosticView(startupLoadStatus: startupLoadStatus)
+                }
                 .task {
                     guard startupModelLoad else { return }
                     startupLoadStatus = "保存済みモデルを読み込み中"
@@ -41,6 +45,7 @@ struct AxForgeApp: App {
 }
 
 struct DiagnosticView: View {
+    @Environment(\.dismiss) private var dismiss
     var startupLoadStatus = ""
     @AppStorage("nativeStartupModelLoad") private var startupModelLoad = false
     @AppStorage("nativeAppearance") private var appearance = "system"
@@ -51,8 +56,6 @@ struct DiagnosticView: View {
     @State private var comparisonReport = ""
     @State private var comparisonStatus = ""
     @State private var report = "Not tested"
-    @State private var showConversations = false
-    @State private var showTasks = false
     @State private var pending = Set<ORTTest>()
     @State private var running: ORTTest?
     @State private var results: [ORTTest: ORTResult] = [:]
@@ -181,15 +184,12 @@ struct DiagnosticView: View {
                     Text(report).textSelection(.enabled)
                 }
             }
-            .navigationTitle("AxForge Native")
+            .navigationTitle("設定と診断")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("会話", systemImage: "bubble.left.and.bubble.right") { showConversations = true }
-                    Button("タスク", systemImage: "list.bullet.rectangle") { showTasks = true }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("閉じる") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showConversations) { NativeConversationLibraryView() }
-            .sheet(isPresented: $showTasks) { AgentTaskBrowser() }
         }
     }
 }

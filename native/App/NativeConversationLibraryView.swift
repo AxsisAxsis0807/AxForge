@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct NativeConversationLibraryView: View {
-    @Environment(\.dismiss) private var dismiss
+    let openSettings: () -> Void
     @State private var library: NativeConversationLibrary?
     @State private var folder: UUID?
     @State private var conversation: UUID?
@@ -23,6 +23,10 @@ struct NativeConversationLibraryView: View {
 
     @State private var taskDraft: TaskDraft?
     @State private var generation: Task<Void, Never>?
+
+    init(openSettings: @escaping () -> Void) {
+        self.openSettings = openSettings
+    }
 
     private var file: URL {
         URL.applicationSupportDirectory.appendingPathComponent("AxForgeConversations/library.json")
@@ -45,13 +49,18 @@ struct NativeConversationLibraryView: View {
             }
             .navigationTitle(selected?.title ?? library?.folders.first { $0.id == folder }?.name ?? "会話")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(selected == nil && folder == nil ? "閉じる" : "戻る") {
-                        if selected != nil { conversation = nil }
-                        else if let folder { self.folder = library?.folders.first { $0.id == folder }?.parent }
-                        else { dismiss() }
+                if selected != nil || folder != nil {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("会話一覧", systemImage: "sidebar.left") {
+                            if selected != nil { conversation = nil }
+                            else if let folder { self.folder = library?.folders.first { $0.id == folder }?.parent }
+                        }
+                        .disabled(generation != nil)
                     }
-                    .disabled(generation != nil)
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("タスク", systemImage: "list.bullet.rectangle") { showingTasks = true }
+                    Button("設定", systemImage: "gearshape", action: openSettings)
                 }
             }
             .safeAreaInset(edge: .top) {
@@ -192,7 +201,58 @@ struct NativeConversationLibraryView: View {
         }
     }
 
-    private func messageText(_ source: String) -> Text {
+    private enum MessageBlock {
+        case text(String), heading(String, Int), code(String)
+    }
+
+    private func messageBlocks(_ source: String) -> [MessageBlock] {
+        var blocks: [MessageBlock] = []
+        var lines: [String] = []
+        var code = false
+        func flush() {
+            guard !lines.isEmpty else { return }
+            let content = lines.joined(separator: "\n")
+            blocks.append(code ? .code(content) : .text(content))
+            lines.removeAll(keepingCapacity: true)
+        }
+        for line in source.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if (!code && trimmed.hasPrefix("```")) || (code && trimmed == "```") {
+                flush()
+                code.toggle()
+                continue
+            }
+            let level = line.prefix(while: { $0 == "#" }).count
+            if !code, (1...6).contains(level), line.dropFirst(level).first == " " {
+                flush()
+                blocks.append(.heading(String(line.dropFirst(level + 1)), level))
+            } else {
+                lines.append(line)
+            }
+        }
+        flush()
+        return blocks
+    }
+
+    private func messageText(_ source: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(messageBlocks(source).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .text(let text):
+                    inlineMarkdown(text)
+                case .heading(let text, let level):
+                    inlineMarkdown(text).font(level == 1 ? .title2 : .headline)
+                case .code(let code):
+                    ScrollView(.horizontal) {
+                        Text(verbatim: code).font(.body.monospaced()).padding(8)
+                    }
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+        }
+    }
+
+    private func inlineMarkdown(_ source: String) -> Text {
         guard let markdown = try? AttributedString(markdown: source,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return Text(source) }
         return Text(markdown)
