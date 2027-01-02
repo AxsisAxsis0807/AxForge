@@ -762,3 +762,4 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 研究メモ・移行計画の既存観測値は実測の範囲で使用した。型検査ワークフローの成果物には診断本文を含めない。手動再現の確認では、保護された補助ワークフローが登録された検証先で、アプリが出力するJSONを入力し、失敗時と結果不一致時に参考証跡から承認・必須合格へ進まないことを確認する。mainへの登録変更は今回の作業範囲外。
 - 一括実装 `3180c7f54f00c3314961fe1c111afbadec6b731d` のCore・IPAは記録時点で [53231400678](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231400678) `in_progress`、[53231400680](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231400680) `pending`。先行Core 53230429141 の隔離内保存失敗を修正済み。修正版の隔離実行、正式なGitHub補助Run、端末への取り込み、最終チェックのCore回帰を分けて確認する。
 - 次の再開地点は最新Coreの実行結果。続いて `.github/workflows/native-isolated-reproduction.yml` の承認済み検証先での動作確認、個別実行時障害の型付き実行契約、Phase I未照合要求の補完。今回の件数は10件中3件の実装不足を解消、検証まで解消0件、移行判定としての残件10件。
+- Core 53231400678 はSwiftコンパイルと隔離環境での起動まで進んだが、テスト中に `AgentStateError.missingEvidence` で停止した。出力から停止箇所を特定できなかったため、再現・承認・最終チェックの各境界にテスト診断を追加した。証跡条件を緩和せず先に失敗箇所を特定する。

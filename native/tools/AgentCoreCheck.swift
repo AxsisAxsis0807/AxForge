@@ -854,6 +854,7 @@ import Foundation
         let handoff = try await store.report(id).portableHandoff
         require(handoff.contains(id.uuidString) && handoff.contains("R1"))
         require(handoff.contains("src/a.swift:1") && !handoff.contains("example"))
+        FileHandle.standardError.write(Data("Core fixture: independent repair transition\n".utf8))
         try await checkIndependentRepair(checkpoint: plannedRepair, scope: scope, revision: staleRevision,
                                          path: change.path, directory: directory.appendingPathComponent("independent"))
         rejects { _ = try AgentRoleKnowledgeContext.mandatoryContext(from: nil, required: ["A"]) }
@@ -900,6 +901,10 @@ import Foundation
 
 private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitScope, revision: String,
                                     path: String, directory: URL) async throws {
+    func mark(_ checkpoint: String) {
+        FileHandle.standardError.write(Data(("Independent repair fixture: " + checkpoint + "\n").utf8))
+    }
+    mark("starting")
     let store = AgentTaskStore(directory: directory)
     let coordinator = AgentCoordinator(store: store)
     let newRevision = String(repeating: "c", count: 40)
@@ -930,6 +935,7 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
             return try JSONEncoder().encode(run)
         }
     }
+    mark("replay negative checks")
     let matchingActions = replayReader(attempt: context.runAttempt, message: "fixture error")
     do {
         try await coordinator.saveIndependentCandidate(taskID: id, writer: writer,
@@ -945,6 +951,7 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     } catch AgentActionsError.denied {
         print("AXFORGE_REPRODUCTION changed-compiler-diagnostic rejected-evidence")
     }
+    mark("branch race check")
     let racingRemote = AgentIndependentRemote(revision: revision, newRevision: newRevision, path: path,
                                               advancesOnRead: true)
     let racingWriter = AgentGitWriter(scope: scope, remote: racingRemote)
@@ -955,6 +962,7 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     let stillInvestigating = try await store.load(id)
     precondition(stillInvestigating.phase == .investigating && stillInvestigating.findings == checkpoint.findings)
     print("AXFORGE_REPRODUCTION stale-head-during-source-read preserved-investigation")
+    mark("matching evidence")
     try await coordinator.saveIndependentCandidate(taskID: id, writer: writer, actions: matchingActions)
     let investigation = try await store.load(id)
     guard let finding = investigation.findings.last, let work = investigation.activeWorkID else {
@@ -975,6 +983,7 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
         try await coordinator.approveRepair(taskID: id, finding: finding, approval: approval, writer: wrongWriter)
         fatalError("Accepted a stale finding")
     } catch AgentStateError.staleApproval {}
+    mark("explicit approval")
     try await coordinator.approveRepair(taskID: id, finding: finding, approval: approval, writer: writer)
     let target = AgentFindingTarget(repository: scope.repository, branch: scope.branch)
     let afterApproval = try await coordinator.inspectAutonomousTask(taskID: id, revision: revision, target: target)
@@ -985,6 +994,7 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
                                summary: "Focused repair", requirementIDs: ["A"], evidenceReferences: [], findings: [],
                                proposedActions: [.proposePatch], unresolved: [])
     }
+    mark("patch review")
     try await coordinator.stagePatchForReview(taskID: id, writer: writer, expectedHEAD: revision, changes: [repairedFile])
     let staged = try await store.load(id)
     guard let patch = staged.patchReview?.patch else { fatalError("Missing patch") }
@@ -1031,12 +1041,14 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     try await coordinator.advanceAfterAutonomousVerification(taskID: id, operationID: operation.id,
                                                              revision: newRevision, target: target, required: ["A"])
     try await coordinator.advanceAutonomousCheckpoint(taskID: id, step: .finishWork, revision: newRevision, target: target)
+    mark("final readiness")
     let audited = try await coordinator.inspectAutonomousTask(taskID: id, revision: newRevision, target: target)
     precondition(audited.step == .readyForFinalAudit)
     do {
         try await coordinator.complete(taskID: id, writer: writer)
         fatalError("Completed autonomous task with work-unit evidence alone")
     } catch AgentStateError.missingEvidence {}
+    mark("final checks")
     try await coordinator.verifyActions(taskID: id, actions: repairedCI, runID: 72, workflow: 80,
         revision: newRevision, requirements: ["A": .init(job: "build", step: "Check")], finalAudit: true)
     try await coordinator.complete(taskID: id, writer: writer)
