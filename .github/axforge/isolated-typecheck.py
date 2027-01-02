@@ -7,20 +7,23 @@ import resource
 import signal
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 SOURCE = re.compile(r"native/App/[A-Za-z][A-Za-z0-9_]*\.swift")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 REQUIRED = {"revision", "paths", "path", "line", "signature"}
 RUNTIME = {"revision", "paths", "harness", "exit_code", "output_sha256"}
+BOUND_RUNTIME = RUNTIME | {"binding"}
+BINDING_IDS = {"requestID", "taskID", "investigationID", "findingID"}
 HARNESS = re.compile(r"[A-Za-z][A-Za-z0-9_]*[.]swift")
 
 
-def checked_request(raw, revision, source):
+def checked_request(raw, revision, source, repository=None):
     if not 0 < len(raw.encode("utf-8")) <= 8192:
         raise ValueError("Invalid reproduction request size")
     request = json.loads(raw)
-    if not isinstance(request, dict) or set(request) not in (REQUIRED, RUNTIME) or request["revision"] != revision:
+    if not isinstance(request, dict) or set(request) not in (REQUIRED, RUNTIME, BOUND_RUNTIME) or request["revision"] != revision:
         raise ValueError("Invalid reproduction request or checkout SHA")
     paths = request["paths"]
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 32
@@ -32,6 +35,22 @@ def checked_request(raw, revision, source):
                 or type(request["exit_code"]) is not int or not 0 <= request["exit_code"] <= 125
                 or not isinstance(request["output_sha256"], str) or not DIGEST.fullmatch(request["output_sha256"])):
             raise ValueError("Invalid runtime expectation")
+        if "binding" in request:
+            binding = request["binding"]
+            if (not isinstance(binding, dict)
+                    or set(binding) != BINDING_IDS | {"repository", "failureRunID", "failureRunAttempt"}
+                    or not isinstance(repository, str) or not repository
+                    or not isinstance(binding["repository"], str)
+                    or binding["repository"].casefold() != repository.casefold()
+                    or any(type(binding[key]) is not int or binding[key] <= 0
+                           for key in ("failureRunID", "failureRunAttempt"))
+                    or any(not isinstance(binding[key], str)
+                           or str(uuid.UUID(binding[key])) != binding[key].lower() for key in BINDING_IDS)):
+                raise ValueError("Invalid runtime request binding")
+            if (request["paths"] != ["native/App/AgentPermission.swift"]
+                    or request["harness"] != "readOnlyBoundary.swift" or request["exit_code"] != 0
+                    or request["output_sha256"] != "646489215d70991724002ea91e0bcf283d40a99ad952d8d6d112d0930acd862e"):
+                raise ValueError("Unregistered runtime case")
     elif (request["path"] not in paths or type(request["line"]) is not int
           or not 1 <= request["line"] <= 1_000_000 or not isinstance(request["signature"], str)
           or not DIGEST.fullmatch(request["signature"])):
@@ -62,7 +81,8 @@ def main():
     output = Path(sys.argv[2])
     source = scratch / "source"
     revision = os.environ["GITHUB_SHA"]
-    request = checked_request(os.environ["AXFORGE_REPRODUCTION_REQUEST"], revision, source)
+    request = checked_request(os.environ["AXFORGE_REPRODUCTION_REQUEST"], revision, source,
+                              os.environ["GITHUB_REPOSITORY"])
     swift = subprocess.check_output(["/usr/bin/xcrun", "--find", "swiftc"], text=True).strip()
     env = {"HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp") + "/", "PATH": "/usr/bin:/bin"}
     commands = ["/usr/bin/sandbox-exec", "-D", f"SCRATCH={scratch}"]

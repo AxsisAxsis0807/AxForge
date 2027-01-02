@@ -167,7 +167,8 @@ import Foundation
         require(resumed.phase == .implementing && resumed.history.count == 1)
         let scope = AgentGitScope(repository: "owner/repository", branch: "native/phase1",
                                   allowedDirectories: ["native"])
-        let change = AgentGitFileChange(path: "native/App.swift", before: nil, after: Data("new".utf8))
+        let change = AgentGitFileChange(path: AgentRuntimeReproductionRequest.boundaryPath,
+                                        before: nil, after: Data("new".utf8))
         let operation = try AgentGitOperation(taskID: concurrentID, scope: scope, defaultBranch: "main",
                                               expectedHEAD: revision, observedHEAD: revision,
                                               phase: .implementing, changes: [change])
@@ -622,7 +623,7 @@ import Foundation
                 target: originalAuthorization.target, directories: ["native"], filePaths: [], requirements: ["A"]))
         }
         let runSettings = AgentExecutionSettings(workflow: 80, job: "build", step: "Check",
-                                                 contextLimit: 1024, maximumNewTokens: 256)
+                                                 contextLimit: 1024, maximumNewTokens: 256, reproductionWorkflow: 81)
         try newPlanTask.configureExecution(runSettings)
         rejects { try newPlanTask.configureExecution(.init(workflow: 0, job: "", step: "",
                                                            contextLimit: 0, maximumNewTokens: 10)) }
@@ -795,7 +796,7 @@ import Foundation
                                                                      workflow: 80, actions: failedCI)
         let failureChecks = await failedCI.failedChecks(in: failedObservation, requirements: ["A": .init(job: "build", step: "Check")])
         require(failureChecks.count == 1)
-        let observedDiagnostic = AgentFailureDiagnostic.extract("native/App.swift:1:1: error: fixture error",
+        let observedDiagnostic = AgentFailureDiagnostic.extract("\(change.path):1:1: error: fixture error",
                                                                 allowedPaths: [change.path])
         try await afterRestart.replanAfterAutonomousFailure(taskID: planTaskID, operationID: pendingWrite.id,
                                                             observationID: failedObservation.id, revision: staleRevision,
@@ -806,9 +807,9 @@ import Foundation
         require(plannedRepair.patchReview == nil && plannedRepair.attempts[.repair] == 1)
         let repairStep = try plannedRepair.nextAutonomousStep(revision: staleRevision, target: autonomousTarget)
         require(repairStep == .diagnose)
-        let diagnosticsA = AgentFailureDiagnostic.extract("2027-01-01T00:00:00Z /home/build/native/App.swift:9:2: error: missing input",
+        let diagnosticsA = AgentFailureDiagnostic.extract("2027-01-01T00:00:00Z /home/build/\(change.path):9:2: error: missing input",
                                                          allowedPaths: [change.path])
-        let diagnosticsB = AgentFailureDiagnostic.extract("/another/build/native/App.swift:9:2: error: invalid output",
+        let diagnosticsB = AgentFailureDiagnostic.extract("/another/build/\(change.path):9:2: error: invalid output",
                                                          allowedPaths: [change.path])
         require(diagnosticsA.first?.path == change.path && diagnosticsA.first?.line == 9)
         require(diagnosticsA.first?.signature != diagnosticsB.first?.signature)
@@ -1020,6 +1021,37 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     }
     precondition(investigation.phase == .repairApproval && finding.excerpt == "new")
     precondition(finding.details?.diagnosticSHA256 == context.diagnostics?.first?.signature)
+    let target = AgentFindingTarget(repository: scope.repository, branch: scope.branch)
+    let request = try await store.update(id) { try $0.prepareRuntimeReproduction(findingID: finding.id) }
+    let sameRequest = try await AgentTaskStore(directory: directory).update(id) {
+        try $0.prepareRuntimeReproduction(findingID: finding.id)
+    }
+    precondition(request == sameRequest && request.binding?.taskID == id && request.binding?.findingID == finding.id)
+    precondition(request.binding?.failureRunID == context.runID && request.binding?.failureRunAttempt == context.runAttempt)
+    let runtime = AgentIsolatedEvidence(schema: 1, kind: "isolated-swift-runtime", repository: scope.repository,
+        revision: revision, run_id: 92, run_attempt: 1, result: "reproduced", remote: "none",
+        scenario: "swift-runtime-observation", runtimeRequest: request, observedExit: 0,
+        observedSHA256: request.output_sha256)
+    var negative = try await store.load(id)
+    AgentCoreCheck.rejects { _ = try negative.prepareRuntimeReproduction(findingID: UUID()) }
+    AgentCoreCheck.rejects { try negative.recordIsolatedEvidence(runtime, target: target, workflow: 80) }
+    var unbound = runtime
+    unbound.runtimeRequest?.binding = nil
+    AgentCoreCheck.rejects { try negative.recordIsolatedEvidence(unbound, target: target, workflow: 81) }
+    let unmatched = AgentIsolatedEvidence(schema: 1, kind: runtime.kind, repository: scope.repository,
+        revision: revision, run_id: 92, run_attempt: 1, result: "not-reproduced", remote: "none",
+        scenario: runtime.scenario, runtimeRequest: request, observedExit: 1,
+        observedSHA256: request.output_sha256)
+    precondition(unmatched.valid)
+    AgentCoreCheck.rejects { try negative.recordIsolatedEvidence(unmatched, target: target, workflow: 81) }
+    var different = runtime
+    different.runtimeRequest = AgentRuntimeReproductionRequest(revision: revision, paths: request.paths,
+        harness: "unregistered.swift", exit_code: 0, output_sha256: request.output_sha256, binding: request.binding)
+    AgentCoreCheck.rejects { try negative.recordIsolatedEvidence(different, target: target, workflow: 81) }
+    try await store.update(id) { try $0.recordIsolatedEvidence(runtime, target: target, workflow: 81) }
+    let withRuntime = try await store.load(id)
+    precondition(withRuntime.isolatedEvidence == [runtime] && withRuntime.evidence == investigation.evidence &&
+                 withRuntime.phase == investigation.phase && withRuntime.findings == investigation.findings)
     let repairedFile = AgentGitFileChange(path: path, before: Data("new".utf8), after: Data("repaired".utf8))
     do {
         try await coordinator.write(taskID: id, writer: writer, expectedHEAD: revision, changes: [repairedFile],
@@ -1035,7 +1067,6 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     } catch AgentStateError.staleApproval {}
     mark("explicit approval")
     try await coordinator.approveRepair(taskID: id, finding: finding, approval: approval, writer: writer)
-    let target = AgentFindingTarget(repository: scope.repository, branch: scope.branch)
     let afterApproval = try await coordinator.inspectAutonomousTask(taskID: id, revision: revision, target: target)
     precondition(afterApproval.step == .runRole(.coder) && afterApproval.independent)
     _ = try await coordinator.executeRole(taskID: id, workID: work, role: .coder, revision: revision,

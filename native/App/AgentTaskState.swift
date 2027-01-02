@@ -50,6 +50,9 @@ struct AgentTaskState: Codable {
     private(set) var specificationApproval: AgentSpecificationApproval?
     private(set) var independentInvestigation: Bool?
     private(set) var independentRoleStart: Int?
+    private var independentInvestigationID: UUID?
+    private var independentFindingStart: Int?
+    private var runtimeReproductionRequests: [AgentRuntimeReproductionRequest]?
     private(set) var patchReview: AgentPatchReview?
     private(set) var activeWorkID: UUID?
     private(set) var verifiedWork: [UUID: AgentWorkVerification]?
@@ -759,6 +762,9 @@ struct AgentTaskState: Codable {
         guard !hasPendingAttempt else { throw AgentStateError.pendingAttempt }
         independentInvestigation = true
         independentRoleStart = roleAttempts?.count ?? 0
+        independentInvestigationID = UUID()
+        independentFindingStart = findings.count
+        runtimeReproductionRequests = nil
         patchReview = nil
         specificationApproval = nil
         approvedRepair = nil
@@ -783,6 +789,44 @@ struct AgentTaskState: Codable {
         return request
     }
 
+    private func runtimeReproductionContext(findingID: UUID) throws -> AgentRepairContext {
+        guard independentInvestigation == true, !hasPendingAttempt,
+              phase == .investigating || phase == .repairApproval,
+              let authorization = autonomy,
+              let workflow = executionSettings?.reproductionWorkflow, workflow > 0,
+              let first = independentFindingStart, (0...findings.count).contains(first),
+              let finding = findings.dropFirst(first).first(where: { $0.id == findingID }),
+              finding.path == AgentRuntimeReproductionRequest.boundaryPath,
+              authorization.allows(finding.path), finding.details?.target == authorization.target,
+              let context = repairContext, context.workID == activeWorkID,
+              context.revision == finding.revision,
+              Set(finding.evidence).isSubset(of: context.evidenceReferences) else {
+            throw AgentStateError.missingEvidence
+        }
+        return context
+    }
+
+    mutating func prepareRuntimeReproduction(findingID: UUID) throws -> AgentRuntimeReproductionRequest {
+        let context = try runtimeReproductionContext(findingID: findingID)
+        guard let investigationID = independentInvestigationID, let authorization = autonomy else {
+            throw AgentStateError.missingEvidence
+        }
+        var requests = runtimeReproductionRequests ?? []
+        if let existing = requests.first(where: { $0.binding?.findingID == findingID }) { return existing }
+        guard requests.count < 32 else { throw AgentStateError.exhausted }
+        let request = AgentRuntimeReproductionRequest(revision: context.revision,
+            paths: [AgentRuntimeReproductionRequest.boundaryPath],
+            harness: AgentRuntimeReproductionRequest.boundaryHarness, exit_code: 0,
+            output_sha256: AgentRuntimeReproductionRequest.boundaryOutput,
+            binding: .init(requestID: UUID(), taskID: id, investigationID: investigationID,
+                findingID: findingID, repository: authorization.target.repository,
+                failureRunID: context.runID, failureRunAttempt: context.runAttempt))
+        guard request.valid else { throw AgentStateError.missingEvidence }
+        requests.append(request)
+        runtimeReproductionRequests = requests
+        return request
+    }
+
     mutating func recordIsolatedEvidence(_ item: AgentIsolatedEvidence, target: AgentFindingTarget,
                                          workflow: Int) throws {
         guard let settings = executionSettings, autonomy?.target == target,
@@ -795,12 +839,15 @@ struct AgentTaskState: Codable {
             guard try compilerReproductionRequest() == request else { throw AgentStateError.missingEvidence }
         }
         if let runtime = item.runtimeRequest {
-            guard independentInvestigation == true, phase == .investigating,
-                  let authorization = autonomy, let repairContext,
-                  repairContext.workID == activeWorkID, repairContext.revision == runtime.revision,
-                  runtime.paths.allSatisfy({ authorization.allows($0) }) else {
+            guard item.result == "reproduced", let binding = runtime.binding,
+                  binding.taskID == id, binding.investigationID == independentInvestigationID,
+                  binding.repository == target.repository,
+                  runtimeReproductionRequests?.contains(runtime) == true else {
                 throw AgentStateError.missingEvidence
             }
+            let context = try runtimeReproductionContext(findingID: binding.findingID)
+            guard context.revision == runtime.revision, context.runID == binding.failureRunID,
+                  context.runAttempt == binding.failureRunAttempt else { throw AgentStateError.missingEvidence }
         }
         var records = isolatedEvidence ?? []
         guard !records.contains(item) else { return }

@@ -21,11 +21,26 @@ struct AgentCompilerReproductionRequest: Codable, Equatable, Sendable {
 }
 
 struct AgentRuntimeReproductionRequest: Codable, Equatable, Sendable {
+    struct Binding: Codable, Equatable, Sendable {
+        let requestID: UUID
+        let taskID: UUID
+        let investigationID: UUID
+        let findingID: UUID
+        let repository: String
+        let failureRunID: Int
+        let failureRunAttempt: Int
+    }
+
+    static let boundaryHarness = "readOnlyBoundary.swift"
+    static let boundaryPath = "native/App/AgentPermission.swift"
+    static let boundaryOutput = "646489215d70991724002ea91e0bcf283d40a99ad952d8d6d112d0930acd862e"
+
     let revision: String
     let paths: [String]
     let harness: String
     let exit_code: Int
     let output_sha256: String
+    var binding: Binding? = nil
 
     var valid: Bool {
         (1...32).contains(paths.count) && Set(paths).count == paths.count &&
@@ -35,7 +50,10 @@ struct AgentRuntimeReproductionRequest: Codable, Equatable, Sendable {
         harness.range(of: "^[A-Za-z][A-Za-z0-9_]*[.]swift$", options: .regularExpression) != nil &&
         paths.allSatisfy {
             $0.range(of: "^native/App/[A-Za-z][A-Za-z0-9_]*[.]swift$", options: .regularExpression) != nil
-        }
+        } && (binding.map {
+            $0.failureRunID > 0 && $0.failureRunAttempt > 0 &&
+            $0.repository.range(of: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", options: .regularExpression) != nil
+        } ?? true)
     }
 }
 
@@ -84,6 +102,7 @@ struct AgentIsolatedEvidence: Codable, Equatable, Sendable {
         if kind == "isolated-swift-runtime" {
             guard scenario == "swift-runtime-observation", remote == "none", request == nil, additionalCases == nil,
                   let runtimeRequest, runtimeRequest.valid, runtimeRequest.revision == revision,
+                  runtimeRequest.binding.map({ $0.repository.caseInsensitiveCompare(repository) == .orderedSame }) ?? true,
                   let observedExit, (0...125).contains(observedExit),
                   let observedSHA256, observedSHA256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
                 return false

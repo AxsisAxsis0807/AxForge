@@ -77,6 +77,7 @@ private struct AgentTaskReportView: View {
     @State private var confirmIndependent = false
     @State private var importingIsolatedEvidence = false
     @State private var reproductionRequest: String?
+    @State private var runtimeReproductionPreview: String?
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -212,12 +213,21 @@ private struct AgentTaskReportView: View {
                     Button("失敗証跡から原因候補を取得") { independentAction(nil) }
                         .disabled(acting || runningAutonomy)
                     if report.executionSettings?.reproductionWorkflow != nil {
-                        Button("隔離再現の入力を作成") { prepareReproduction() }
+                        Button("コンパイラ再現の入力を作成") { prepareReproduction() }
                             .disabled(acting || runningAutonomy)
                         if let reproductionRequest {
                             ShareLink("手動ワークフロー用JSONを共有", item: reproductionRequest)
                         }
                     }
+                }
+            }
+            if let runtimeReproductionPreview, report.independentInvestigation == true,
+               report.phase == .investigating || report.phase == .repairApproval {
+                Section("実行時再現依頼") {
+                    Text(runtimeReproductionPreview)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                    ShareLink("手動ワークフロー用JSONを共有", item: runtimeReproductionPreview)
                 }
             }
             if !report.findings.isEmpty {
@@ -228,6 +238,20 @@ private struct AgentTaskReportView: View {
                             if let details = finding.details {
                                 Text(details.explanation).textSelection(.enabled)
                                 Text(details.unresolved.joined(separator: "\n")).foregroundStyle(.secondary)
+                            }
+                            if report.independentInvestigation == true,
+                               report.phase == .investigating || report.phase == .repairApproval,
+                               report.executionSettings?.reproductionWorkflow != nil,
+                               finding.path == AgentRuntimeReproductionRequest.boundaryPath {
+                                Button("読み取り専用境界の実行時再現を準備") {
+                                    prepareRuntimeReproduction(finding.id)
+                                }
+                                .disabled(acting || runningAutonomy)
+                            }
+                            ForEach((report.isolatedEvidence ?? []).filter {
+                                $0.runtimeRequest?.binding?.findingID == finding.id
+                            }, id: \.recordKey) { item in
+                                LabeledContent("参考証跡 Run \(item.run_id) / \(item.run_attempt)", value: item.result)
                             }
                             if report.independentInvestigation == true && report.phase == .repairApproval &&
                                 finding.confidence != .uncertain {
@@ -361,6 +385,22 @@ private struct AgentTaskReportView: View {
                 report = try await AgentTaskStore.application.report(report.taskID)
             } catch {
                 actionError = "隔離CIの証跡を照合できませんでした。"
+            }
+        }
+    }
+
+    @MainActor private func prepareRuntimeReproduction(_ findingID: UUID) {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        runtimeReproductionPreview = nil
+        Task { @MainActor in
+            defer { acting = false }
+            do {
+                runtimeReproductionPreview = try await AgentApplicationAutonomy.shared
+                    .exportRuntimeReproduction(taskID: report.taskID, findingID: findingID)
+            } catch {
+                actionError = "現在の調査・原因候補・承認範囲を照合できませんでした。"
             }
         }
     }

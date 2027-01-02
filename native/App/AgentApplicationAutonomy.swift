@@ -64,6 +64,18 @@ actor AgentApplicationAutonomy {
         return String(decoding: try encoder.encode(request), as: UTF8.self)
     }
 
+    func exportRuntimeReproduction(taskID: UUID, findingID: UUID) async throws -> String {
+        guard runningTask == nil else { throw AgentCoordinatorError.busy }
+        runningTask = taskID
+        defer { runningTask = nil }
+        let request = try await AgentTaskStore.application.update(taskID) {
+            try $0.prepareRuntimeReproduction(findingID: findingID)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(request), as: UTF8.self)
+    }
+
     func importIsolatedEvidence(taskID: UUID, data: Data) async throws {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID
@@ -78,6 +90,9 @@ actor AgentApplicationAutonomy {
                                   allowedFiles: authorization.filePaths.sorted())
         guard (1...8192).contains(data.count) else { throw AgentActionsError.denied }
         let candidate = try JSONDecoder().decode(AgentIsolatedEvidence.self, from: data)
+        if let runtime = candidate.runtimeRequest, runtime.binding?.taskID != taskID {
+            throw AgentStateError.missingEvidence
+        }
         guard let workflow = candidate.usesAuxiliaryWorkflow ? settings.reproductionWorkflow : settings.workflow else {
             throw AgentStateError.missingEvidence
         }
