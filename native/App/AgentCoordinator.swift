@@ -566,11 +566,14 @@ actor AgentCoordinator {
               revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw AgentCoordinatorError.denied
         }
+        let lease = try await store.acquireRoleLease(taskID)
+        defer { withExtendedLifetime(lease) {} }
         let kind: AgentAttempt = finalAudit ? .finalAudit : .audit
-        let count = try await store.update(taskID) { state in
-            guard Set(requirements.keys).isSubset(of: state.requirements.union(state.instruction?.requirements.map(\.id) ?? [])) else { throw AgentCoordinatorError.denied }
-            try state.beginAttempt(kind)
-            return state.attempts[kind, default: 0]
+        try await store.update(taskID) { state in
+            guard Set(requirements.keys).isSubset(of: state.requirements.union(state.instruction?.requirements.map(\.id) ?? [])) else {
+                throw AgentCoordinatorError.denied
+            }
+            try state.reserveReadOnlyActionsAudit(kind: kind, revision: revision)
         }
         let evidence: [String: String]
         do {
@@ -579,21 +582,11 @@ actor AgentCoordinator {
             try Task.checkCancellation()
             guard !interruptionRequested else { throw CancellationError() }
         } catch {
-            try await store.update(taskID) { state in
-                try state.recordOutcome(AgentHistoryEntry(kind: kind, attempt: count, revision: revision,
-                                                           summary: "Actions verification failed", outcome: "failed",
-                                                           evidence: ["No successful check evidence accepted"]))
-            }
+            _ = try await store.update(taskID) { try $0.finishReadOnlyActionsAudit(evidence: nil) }
             throw error
         }
-        try await store.update(taskID) { state in
-            try state.recordOutcome(AgentHistoryEntry(kind: kind, attempt: count, revision: revision,
-                                                       summary: "Verified GitHub Actions checks", outcome: "passed",
-                                                       evidence: evidence.values.sorted()))
-            for (requirement, reference) in evidence {
-                try state.recordEvidence(requirement: requirement, reference: reference, currentRevision: revision)
-            }
-        }
+        let accepted = try await store.update(taskID) { try $0.finishReadOnlyActionsAudit(evidence: evidence) }
+        guard accepted else { throw CancellationError() }
     }
 
     func execute(taskID: UUID, role: AgentRole, operation: AgentOperation,

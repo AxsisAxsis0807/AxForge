@@ -18,6 +18,12 @@ struct AgentRepairIdentity: Codable, Sendable {
     let change: String
 }
 
+struct AgentActionsAuditReservation: Codable, Sendable {
+    let kind: AgentAttempt
+    let attempt: Int
+    let revision: String
+}
+
 struct AgentTaskState: Codable {
     let id: UUID
     let requirements: Set<String>
@@ -32,6 +38,7 @@ struct AgentTaskState: Codable {
     private var repairs: [AgentRepairIdentity]?
     private(set) var gitOperations: [AgentGitOperation]?
     private(set) var isolatedEvidence: [AgentIsolatedEvidence]?
+    private(set) var readOnlyActionsAudit: AgentActionsAuditReservation?
     private(set) var actionsObservations: [AgentActionsObservation]?
     private(set) var instruction: AgentInstruction?
     private(set) var workPlan: AgentWorkPlan?
@@ -682,6 +689,32 @@ struct AgentTaskState: Codable {
             evidenceRevision = currentRevision
         }
         evidence[requirement] = reference
+    }
+
+    mutating func reserveReadOnlyActionsAudit(kind: AgentAttempt, revision: String) throws {
+        guard kind == .audit || kind == .finalAudit, readOnlyActionsAudit == nil else {
+            throw AgentStateError.invalidTransition
+        }
+        try beginAttempt(kind)
+        readOnlyActionsAudit = .init(kind: kind, attempt: attempts[kind, default: 0], revision: revision)
+    }
+
+    @discardableResult
+    mutating func finishReadOnlyActionsAudit(evidence result: [String: String]?) throws -> Bool {
+        guard let reservation = readOnlyActionsAudit else { return false }
+        let accepted = result?.isEmpty == false &&
+            (phase == .reviewing || (phase == .verifying && reservation.kind == .audit))
+        let references = accepted ? Array(result?.values.sorted() ?? []) : ["No successful check evidence accepted"]
+        try recordOutcome(.init(kind: reservation.kind, attempt: reservation.attempt, revision: reservation.revision,
+                               summary: accepted ? "Verified GitHub Actions checks" : "Read-only Actions verification interrupted or failed",
+                               outcome: accepted ? "passed" : "failed", evidence: references))
+        if accepted, let result {
+            for (requirement, reference) in result {
+                try recordEvidence(requirement: requirement, reference: reference, currentRevision: reservation.revision)
+            }
+        }
+        readOnlyActionsAudit = nil
+        return accepted
     }
 
     mutating func beginAttempt(_ kind: AgentAttempt, repair: AgentRepairIdentity? = nil) throws {

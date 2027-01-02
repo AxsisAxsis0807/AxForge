@@ -516,6 +516,33 @@ import Foundation
         require(recovered.phase == .implementing && recovered.activeWorkID == firstID)
         let didRecoverAgain = try await otherStore.recoverRoleAttempt(recoveryID)
         require(!didRecoverAgain)
+        var interruptedAudit = try AgentTaskState(requirements: ["A"], limits: limits)
+        try interruptedAudit.transition(to: .planning)
+        try interruptedAudit.transition(to: .implementing)
+        try interruptedAudit.transition(to: .verifying)
+        try interruptedAudit.transition(to: .reviewing)
+        try interruptedAudit.reserveReadOnlyActionsAudit(kind: .finalAudit, revision: revision)
+        let interruptedID = interruptedAudit.id
+        try await store.create(interruptedAudit)
+        do {
+            let lease = try await store.acquireRoleLease(interruptedID)
+            defer { withExtendedLifetime(lease) {} }
+            do {
+                _ = try await otherStore.recoverReadOnlyActionsAudit(interruptedID)
+                fatalError("Recovery interrupted live Actions verification")
+            } catch AgentCoordinatorError.busy {}
+        }
+        let recoveredAudit = try await otherStore.recoverReadOnlyActionsAudit(interruptedID)
+        require(recoveredAudit)
+        let auditCheckpoint = try await otherStore.load(interruptedID)
+        require(auditCheckpoint.phase == .paused && auditCheckpoint.readOnlyActionsAudit == nil)
+        require(auditCheckpoint.attempts[.finalAudit] == 1 && auditCheckpoint.history.last?.outcome == "failed")
+        require(auditCheckpoint.evidence.isEmpty)
+        let duplicateAuditRecovery = try await otherStore.recoverReadOnlyActionsAudit(interruptedID)
+        require(!duplicateAuditRecovery)
+        try await coordinator.control(taskID: interruptedID, .resume)
+        let resumedAudit = try await store.load(interruptedID)
+        require(resumedAudit.phase == .reviewing && resumedAudit.attempts[.finalAudit] == 1)
         let nextCoder = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
         require(nextCoder?.role == .coder)
         _ = try await coordinator.executeRole(taskID: recoveryID, workID: firstID, role: .coder,

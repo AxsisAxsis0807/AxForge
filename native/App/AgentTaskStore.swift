@@ -31,6 +31,7 @@ struct AgentStopReport: Codable {
     let taskID: UUID
     let source: AgentInstruction.Source?
     let isolatedEvidence: [AgentIsolatedEvidence]?
+    let readOnlyActionsAudit: AgentActionsAuditReservation?
     let phase: AgentPhase
     let reason: String?
     let verifiedEvidence: [String: String]
@@ -56,6 +57,7 @@ struct AgentStopReport: Codable {
         taskID = state.id
         source = state.instruction?.source
         isolatedEvidence = state.isolatedEvidence
+        readOnlyActionsAudit = state.readOnlyActionsAudit
         phase = state.phase
         reason = state.stopReason
         verifiedEvidence = state.evidence
@@ -197,6 +199,21 @@ actor AgentTaskStore {
         }
     }
 
+    @discardableResult
+    func recoverReadOnlyActionsAudit(_ id: UUID) throws -> Bool {
+        let lease = try acquireRoleLease(id)
+        defer { withExtendedLifetime(lease) {} }
+        guard try load(id).readOnlyActionsAudit != nil else { return false }
+        return try update(id) { state in
+            guard state.readOnlyActionsAudit != nil else { return false }
+            try state.finishReadOnlyActionsAudit(evidence: nil)
+            if state.phase == .verifying || state.phase == .reviewing {
+                try state.pause()
+            }
+            return true
+        }
+    }
+
     private func withLock<T>(_ id: UUID, _ body: () throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // The lock inode is separate from the checkpoint replaced by atomic writes.
@@ -237,6 +254,15 @@ actor AgentTaskStore {
                 _ = try recoverRoleAttempt(report.taskID)
             } catch AgentCoordinatorError.busy {
                 // Another coordinator or process still owns the invocation.
+            } catch {
+                failures += 1
+            }
+        }
+        for report in try reports().reports where report.readOnlyActionsAudit != nil {
+            do {
+                try recoverReadOnlyActionsAudit(report.taskID)
+            } catch AgentCoordinatorError.busy {
+                // An active reader still owns the task.
             } catch {
                 failures += 1
             }
