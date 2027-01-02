@@ -25,6 +25,40 @@ enum AgentGitWriteError: Error {
     case targetMismatch, baseMismatch, unresolved
 }
 
+struct AgentPullRequestIntent: Codable, Equatable, Sendable {
+    let id: UUID
+    let taskID: UUID
+    let target: AgentFindingTarget
+    let base: String
+    let revision: String
+    var number: Int?
+
+    var marker: String { "AxForge pull request \(id.uuidString)" }
+    var title: String { "AxForge task \(taskID.uuidString)" }
+    var body: String { "\(marker)\nVerified revision: \(revision)" }
+}
+
+struct AgentRemotePullRequest: Decodable, Sendable {
+    struct Ref: Decodable, Sendable {
+        struct Repository: Decodable, Sendable { let full_name: String }
+        let ref: String
+        let sha: String
+        let repo: Repository?
+    }
+
+    let number: Int
+    let body: String?
+    let head: Ref
+    let base: Ref
+
+    func matches(_ intent: AgentPullRequestIntent) -> Bool {
+        number > 0 && body?.split(separator: "\n").first == Substring(intent.marker) &&
+        head.repo?.full_name.caseInsensitiveCompare(intent.target.repository) == .orderedSame &&
+        base.repo?.full_name.caseInsensitiveCompare(intent.target.repository) == .orderedSame &&
+        head.ref == intent.target.branch && head.sha == intent.revision && base.ref == intent.base
+    }
+}
+
 struct AgentCoderSourceFile: Codable, Sendable {
     let path: String
     let beforeSHA256: String?
@@ -158,6 +192,45 @@ actor AgentGitHubWriteRemote: AgentGitWritingRemote {
 
     private var repositoryVariables: [String: Any] {
         ["owner": owner, "name": name, "ref": "refs/heads/" + scope.branch]
+    }
+
+    func validatePullRequestTarget(_ intent: AgentPullRequestIntent) async throws {
+        let current = try await target()
+        guard intent.target.repository == scope.repository, intent.target.branch == scope.branch,
+              current.repository == scope.repository, current.canWrite, current.head == intent.revision,
+              current.defaultBranch == intent.base, intent.base != scope.branch else {
+            throw AgentGitWriteError.targetMismatch
+        }
+    }
+
+    func pullRequests(_ intent: AgentPullRequestIntent, state: String) async throws -> [AgentRemotePullRequest] {
+        guard intent.target.repository == scope.repository, intent.target.branch == scope.branch else {
+            throw AgentGitWriteError.targetMismatch
+        }
+        let data = try await reader.get(["pulls"], query: [
+            .init(name: "state", value: state),
+            .init(name: "head", value: owner + ":" + scope.branch),
+            .init(name: "base", value: intent.base),
+            .init(name: "per_page", value: "100")
+        ])
+        let matches = try JSONDecoder().decode([AgentRemotePullRequest].self, from: data)
+        guard matches.count < 100 else { throw AgentGitWriteError.unresolved }
+        return matches
+    }
+
+    func sendPullRequest(_ intent: AgentPullRequestIntent) async throws -> Int {
+        guard try await pullRequests(intent, state: "open").isEmpty else { throw AgentGitWriteError.unresolved }
+        try await validatePullRequestTarget(intent)
+        try Task.checkCancellation()
+        let created = try await reader.createPullRequest(intent)
+        guard created.matches(intent) else { throw AgentGitWriteError.unresolved }
+        return created.number
+    }
+
+    func reconcilePullRequest(_ intent: AgentPullRequestIntent) async throws -> Int {
+        let matches = try await pullRequests(intent, state: "all").filter { $0.matches(intent) }
+        guard matches.count == 1, let existing = matches.first else { throw AgentGitWriteError.unresolved }
+        return existing.number
     }
 
     private struct TargetResult: Decodable {

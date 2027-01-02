@@ -1204,6 +1204,8 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     mark("final readiness")
     let audited = try await coordinator.inspectAutonomousTask(taskID: id, revision: newRevision, target: target)
     precondition(audited.step == .readyForFinalAudit)
+    let notCompleted = try await store.load(id)
+    AgentCoreCheck.rejects { _ = try notCompleted.verifiedPullRequestRevision(target: target) }
     do {
         try await coordinator.complete(taskID: id, writer: writer)
         fatalError("Completed autonomous task with work-unit evidence alone")
@@ -1214,8 +1216,87 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     try await coordinator.complete(taskID: id, writer: writer)
     let completed = try await store.load(id)
     precondition(completed.phase == .completed)
+    try await checkPullRequestRecovery(store: store, directory: directory, taskID: id, target: target,
+                                       scope: scope, revision: newRevision)
+}
 
+private func checkPullRequestRecovery(store: AgentTaskStore, directory: URL, taskID: UUID,
+                                      target: AgentFindingTarget, scope: AgentGitScope, revision: String) async throws {
+    let fixture = AgentPullRequestFixture(target: target, revision: revision)
+    let remote = try AgentGitHubWriteRemote(scope: scope, token: "test-only") { request in
+        try await fixture.request(request)
+    }
+    let coordinator = AgentCoordinator(store: store)
+    let preview = try await coordinator.preparePullRequest(taskID: taskID, target: target, remote: remote)
+    precondition(preview.base == "main" && preview.revision == revision)
+    await fixture.moveHead(String(repeating: "d", count: 40))
+    do {
+        try await coordinator.submitPullRequest(preview, remote: remote)
+        fatalError("Accepted PR approval after HEAD advanced")
+    } catch AgentGitWriteError.targetMismatch {}
+    let moved = try await store.load(taskID)
+    let sendsAfterMovement = await fixture.sends
+    precondition(moved.pullRequest == nil && sendsAfterMovement == 0)
+    await fixture.moveHead(revision)
+    do {
+        try await coordinator.submitPullRequest(preview, remote: remote)
+        fatalError("Lost response was treated as confirmed")
+    } catch let error as URLError where error.code == .networkConnectionLost {}
+    let reopenedStore = AgentTaskStore(directory: directory)
+    let reopened = AgentCoordinator(store: reopenedStore)
+    let pending = try await reopenedStore.load(taskID)
+    precondition(pending.pullRequest == preview)
+    do {
+        try await reopened.submitPullRequest(preview, remote: remote)
+        fatalError("Resent an unresolved PR creation")
+    } catch AgentStateError.staleApproval {}
+    await fixture.showCreatedPullRequest()
+    try await reopened.reconcilePullRequest(taskID: taskID, remote: remote)
+    let verified = try await reopenedStore.load(taskID)
+    let sends = await fixture.sends
+    precondition(verified.pullRequest?.number == 42 && sends == 1 && verified.phase == .completed)
+}
 
+private actor AgentPullRequestFixture {
+    let target: AgentFindingTarget
+    var revision: String
+    private var created: [String: Any]?
+    private var visible = false
+    private(set) var sends = 0
+
+    init(target: AgentFindingTarget, revision: String) {
+        self.target = target
+        self.revision = revision
+    }
+
+    func moveHead(_ revision: String) { self.revision = revision }
+    func showCreatedPullRequest() { visible = true }
+
+    func request(_ request: URLRequest) throws -> Data {
+        if request.url?.path == "/graphql" {
+            let repository: [String: Any] = [
+                "nameWithOwner": target.repository, "viewerPermission": "WRITE",
+                "defaultBranchRef": ["name": "main"], "ref": ["target": ["oid": revision]]
+            ]
+            return try JSONSerialization.data(withJSONObject: ["data": ["repository": repository]])
+        }
+        precondition(request.url?.path == "/repos/" + target.repository + "/pulls")
+        if request.httpMethod == "POST" {
+            guard let bytes = request.httpBody,
+                  let body = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  let text = body["body"] as? String else { throw AgentGitReadError.invalidInput }
+            precondition(body["draft"] as? Bool == true && body["head"] as? String == target.branch &&
+                         body["base"] as? String == "main")
+            sends += 1
+            let repository = ["full_name": target.repository]
+            created = ["number": 42, "body": text,
+                       "head": ["ref": target.branch, "sha": revision, "repo": repository],
+                       "base": ["ref": "main", "sha": revision, "repo": repository]]
+            throw URLError(.networkConnectionLost)
+        }
+        let rows = visible ? [created].compactMap { $0 } : []
+        return try JSONSerialization.data(withJSONObject: rows)
+    }
 }
 
 private actor AgentIndependentRemote: AgentGitWritingRemote {

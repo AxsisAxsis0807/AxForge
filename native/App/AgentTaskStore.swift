@@ -55,6 +55,7 @@ struct AgentStopReport: Codable {
     let history: [AgentHistoryEntry]
     let findings: [AgentFinding]
     let gitOperations: [AgentGitOperation]?
+    let pullRequest: AgentPullRequestIntent?
     let actionsObservations: [AgentActionsObservation]?
     let activeWorkID: UUID?
     let verifiedWork: [UUID: AgentWorkVerification]?
@@ -81,6 +82,7 @@ struct AgentStopReport: Codable {
         history = state.history
         findings = state.findings
         gitOperations = state.gitOperations
+        pullRequest = state.pullRequest
         actionsObservations = state.actionsObservations
         activeWorkID = state.activeWorkID
         verifiedWork = state.verifiedWork
@@ -124,6 +126,13 @@ extension AgentStopReport {
         lines.append(contentsOf: ["", "## 未確定の変更"])
         for item in gitOperations ?? [] where item.commit == nil {
             lines.append("- 操作 " + item.id.uuidString + " / " + item.expectedHEAD)
+        }
+        if let pullRequest {
+            if let number = pullRequest.number {
+                lines.append("- PR #" + String(number) + " / " + pullRequest.revision)
+            } else {
+                lines.append("- PR作成操作 " + pullRequest.id.uuidString + " / " + pullRequest.revision)
+            }
         }
         lines.append(contentsOf: ["", "## 原因候補の参照"])
         for item in findings {

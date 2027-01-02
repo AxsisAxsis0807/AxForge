@@ -686,6 +686,47 @@ actor AgentCoordinator {
         }
     }
 
+    func preparePullRequest(taskID: UUID, target: AgentFindingTarget,
+                            remote: AgentGitHubWriteRemote) async throws -> AgentPullRequestIntent {
+        let state = try await store.load(taskID)
+        guard state.pullRequest == nil else { throw AgentStateError.pendingAttempt }
+        let revision = try state.verifiedPullRequestRevision(target: target)
+        let current = try await remote.target()
+        guard current.repository == target.repository, current.head == revision, current.canWrite,
+              AgentGitScope.validPath(current.defaultBranch), current.defaultBranch != target.branch else {
+            throw AgentGitWriteError.targetMismatch
+        }
+        return AgentPullRequestIntent(id: UUID(), taskID: taskID, target: target,
+                                      base: current.defaultBranch, revision: revision)
+    }
+
+    func submitPullRequest(_ intent: AgentPullRequestIntent, remote: AgentGitHubWriteRemote) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        var checkpoint = try await store.load(intent.taskID)
+        try checkpoint.reservePullRequest(intent)
+        try await remote.validatePullRequestTarget(intent)
+        guard try await remote.pullRequests(intent, state: "open").isEmpty else {
+            throw AgentGitWriteError.unresolved
+        }
+        try Task.checkCancellation()
+        try await store.update(intent.taskID) { try $0.reservePullRequest(intent) }
+        let number = try await remote.sendPullRequest(intent)
+        try await store.update(intent.taskID) { try $0.confirmPullRequest(intent, number: number) }
+    }
+
+    func reconcilePullRequest(taskID: UUID, remote: AgentGitHubWriteRemote) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        guard let intent = try await store.load(taskID).pullRequest, intent.number == nil else {
+            throw AgentCoordinatorError.reconciliationRequired
+        }
+        let number = try await remote.reconcilePullRequest(intent)
+        try await store.update(taskID) { try $0.confirmPullRequest(intent, number: number) }
+    }
+
     private static func gitOutcome(_ plan: AgentGitOperation, kind: AgentAttempt, count: Int,
                                    commit: String) -> AgentHistoryEntry {
         AgentHistoryEntry(kind: kind, attempt: count, revision: commit, summary: "GitHub commit verified",

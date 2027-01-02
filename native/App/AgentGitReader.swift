@@ -83,6 +83,16 @@ final class AgentGitReader: NSObject, URLSessionTaskDelegate {
                               body: Data(), successStatus: 201)
     }
 
+    func createPullRequest(_ intent: AgentPullRequestIntent) async throws -> AgentRemotePullRequest {
+        guard intent.target.repository == repository else { throw AgentGitReadError.invalidInput }
+        let body = try JSONSerialization.data(withJSONObject: [
+            "head": intent.target.branch, "base": intent.base, "title": intent.title,
+            "body": intent.body, "draft": true
+        ])
+        let data = try await request(url: endpoint(["pulls"]), body: body, successStatus: 201)
+        return try JSONDecoder().decode(AgentRemotePullRequest.self, from: data)
+    }
+
     private struct GraphQLResponse<T: Decodable>: Decodable {
         struct Failure: Decodable { let message: String }
         let data: T?

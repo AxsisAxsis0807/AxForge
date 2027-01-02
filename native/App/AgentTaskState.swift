@@ -37,6 +37,7 @@ struct AgentTaskState: Codable {
     private(set) var evidenceRevision: String?
     private var repairs: [AgentRepairIdentity]?
     private(set) var gitOperations: [AgentGitOperation]?
+    private(set) var pullRequest: AgentPullRequestIntent?
     private(set) var isolatedEvidence: [AgentIsolatedEvidence]?
     private(set) var readOnlyActionsAudit: AgentActionsAuditReservation?
     private(set) var actionsObservations: [AgentActionsObservation]?
@@ -661,6 +662,32 @@ struct AgentTaskState: Codable {
             $0.kind == .finalAudit && $0.revision == revision && $0.outcome == "passed" &&
             references.isSubset(of: Set($0.evidence))
         }
+    }
+
+    func verifiedPullRequestRevision(target: AgentFindingTarget) throws -> String {
+        guard phase == .completed, autonomy?.target == target, !hasPendingAttempt,
+              let revision = evidenceRevision, hasFinalActionsEvidence(for: revision),
+              let latest = gitOperations?.last, latest.repository == target.repository,
+              latest.branch == target.branch, latest.commit == revision else {
+            throw AgentStateError.missingEvidence
+        }
+        return revision
+    }
+
+    mutating func reservePullRequest(_ intent: AgentPullRequestIntent) throws {
+        guard pullRequest == nil, intent.taskID == id, intent.number == nil,
+              AgentGitScope.validPath(intent.base), intent.base != intent.target.branch,
+              try verifiedPullRequestRevision(target: intent.target) == intent.revision else {
+            throw AgentStateError.staleApproval
+        }
+        pullRequest = intent
+    }
+
+    mutating func confirmPullRequest(_ intent: AgentPullRequestIntent, number: Int) throws {
+        guard number > 0, pullRequest == intent, intent.number == nil else {
+            throw AgentStateError.staleApproval
+        }
+        pullRequest?.number = number
     }
 
     private func hasCompletionEvidence(for revision: String) -> Bool {

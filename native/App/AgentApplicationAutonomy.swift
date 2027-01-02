@@ -76,6 +76,27 @@ actor AgentApplicationAutonomy {
         return String(decoding: try encoder.encode(request), as: UTF8.self)
     }
 
+    private func pullRequestRemote(taskID: UUID) async throws -> (AgentFindingTarget, AgentGitHubWriteRemote) {
+        let writer = try await investigationWriter(taskID: taskID)
+        guard let remote = writer.remote as? AgentGitHubWriteRemote else { throw AgentCoordinatorError.denied }
+        return (.init(repository: writer.scope.repository, branch: writer.scope.branch), remote)
+    }
+
+    func preparePullRequest(taskID: UUID) async throws -> AgentPullRequestIntent {
+        let (target, remote) = try await pullRequestRemote(taskID: taskID)
+        return try await AgentCoordinator.application.preparePullRequest(taskID: taskID, target: target, remote: remote)
+    }
+
+    func submitPullRequest(_ intent: AgentPullRequestIntent) async throws {
+        let (_, remote) = try await pullRequestRemote(taskID: intent.taskID)
+        try await AgentCoordinator.application.submitPullRequest(intent, remote: remote)
+    }
+
+    func reconcilePullRequest(taskID: UUID) async throws {
+        let (_, remote) = try await pullRequestRemote(taskID: taskID)
+        try await AgentCoordinator.application.reconcilePullRequest(taskID: taskID, remote: remote)
+    }
+
     func importIsolatedEvidence(taskID: UUID, data: Data) async throws {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID

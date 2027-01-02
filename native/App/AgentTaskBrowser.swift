@@ -78,6 +78,7 @@ private struct AgentTaskReportView: View {
     @State private var importingIsolatedEvidence = false
     @State private var reproductionRequest: String?
     @State private var runtimeReproductionPreview: String?
+    @State private var pullRequestPreview: AgentPullRequestIntent?
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -191,6 +192,33 @@ private struct AgentTaskReportView: View {
                     ForEach(observations, id: \.id) { item in
                         LabeledContent("ワークフロー \(item.workflow)",
                                        value: item.run?.conclusion ?? item.run?.status ?? "Run未特定")
+                    }
+                }
+            }
+            if report.phase == .completed && report.autonomy != nil {
+                Section("プルリクエスト") {
+                    if let operation = report.pullRequest {
+                        if let number = operation.number,
+                           let url = URL(string: "https://github.com/\(operation.target.repository)/pull/\(number)") {
+                            Link("下書き PR #\(number) を開く", destination: url)
+                        } else {
+                            Text("作成結果の照合が必要です。")
+                            Button("作成済み PR を照合") { reconcileTaskPullRequest() }
+                                .disabled(acting || runningAutonomy)
+                        }
+                    } else if let draft = pullRequestPreview {
+                        Text(draft.title)
+                        LabeledContent("リポジトリ", value: draft.target.repository)
+                        LabeledContent("変更ブランチ", value: draft.target.branch)
+                        LabeledContent("取り込み先", value: draft.base)
+                        Text(draft.revision).font(.caption.monospaced()).textSelection(.enabled)
+                        Button("承認して下書き PR を作成") { submitTaskPullRequest(draft) }
+                            .disabled(acting || runningAutonomy)
+                        Button("キャンセル") { pullRequestPreview = nil }
+                            .disabled(acting)
+                    } else {
+                        Button("下書き PR をプレビュー") { prepareTaskPullRequest() }
+                            .disabled(acting || runningAutonomy)
                     }
                 }
             }
@@ -401,6 +429,50 @@ private struct AgentTaskReportView: View {
                     .exportRuntimeReproduction(taskID: report.taskID, findingID: findingID)
             } catch {
                 actionError = "現在の調査・原因候補・承認範囲を照合できませんでした。"
+            }
+        }
+    }
+
+    @MainActor private func prepareTaskPullRequest() {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        Task { @MainActor in
+            defer { acting = false }
+            do {
+                pullRequestPreview = try await AgentApplicationAutonomy.shared.preparePullRequest(taskID: report.taskID)
+            } catch {
+                actionError = "検証済みコミットと PR の対象を照合できませんでした。"
+            }
+        }
+    }
+
+    @MainActor private func submitTaskPullRequest(_ intent: AgentPullRequestIntent) {
+        updateTaskPullRequest {
+            try await AgentApplicationAutonomy.shared.submitPullRequest(intent)
+        }
+    }
+
+    @MainActor private func reconcileTaskPullRequest() {
+        let taskID = report.taskID
+        updateTaskPullRequest {
+            try await AgentApplicationAutonomy.shared.reconcilePullRequest(taskID: taskID)
+        }
+    }
+
+    @MainActor private func updateTaskPullRequest(_ operation: @escaping @Sendable () async throws -> Void) {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        pullRequestPreview = nil
+        Task { @MainActor in
+            defer { acting = false }
+            do {
+                try await operation()
+                report = try await AgentTaskStore.application.report(report.taskID)
+            } catch {
+                if let updated = try? await AgentTaskStore.application.report(report.taskID) { report = updated }
+                actionError = "PR の作成または照合を完了できませんでした。"
             }
         }
     }
