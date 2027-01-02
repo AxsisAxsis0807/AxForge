@@ -793,11 +793,10 @@ struct AgentTaskState: Codable {
             explanation: "The compiler location matches the file and line in the pinned source. The root cause is still a hypothesis.",
             reproduction: "Reparsed the pinned Actions attempt log in a read-only replay",
             opposingEvidence: [], directEvidence: [
-                "actions/run/\(context.runID)/attempt/\(context.runAttempt)/job/\(replayed.jobID)/step/\(replayed.step)",
-                "diagnostic-sha256:" + diagnostic.signature
+                "actions/run/\(context.runID)/attempt/\(context.runAttempt)/job/\(replayed.jobID)/step/\(replayed.step)"
             ], impact: diagnostic.path,
             repairOptions: ["Propose a focused change at the reported location"],
-            unresolved: ["No independent reproduction of the root cause"])
+            unresolved: ["No independent reproduction of the root cause"], diagnosticSHA256: diagnostic.signature)
         let finding = AgentFinding(id: UUID(), revision: revision, path: diagnostic.path,
                                    firstLine: diagnostic.line, lastLine: diagnostic.line, excerpt: sourceLine,
                                    evidence: refs, confidence: .high, details: details)

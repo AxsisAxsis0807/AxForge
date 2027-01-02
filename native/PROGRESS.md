@@ -763,3 +763,4 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 一括実装 `3180c7f54f00c3314961fe1c111afbadec6b731d` のCore・IPAは記録時点で [53231400678](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231400678) `in_progress`、[53231400680](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231400680) `pending`。先行Core 53230429141 の隔離内保存失敗を修正済み。修正版の隔離実行、正式なGitHub補助Run、端末への取り込み、最終チェックのCore回帰を分けて確認する。
 - 次の再開地点は最新Coreの実行結果。続いて `.github/workflows/native-isolated-reproduction.yml` の承認済み検証先での動作確認、個別実行時障害の型付き実行契約、Phase I未照合要求の補完。今回の件数は10件中3件の実装不足を解消、検証まで解消0件、移行判定としての残件10件。
 - Core 53231400678 はSwiftコンパイルと隔離環境での起動まで進んだが、テスト中に `AgentStateError.missingEvidence` で停止した。出力から停止箇所を特定できなかったため、再現・承認・最終チェックの各境界にテスト診断を追加した。証跡条件を緩和せず先に失敗箇所を特定する。
+- 隔離Coreでの `missingEvidence` を追跡し、候補保存時の診断SHA-256をActions参照IDの配列へ入れていたことが失敗条件と一致することを確認した。診断ハッシュを専用の任意フィールドへ保存し、参照IDの既存照合は維持する。修正後のCoreで確認する。

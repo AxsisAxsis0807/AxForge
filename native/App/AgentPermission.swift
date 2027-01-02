@@ -29,6 +29,7 @@ struct AgentFindingDetails: Codable, Equatable, Sendable {
     let impact: String
     let repairOptions: [String]
     let unresolved: [String]
+    var diagnosticSHA256: String? = nil
 }
 
 struct AgentFinding: Codable, Equatable {

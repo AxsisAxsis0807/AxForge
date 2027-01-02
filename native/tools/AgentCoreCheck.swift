@@ -969,7 +969,7 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
         fatalError("Missing reviewed candidate")
     }
     precondition(investigation.phase == .repairApproval && finding.excerpt == "new")
-    precondition(finding.details?.directEvidence.contains(where: { $0.hasPrefix("diagnostic-sha256:") }) == true)
+    precondition(finding.details?.diagnosticSHA256 == context.diagnostics?.first?.signature)
     let repairedFile = AgentGitFileChange(path: path, before: Data("new".utf8), after: Data("repaired".utf8))
     do {
         try await coordinator.write(taskID: id, writer: writer, expectedHEAD: revision, changes: [repairedFile],
