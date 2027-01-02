@@ -691,3 +691,13 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 次に新規Runの成功と成果物を照合する。証跡を端末の独立調査へ取り込む検証済みアダプタ、承認付き全工程実証、Phase Iの全要求照合は残る。P2は保留。自己開発移行未達、仮完成未達、配布No-Go。
 - 端末の独立調査で証跡の照合に失敗した場合、Run差異・証跡不足・中断などを分類してDebugger障害としてチェックポイントへ記録する。ログ本文は保存せず、失敗した候補を承認へ送らない。
 - ローカルでワークフローYAML、Bashスクリプト、成果物生成Pythonの構文を確認した。macOSの隔離実行とIPAはActions結果待ち。
+
+| P0 / P1 要求 | 証跡と残作業 |
+| --- | --- |
+| E — “Read-only evidence collection and isolated non-mutating tests only” | 隔離済み製品コアのHEAD競合ケースをCIに追加。macOS実行と構造成果物の発行は未確認。実障害と端末側の証跡取り込みは実装残。 |
+| E — “Findings include repository revision, file path, line range, exact excerpt” | 既存の同一SHA診断に加え、取得拒否をDebugger障害として保存。認証情報や生ログは保存しない。 |
+| I — 承認対象での自己開発経路 | 先行IPAは生成済み。現在の実装SHAのIPA、実際の対象での統合実行、全要求照合は残る。 |
+
+- 記録時点で指定Core [53228840573](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53228840573) は `queued`、指定IPA [53228840604](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53228840604) は `queued`。再実行なし。
+- 隔離CIの実装は `97f12c42b08bf98dcb7cd8762f973f2557fbb1e5`。障害報告まで含む実装 `d42f7e0b831e4485df3478a6ca0e2ae35964d2ce` の [Core 53229366045](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229366045) は `queued`、[IPA 53229365890](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229365890) は `pending`。
+- 再開地点は上記Coreの隔離実行ステップと成果物の確認、SHA・Run・attemptを照合するアプリ取り込み、任意障害の隔離実行と基本検証。通常監査0/5、最終監査0/10。自己開発移行未達、仮完成未達、正式完成未達、配布No-Go。
