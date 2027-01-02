@@ -28,7 +28,23 @@ actor AgentApplicationAutonomy {
             throw AgentStateError.missingEvidence
         }
         let actions = try AgentActionsReader(scope: writer.scope, allowedWorkflows: [settings.workflow], token: token)
-        try await AgentCoordinator.application.saveIndependentCandidate(taskID: taskID, writer: writer, actions: actions)
+        do {
+            try await AgentCoordinator.application.saveIndependentCandidate(taskID: taskID, writer: writer, actions: actions)
+        } catch {
+            let kind: AgentTaskFault.Kind
+            if let actionsError = error as? AgentActionsError {
+                switch actionsError {
+                case .mismatchedRun, .incompletePage: kind = .invalidOutput
+                case .denied: kind = .deniedOrLimited
+                }
+            } else if let stateError = error as? AgentStateError, case .missingEvidence = stateError {
+                kind = .deniedOrLimited
+            } else {
+                kind = AgentTaskFault.classify(error)
+            }
+            try await AgentCoordinator.application.recordAutonomousFault(taskID: taskID, component: .debugger, kind: kind)
+            throw error
+        }
     }
 
     func approveIndependentRepair(taskID: UUID, finding: AgentFinding) async throws {
