@@ -3,6 +3,7 @@ import SwiftUI
 struct AgentDocumentTaskView: View {
     @Environment(\.dismiss) private var dismiss
     let attachment: NativeConversationLibrary.Attachment
+    let source: AgentInstruction.Source
     @State private var requirements: [AgentInstruction.Requirement] = []
     @State private var page = 1
     @State private var first = 1
@@ -13,6 +14,7 @@ struct AgentDocumentTaskView: View {
     @State private var repair = 3
     @State private var alternative = 2
     @State private var retry = 2
+    @State private var reviewed = false
     @State private var saving = false
     @State private var error: String?
 
@@ -37,6 +39,8 @@ struct AgentDocumentTaskView: View {
                     if !unreadable.isEmpty {
                         Text("未抽出ページ " + unreadable.map { String($0) }.joined(separator: ", "))
                     }
+                    Button("原文から要件候補を追加") { extractDrafts() }
+                        .disabled(!unreadable.isEmpty || !requirements.isEmpty)
                     Picker("ページ", selection: $page) {
                         ForEach(attachment.pages, id: \.number) { page in Text(String(page.number)).tag(page.number) }
                     }
@@ -51,9 +55,17 @@ struct AgentDocumentTaskView: View {
                 }
                 Section("登録する要求") {
                     ForEach(requirements, id: \.id) { requirement in
-                        LabeledContent(requirement.id, value: requirement.description)
+                        DisclosureGroup("ページ \(requirement.page)・\(requirement.firstLine)〜\(requirement.lastLine)行") {
+                            Text(requirement.description)
+                            Text(requirement.original).font(.caption).textSelection(.enabled)
+                        }
                     }
-                    .onDelete { requirements.remove(atOffsets: $0) }
+                    .onDelete {
+                        requirements.remove(atOffsets: $0)
+                        reviewed = false
+                    }
+                    Toggle("原文と候補の対応を確認した", isOn: $reviewed)
+                        .disabled(requirements.isEmpty)
                 }
                 Section("試行上限") {
                     Stepper("同じ問題の修正 \(repair)", value: $repair, in: 1...10)
@@ -63,11 +75,21 @@ struct AgentDocumentTaskView: View {
                 }
                 if let error { Text(error).foregroundStyle(.secondary) }
                 Button("未承認タスクとして保存") { save() }
-                    .disabled(saving || !unreadable.isEmpty || !requirements.contains(where: \.mandatory))
+                    .disabled(saving || !reviewed || !unreadable.isEmpty || !requirements.contains(where: \.mandatory))
             }
             .navigationTitle("文書からタスクを準備")
             .toolbar { Button("閉じる") { dismiss() }.disabled(saving) }
             .interactiveDismissDisabled(saving)
+        }
+    }
+
+    private func extractDrafts() {
+        do {
+            requirements = try AgentInstruction.sourceDrafts(from: attachment.pages)
+            reviewed = false
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -76,6 +98,7 @@ struct AgentDocumentTaskView: View {
             error = "原文のある行を指定してください。"
             return
         }
+        reviewed = false
         requirements.append(.init(id: UUID().uuidString, page: page, firstLine: first, lastLine: last,
                                   original: original, description: description, mandatory: mandatory,
                                   constraints: [], dependencies: [], paths: [], verification: verification))
@@ -90,7 +113,7 @@ struct AgentDocumentTaskView: View {
             defer { saving = false }
             do {
                 let mandatory = Set(requirements.filter(\.mandatory).map(\.id))
-                let instruction = AgentInstruction(id: UUID(), pages: attachment.pages, requirements: requirements)
+                let instruction = AgentInstruction(id: UUID(), pages: attachment.pages, requirements: requirements, source: source)
                 let limits: [AgentAttempt: Int] = [
                     .audit: 5, .finalAudit: 10, .repair: repair, .alternativeRepair: alternative, .transientCI: retry
                 ]

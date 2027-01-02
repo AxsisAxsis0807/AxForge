@@ -28,6 +28,24 @@ struct ConversationHostCheck {
         precondition(restored.folders[0].parent == nil)
         precondition(restored.conversations[0].folder == subfolder)
         precondition(restored.conversations[0].attachments[0].pages[0].text == nil)
+        let pages: [AgentInstruction.Page] = [
+            .init(number: 1, text: "First\nSecond\n\nThird"),
+            .init(number: 2, text: "日本語の仕様")
+        ]
+        let drafts = try AgentInstruction.sourceDrafts(from: pages)
+        precondition(drafts.map(\.id) == ["P1-L1", "P1-L4", "P2-L1"])
+        precondition(drafts[0].firstLine == 1 && drafts[0].lastLine == 2)
+        let source = AgentInstruction.Source(documentID: UUID(), conversationID: UUID(), folderPath: [project, subfolder])
+        let instruction = AgentInstruction(id: UUID(), pages: pages, requirements: drafts, source: source)
+        let roundTrip = try JSONDecoder().decode(AgentInstruction.self, from: JSONEncoder().encode(instruction))
+        try roundTrip.validate(expectedMandatory: Set(drafts.map(\.id)))
+        precondition(roundTrip.source?.folderPath == source.folderPath)
+        do {
+            _ = try AgentInstruction.sourceDrafts(from: restored.conversations[0].attachments[0].pages)
+            fatalError("Accepted a document with an unreadable page")
+        } catch AgentInstruction.ValidationError.unreadablePages(let pages) {
+            precondition(pages == [1])
+        }
         let corrupt = Data("corrupt archive".utf8)
         try corrupt.write(to: file)
         do {

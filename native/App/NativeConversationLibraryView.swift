@@ -12,7 +12,13 @@ struct NativeConversationLibraryView: View {
     @State private var transient = ""
     @State private var error = ""
     @State private var importing = false
-    @State private var taskAttachment: NativeConversationLibrary.Attachment?
+    private struct TaskDraft: Identifiable {
+        let attachment: NativeConversationLibrary.Attachment
+        let source: AgentInstruction.Source
+        var id: UUID { attachment.id }
+    }
+
+    @State private var taskDraft: TaskDraft?
     @State private var generation: Task<Void, Never>?
 
     private var file: URL {
@@ -52,7 +58,7 @@ struct NativeConversationLibraryView: View {
                 do { library = try NativeConversationLibrary.load(from: file) }
                 catch { self.error = error.localizedDescription }
             }
-            .sheet(item: $taskAttachment) { AgentDocumentTaskView(attachment: $0) }
+            .sheet(item: $taskDraft) { AgentDocumentTaskView(attachment: $0.attachment, source: $0.source) }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.pdf, .plainText]) { result in
                 importFile(result)
             }
@@ -118,7 +124,16 @@ struct NativeConversationLibraryView: View {
             if !transient.isEmpty { Text(transient).textSelection(.enabled) }
             ForEach(selected.attachments) { attachment in
                 DisclosureGroup(attachment.name) {
-                    Button("文書からタスクを準備") { taskAttachment = attachment }
+                    Button("文書からタスクを準備") {
+                        var ancestors: [UUID] = []
+                        var node = selected.folder
+                        while let id = node, let folder = library?.folders.first(where: { $0.id == id }) {
+                            ancestors.append(id)
+                            node = folder.parent
+                        }
+                        taskDraft = TaskDraft(attachment: attachment, source: .init(documentID: attachment.id,
+                            conversationID: selected.id, folderPath: Array(ancestors.reversed())))
+                    }
                         .disabled(generation != nil)
                     Button("添付から外す") {
                         update {

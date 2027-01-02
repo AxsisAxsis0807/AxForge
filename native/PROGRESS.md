@@ -598,3 +598,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 文書からの未承認タスク準備を含む [IPA 53152671127](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152671127) は成功。[Core 53152671169](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152671169) は確認時点で `queued`。
 - 実装 `ae87a4d379a44e4a2e1e058c3fac805e8c885f8b` の [Native IPA 53152854442](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152854442) は成功。固定トークナイザ、チェックポイント、分割ワークスペース、会話ライブラリ回復のホスト検査とiOSビルド・梱包を確認。[署名なしIPA 18407596501](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53152854442/artifacts/18407596501)。端末上での機能検証は未実施。
 - 再開順は `AgentDocumentTaskView.swift` の要件自動抽出と原文照合、会話生成の永続チェックポイントとプロジェクト／タスクの紐付け、会話中心UIの統合、Phase Iの全要求単位の検証状態付け。現在はPhase H部分実装、Phase I予備照合のみ。仮完成未達、通常監査0/5、最終監査0/10、配布No-Go。
+
+### Phase H 原文からの要件候補と出典
+
+- 基準 `a90eeb20337c6fd9244b128089f7d54cfce528d4`。文書内の空行で区切った連続行を原文のまま候補として抽出し、ページ・行範囲と共に表示する。未抽出ページは拒否する。意味を推測するモデルは使わず、全非空行を初期候補に残す。保存前に利用者の原文確認を要求し、既存の未承認タスク・初回承認の経路へ渡す。
+- 旧データが持たない任意の出典として、文書ID・会話ID・作成時点の階層IDを指示書へ保存する。階層IDからリポジトリ権限は導出しない。ホスト検査に複数ページ・行範囲・出典の復元と未抽出ページ拒否を追加。
+- 次はモデルによる意味別抽出と独立Guardian照合、移動後も解決できるプロジェクトとタスクの統合、会話生成の永続復旧。Phase I全要件照合は未完了。仮完成未達、配布No-Go、通常0/5、最終0/10。

@@ -21,12 +21,51 @@ struct AgentInstruction: Codable, Sendable {
         let verification: String
     }
 
+    struct Source: Codable, Sendable {
+        let documentID: UUID
+        let conversationID: UUID
+        let folderPath: [UUID]
+    }
+
     let id: UUID
     let pages: [Page]
     let requirements: [Requirement]
+    var source: Source? = nil
 
     enum ValidationError: Error {
         case invalidPages, unreadablePages([Int]), invalidRequirement(String), cyclicDependencies
+    }
+
+    /// Draft requirements preserve every nonblank source line and never infer permissions.
+    static func sourceDrafts(from pages: [Page]) throws -> [Requirement] {
+        guard !pages.isEmpty, pages.map(\.number) == Array(1...pages.count) else {
+            throw ValidationError.invalidPages
+        }
+        var drafts: [Requirement] = []
+        var unreadable: [Int] = []
+        for page in pages {
+            let lines = page.text?.components(separatedBy: "\n") ?? []
+            let content = lines.indices.filter { !lines[$0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if content.isEmpty { unreadable.append(page.number) }
+            var next = 0
+            while next < content.count {
+                let start = content[next]
+                var end = start
+                next += 1
+                while next < content.count && content[next] == end + 1 {
+                    end = content[next]
+                    next += 1
+                }
+                let original = lines[start...end].joined(separator: "\n")
+                drafts.append(Requirement(id: "P\(page.number)-L\(start + 1)", page: page.number,
+                                          firstLine: start + 1, lastLine: end + 1, original: original,
+                                          description: original, mandatory: true, constraints: [],
+                                          dependencies: [], paths: [],
+                                          verification: "原文の要求と実際の検証証跡を照合する"))
+            }
+        }
+        guard unreadable.isEmpty else { throw ValidationError.unreadablePages(unreadable) }
+        return drafts
     }
 
     func validate(expectedMandatory: Set<String>) throws {
