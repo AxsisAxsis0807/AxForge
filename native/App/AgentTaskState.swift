@@ -270,6 +270,10 @@ struct AgentTaskState: Codable {
               authorization.isValid else {
             throw AgentStateError.invalidTransition
         }
+        if let project = instruction?.source?.project {
+            guard project.repository.caseInsensitiveCompare(authorization.target.repository) == .orderedSame,
+                  project.branch == authorization.target.branch else { throw AgentStateError.staleApproval }
+        }
         autonomy = authorization
     }
 

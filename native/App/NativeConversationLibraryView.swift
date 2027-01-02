@@ -8,6 +8,8 @@ struct NativeConversationLibraryView: View {
     @State private var folder: UUID?
     @State private var conversation: UUID?
     @State private var folderName = ""
+    @State private var projectRepository = ""
+    @State private var projectBranch = ""
     @State private var message = ""
     @State private var transient = ""
     @State private var error = ""
@@ -100,6 +102,19 @@ struct NativeConversationLibraryView: View {
                     .disabled(folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+            if let folder, let root = library.folders.first(where: { $0.id == folder && $0.parent == nil }) {
+                Section("プロジェクトの作業対象") {
+                    if let project = root.project {
+                        LabeledContent("リポジトリ", value: project.repository)
+                        LabeledContent("ブランチ", value: project.branch)
+                    }
+                    TextField("owner/repository", text: $projectRepository)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("作業ブランチ", text: $projectBranch)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button("新規タスクの対象を保存") { bindProject(root.id) }
+                }
+            }
             Section("会話") {
                 Button("新規会話", systemImage: "square.and.pencil") {
                     let id = UUID()
@@ -137,8 +152,9 @@ struct NativeConversationLibraryView: View {
                             ancestors.append(id)
                             node = folder.parent
                         }
+                        let project = library?.folders.first { $0.id == ancestors.last }?.project
                         taskDraft = TaskDraft(attachment: attachment, source: .init(documentID: attachment.id,
-                            conversationID: selected.id, folderPath: Array(ancestors.reversed())))
+                            conversationID: selected.id, folderPath: Array(ancestors.reversed()), project: project))
                     }
                         .disabled(generation != nil)
                     Button("添付から外す") {
@@ -212,6 +228,26 @@ struct NativeConversationLibraryView: View {
             if let index = $0.conversations.firstIndex(where: { $0.id == id }) {
                 $0.conversations[index].folder = folder
             }
+        }
+    }
+
+    private func bindProject(_ id: UUID) {
+        let repository = projectRepository.trimmingCharacters(in: .whitespacesAndNewlines)
+        let branch = projectBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let components = repository.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count == 2, components.allSatisfy({ !$0.isEmpty }),
+              !branch.isEmpty else {
+            error = "owner/repository と作業ブランチを入力してください。"
+            return
+        }
+        if update({ state in
+            guard let index = state.folders.firstIndex(where: { $0.id == id && $0.parent == nil }) else {
+                throw NativeConversationLibrary.Failure.missingFolder
+            }
+            state.folders[index].project = .init(id: id, repository: repository, branch: branch)
+        }) {
+            projectRepository = ""
+            projectBranch = ""
         }
     }
 

@@ -9,6 +9,7 @@ struct ConversationHostCheck {
         var state = try NativeConversationLibrary.load(from: file)
         try state.addFolder(name: "Project", parent: nil)
         let project = state.folders[0].id
+        state.folders[0].project = .init(id: project, repository: "example/work", branch: "feature/work")
         try state.addFolder(name: "Subfolder", parent: project)
         let subfolder = state.folders[1].id
         state.conversations.append(.init(id: UUID(), folder: subfolder, title: "Example", attachments: [
@@ -26,6 +27,7 @@ struct ConversationHostCheck {
         } catch NativeConversationLibrary.Failure.invalidLibrary {}
         let restored = try NativeConversationLibrary.load(from: file)
         precondition(restored.folders[0].parent == nil)
+        precondition(restored.folders[0].project?.repository == "example/work")
         precondition(restored.conversations[0].folder == subfolder)
         precondition(restored.conversations[0].attachments[0].pages[0].text == nil)
         let pages: [AgentInstruction.Page] = [

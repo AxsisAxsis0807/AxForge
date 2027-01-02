@@ -21,10 +21,17 @@ struct AgentInstruction: Codable, Sendable {
         let verification: String
     }
 
+    struct Project: Codable, Sendable {
+        let id: UUID
+        let repository: String
+        let branch: String
+    }
+
     struct Source: Codable, Sendable {
         let documentID: UUID
         let conversationID: UUID
         let folderPath: [UUID]
+        var project: Project? = nil
     }
 
     let id: UUID

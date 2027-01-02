@@ -5,6 +5,7 @@ struct NativeConversationLibrary: Codable {
         let id: UUID
         var parent: UUID?
         var name: String
+        var project: AgentInstruction.Project? = nil
     }
 
     struct Entry: Identifiable, Codable {
@@ -53,6 +54,10 @@ struct NativeConversationLibrary: Codable {
         }
         let parents = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.parent) })
         for folder in folders {
+            if let project = folder.project {
+                guard folder.parent == nil, project.id == folder.id,
+                      !project.repository.isEmpty, !project.branch.isEmpty else { throw Failure.invalidLibrary }
+            }
             var current = folder.parent
             var visited: Set<UUID> = [folder.id]
             while let id = current {

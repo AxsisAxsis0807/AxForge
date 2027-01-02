@@ -37,6 +37,9 @@ struct AgentDocumentTaskView: View {
         NavigationStack {
             Form {
                 Section(attachment.name) {
+                    if let project = source.project {
+                        LabeledContent("プロジェクトの対象", value: project.repository + " / " + project.branch)
+                    }
                     if !unreadable.isEmpty {
                         Text("未抽出ページ " + unreadable.map { String($0) }.joined(separator: ", "))
                     }
