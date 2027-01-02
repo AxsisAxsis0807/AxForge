@@ -789,3 +789,5 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 
 管理単位は変更なし。解消判定0件、残件10件。今回SD-04を実装と検査待ちへ進め、SD-02・03の隔離Core証跡を追加した。通常監査0/5、最終監査0/10。自己開発移行・仮完成・正式完成は未達、配布No-Go。
 - SD-07の別工程として、読み取り専用のActions最終チェックがOS終了で途切れても保留状態のまま詰まらないよう、検証種別・回数・SHAを開始前にチェックポイントへ記録した。既存の実行リースが他の処理に保持されていない場合に限り、起動時に失敗として確定し一時停止させる。回数は戻さず、成功証跡や外部操作は作らない。手動再開が必要。模擬検査は実行中リースの拒否、再起動・再実行防止、回数維持を対象とする。
+- 実行時再現 `6126ce7353cc95d55f2d9bf84478eaeadd14859d` に続き、読み取り専用監査の復旧まで含む実装は `142c6866054f69bd1dec082a57ee46594a54cb7a`。先行IPA・隔離実行追加Core・最新Core/IPAの確認時点は [53231867306](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231867306) `queued`、[53232460824](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232460824) `in_progress`、[53232640436](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232640436) `in_progress`、[53232640417](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232640417) `pending`。成功済みの先行Core 53231867307は再実行していない。ローカルではPythonのコンパイル・実行呼び出しを模擬し、隔離プロファイル選択、空に近い環境、出力ハッシュの証跡化も確認した。macOSの実行結果とは区別する。
+- 再開時は最新CoreとIPAの結果確認、管理者登録済み補助ワークフローでの実行境界の確認、同じRun・試行・SHAのアプリ取り込み、Phase I未照合分を進める。SD-07の今回の追加は監査中断のみであり、全障害注入の解消とは数えない。
