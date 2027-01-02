@@ -38,6 +38,7 @@ enum AgentRolePrompt {
          Reviewer and Guardian must also return reviewAccepted as true or false.
          When Coder proposes proposePatch, include edits with path, beforeSHA256 (null for a new file), and replacement (full UTF-8 text; null to delete).
          Planner must return workPlan with units (id, title, requirements, dependencies) during initial planning.
+         If the initial instruction is ambiguous, return clarifyingQuestions (an array of concise questions) instead of workPlan. Use the saved user answers when planning. Neither questions nor answers grant repository permissions.
          In CI repair planning, return repairPlan with hypothesis, approach, paths, and checks; reference the supplied failure evidence.
          Copy the role, taskID, workID and revision exactly. Use only the supplied requirement IDs and evidence references.
          Propose only operations from the supplied list. Proposals never grant permissions. Use empty arrays where appropriate.
@@ -74,6 +75,7 @@ struct AgentBoundRoleResponse: Codable, Sendable {
     var workPlan: AgentWorkPlan? = nil
     var edits: [AgentProposedEdit]? = nil
     var repairPlan: AgentRepairPlan? = nil
+    var clarifyingQuestions: [String]? = nil
 }
 
 struct AgentProposedEdit: Codable, Sendable {
@@ -97,6 +99,8 @@ extension AgentRolePrompt {
         guard maximumBytes > 0, output.utf8.count <= maximumBytes else { throw AgentRolePromptError.oversized }
         let result = try JSONDecoder().decode(AgentBoundRoleResponse.self, from: Data(output.utf8))
         let requirements = Set(result.requirementIDs)
+        let initialPlanner = role == .planner && phase == .planning
+        let asks = result.clarifyingQuestions != nil
         let proposesEdits = role == .coder && result.proposedActions.contains(.proposePatch)
         if proposesEdits {
             guard let edits = result.edits, (1...100).contains(edits.count),
@@ -114,7 +118,9 @@ extension AgentRolePrompt {
               requirements.isSubset(of: allowedRequirements),
               Set(result.evidenceReferences).isSubset(of: knownEvidence),
               (role == .reviewer || role == .guardian) == (result.reviewAccepted != nil),
-              (role == .planner && phase == .planning) == (result.workPlan != nil),
+              initialPlanner == (result.workPlan != nil || asks),
+              !asks || (result.workPlan == nil && result.proposedActions.isEmpty &&
+                        AgentClarification.validQuestions(result.clarifyingQuestions ?? [])),
               (role == .planner && phase == .investigating) == (result.repairPlan != nil),
               result.proposedActions.allSatisfy({ AgentPermission.allows($0, role: role, phase: phase) }) else {
             throw AgentRolePromptError.invalidResponse

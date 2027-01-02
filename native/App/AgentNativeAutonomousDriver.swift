@@ -131,7 +131,8 @@ extension AgentCoordinator {
                         let failures = await actions.failedChecks(in: observation, requirements: checks)
                         guard !failures.isEmpty else { return .actionsFailed }
                         let logs = try await actions.collectFailureDiagnostics(failures: failures, run: run,
-                            workflow: policy.workflow, revision: revision, allowedPaths: Set(policy.sourcePaths))
+                            workflow: policy.workflow, revision: revision, allowedPaths: Set(policy.sourcePaths),
+                            observedJobs: observation.jobs ?? [])
                         component = .gitHub
                         let latest = try await writer.currentHEAD()
                         guard latest == revision else { throw AgentStateError.staleApproval }
@@ -153,7 +154,7 @@ extension AgentCoordinator {
                 component = .checkpoint
                 try await advanceAfterAutonomousVerification(taskID: taskID, operationID: operationID,
                                                               revision: latest, target: target, required: state.requirements)
-            case .waitingForReconciliation, .waitingForReview, .readyForFinalAudit, .inactive:
+            case .waitingForReconciliation, .waitingForReview, .waitingForClarification, .readyForFinalAudit, .inactive:
                 return .quiescent(state.step)
             }
             return .advanced

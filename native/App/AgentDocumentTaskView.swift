@@ -3,7 +3,7 @@ import SwiftUI
 struct AgentDocumentTaskView: View {
     @Environment(\.dismiss) private var dismiss
     let attachment: NativeConversationLibrary.Attachment
-    let source: AgentInstruction.Source
+    let source: AgentInstruction.Source?
     @State private var requirements: [AgentInstruction.Requirement] = []
     @State private var page = 1
     @State private var first = 1
@@ -36,7 +36,7 @@ struct AgentDocumentTaskView: View {
         NavigationStack {
             Form {
                 Section(attachment.name) {
-                    if let project = source.project {
+                    if let project = source?.project {
                         LabeledContent("プロジェクトの対象", value: project.repository + " / " + project.branch)
                     }
                     if !unreadable.isEmpty {

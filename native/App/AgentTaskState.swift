@@ -19,6 +19,20 @@ struct AgentActionsAuditReservation: Codable, Sendable {
     let revision: String
 }
 
+struct AgentClarification: Codable, Identifiable, Sendable {
+    let id: UUID
+    let revision: String
+    let question: String
+    var answer: String?
+
+    static func validQuestions(_ values: [String]) -> Bool {
+        (1...8).contains(values.count) && Set(values).count == values.count && values.allSatisfy {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 2_048 &&
+            !AgentRoleKnowledgeContext.containsCredentialMarker($0)
+        }
+    }
+}
+
 struct AgentTaskState: Codable {
     let id: UUID
     let requirements: Set<String>
@@ -38,6 +52,7 @@ struct AgentTaskState: Codable {
     private(set) var actionsObservations: [AgentActionsObservation]?
     private(set) var instruction: AgentInstruction?
     private(set) var workPlan: AgentWorkPlan?
+    private(set) var clarifications: [AgentClarification]?
     private(set) var repairContext: AgentRepairContext?
     private(set) var previousRepairs: [AgentRepairContext]?
     private(set) var autonomy: AgentAutonomyAuthorization?
@@ -164,7 +179,10 @@ struct AgentTaskState: Codable {
             return .startPlanning
         case .planning:
             if workPlan != nil { return .startImplementation }
-            let planner = roleAttempts?.last { $0.role == .planner && $0.revision == revision && $0.result == .proposed }
+            if clarifications?.contains(where: { $0.answer == nil }) == true { return .waitingForClarification }
+            let planner = roleAttempts?.last {
+                $0.role == .planner && $0.revision == revision && $0.result == .proposed && $0.proposal?.workPlan != nil
+            }
             return planner.map { .acceptPlan($0.id) } ?? .proposePlan
         case .implementing:
             guard let workID = activeWorkID else { return .claimWork }
@@ -229,8 +247,14 @@ struct AgentTaskState: Codable {
         let prior = Set(previous?.diagnostics?.map { "\($0.path):\($0.category):\($0.signature)" } ?? [])
         let unchanged: Bool? = symptoms.isEmpty || prior.isEmpty ? nil : symptoms == prior
         if let previous { previousRepairs = (previousRepairs ?? []) + [previous] }
+        let mandatoryJobs = Set(failures.map(\.jobID))
+        let additionalJobs = jobs.filter {
+            $0.head_sha == revision && $0.run_id == run.id && $0.status == "completed" &&
+            $0.conclusion == "failure" && !mandatoryJobs.contains($0.id)
+        }.map(\.id).sorted()
         repairContext = AgentRepairContext(workID: workID, operationID: operationID, runID: run.id,
                                           runAttempt: run.run_attempt, revision: revision, failures: failures,
+                                          additionalFailedJobIDs: additionalJobs,
                                           diagnostics: diagnostics, patchIdentity: applied.changeIdentity,
                                           editIdentity: applied.editIdentity, symptomsUnchanged: unchanged)
         let sameRepair = (previousRepairs ?? []).contains {
@@ -549,7 +573,8 @@ struct AgentTaskState: Codable {
             throw AgentStateError.invalidTransition
         }
         if role == .planner && expectedPhase == .planning {
-            guard workID == id, workPlan == nil, requirementIDs == requirements, patchID == nil else {
+            guard workID == id, workPlan == nil, requirementIDs == requirements, patchID == nil,
+                  clarifications?.contains(where: { $0.answer == nil }) != true else {
                 throw AgentStateError.invalidTransition
             }
         } else {
@@ -603,6 +628,7 @@ struct AgentTaskState: Codable {
             guard result == .proposed, proposal.workID == previous.workID,
                   (previous.role == .planner && phase == .planning ? proposal.workID == id : activeWorkID == proposal.workID),
                   proposal.taskID == id, proposal.role == previous.role, proposal.revision == previous.revision,
+                  proposal.clarifyingQuestions == nil || (previous.role == .planner && phase == .planning),
                   AgentPermission.allows(.read, role: previous.role, phase: phase) else {
                 throw AgentStateError.invalidTransition
             }
@@ -620,9 +646,21 @@ struct AgentTaskState: Codable {
             }
             if previous.role == .planner {
                 if phase == .planning {
-                    guard let plan = proposal.workPlan else { throw AgentStateError.missingEvidence }
-                    let known = Set(instruction?.requirements.map(\.id) ?? Array(requirements))
-                    try plan.validate(required: requirements, known: known)
+                    if let questions = proposal.clarifyingQuestions {
+                        let previous = clarifications ?? []
+                        guard proposal.workPlan == nil, proposal.proposedActions.isEmpty,
+                              AgentClarification.validQuestions(questions), previous.allSatisfy({ $0.answer != nil }),
+                              Set(previous.map(\.question)).isDisjoint(with: questions) else {
+                            throw AgentStateError.missingEvidence
+                        }
+                        clarifications = previous + questions.map {
+                            AgentClarification(id: UUID(), revision: proposal.revision, question: $0)
+                        }
+                    } else {
+                        guard let plan = proposal.workPlan else { throw AgentStateError.missingEvidence }
+                        let known = Set(instruction?.requirements.map(\.id) ?? Array(requirements))
+                        try plan.validate(required: requirements, known: known)
+                    }
                 } else {
                     guard phase == .investigating, independentInvestigation != true,
                           let context = repairContext, let plan = proposal.repairPlan, plan.isValid,
@@ -640,6 +678,18 @@ struct AgentTaskState: Codable {
         records[index].result = result
         records[index].proposal = proposal
         roleAttempts = records
+    }
+
+    mutating func answerClarification(_ id: UUID, answer: String) throws {
+        guard workPlan == nil, phase == .planning || (phase == .paused && resumePhase == .planning),
+              !hasPendingAttempt, var items = clarifications,
+              let index = items.firstIndex(where: { $0.id == id && $0.answer == nil }),
+              !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              answer.utf8.count <= 16_384, !AgentRoleKnowledgeContext.containsCredentialMarker(answer) else {
+            throw AgentStateError.invalidTransition
+        }
+        items[index].answer = answer
+        clarifications = items
     }
 
     mutating func transition(to next: AgentPhase) throws {
@@ -953,9 +1003,9 @@ struct AgentTaskState: Codable {
     }
 
     mutating func saveIndependentCandidate(target: AgentFindingTarget, revision: String,
-                                          diagnostic: AgentFailureDiagnostic, sourceLine: String, replayed: AgentFailedCheck) throws {
+                                          diagnostic: AgentFailureDiagnostic, sourceLine: String, replayed: String) throws {
         let context = try independentDiagnosticContext(target: target, revision: revision)
-        guard context.diagnostics?.contains(diagnostic) == true, context.failures.contains(replayed),
+        guard context.diagnostics?.contains(diagnostic) == true, context.evidenceReferences.contains(replayed),
               autonomy?.allows(diagnostic.path) == true,
               diagnostic.canReplay,
               !sourceLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -969,9 +1019,7 @@ struct AgentTaskState: Codable {
             actual: "The required check failed",
             explanation: "The diagnostic location matches the file and line in the pinned source. The root cause is still a hypothesis.",
             reproduction: "Reparsed the pinned Actions attempt log in a read-only replay",
-            opposingEvidence: [], directEvidence: [
-                "actions/run/\(context.runID)/attempt/\(context.runAttempt)/job/\(replayed.jobID)/step/\(replayed.step)"
-            ], impact: diagnostic.path,
+            opposingEvidence: [], directEvidence: [replayed], impact: diagnostic.path,
             repairOptions: ["Propose a focused change at the reported location"],
             unresolved: ["No independent reproduction of the root cause"], diagnosticSHA256: diagnostic.signature)
         let finding = AgentFinding(id: UUID(), revision: revision, path: diagnostic.path,

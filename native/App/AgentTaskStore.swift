@@ -44,6 +44,11 @@ struct AgentStopReport: Codable {
     let taskID: UUID
     let source: AgentInstruction.Source?
     let originalRequirements: [AgentInstruction.Requirement]?
+    let originalPages: [AgentInstruction.Page]?
+    let clarifications: [AgentClarification]?
+    let workPlan: AgentWorkPlan?
+    let lastVerifiedRevision: String?
+    let savedPatch: AgentGitOperation?
     let isolatedEvidence: [AgentIsolatedEvidence]?
     let readOnlyActionsAudit: AgentActionsAuditReservation?
     let phase: AgentPhase
@@ -72,10 +77,17 @@ struct AgentStopReport: Codable {
     let specificationApproval: AgentSpecificationApproval?
     let rejectedPatchID: UUID?
 
-    init(state: AgentTaskState) {
+    init(state: AgentTaskState, includeOriginalPages: Bool = true) {
         taskID = state.id
         source = state.instruction?.source
         originalRequirements = state.instruction?.requirements
+        originalPages = includeOriginalPages ? state.instruction?.pages : nil
+        clarifications = state.clarifications
+        workPlan = state.workPlan
+        lastVerifiedRevision = state.evidenceRevision ?? state.history.last {
+            ($0.kind == .audit || $0.kind == .finalAudit) && $0.outcome == "passed"
+        }?.revision
+        savedPatch = state.patchReview?.patch
         isolatedEvidence = state.isolatedEvidence
         readOnlyActionsAudit = state.readOnlyActionsAudit
         phase = state.phase
@@ -127,12 +139,26 @@ extension AgentStopReport {
         }
         let revisions = (gitOperations ?? []).compactMap(\.commit)
         if let revision = revisions.last { lines.append("- 最後の確定コミット: " + revision) }
+        if let lastVerifiedRevision { lines.append("- 最後の検証済みコミット: " + lastVerifiedRevision) }
         lines.append(contentsOf: ["", "## 要件と試行"])
         lines.append("- 検証済み: " + verifiedEvidence.keys.sorted().joined(separator: ", "))
         lines.append("- 未解決: " + unresolved.joined(separator: ", "))
+        if includeSource, let originalPages {
+            for page in originalPages {
+                lines.append("- 原文 p.\(page.number)")
+                if let text = page.text { lines.append(safe(text)) }
+            }
+        }
         for requirement in originalRequirements ?? [] where includeSource {
             lines.append("- " + safe(requirement.id) + " / p.\(requirement.page) L\(requirement.firstLine)–\(requirement.lastLine)")
-            lines.append(safe(requirement.original))
+            if originalPages == nil { lines.append(safe(requirement.original)) }
+        }
+        if includeSource, let clarifications, !clarifications.isEmpty {
+            lines.append(contentsOf: ["", "## 確認事項"])
+            for item in clarifications {
+                lines.append("- 質問: " + safe(item.question))
+                lines.append("  回答: " + (item.answer.map(safe) ?? "未回答"))
+            }
         }
         for attempt in AgentAttempt.allCases {
             lines.append("- " + attempt.rawValue + ": " + String(attempts[attempt, default: 0]) +
@@ -359,7 +385,7 @@ actor AgentTaskStore {
                 unreadable += 1
                 continue
             }
-            reports.append(AgentStopReport(state: state))
+            reports.append(AgentStopReport(state: state, includeOriginalPages: false))
         }
         return (reports.sorted { $0.taskID.uuidString < $1.taskID.uuidString }, unreadable)
     }

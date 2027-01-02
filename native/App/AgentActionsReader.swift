@@ -486,16 +486,25 @@ actor AgentActionsReader {
     }
 
     func collectFailureDiagnostics(failures: [AgentFailedCheck], run: Run, workflow: Int,
-                                   revision: String, allowedPaths: Set<String>) async throws
+                                   revision: String, allowedPaths: Set<String>, observedJobs: [Job] = []) async throws
         -> (diagnostics: [AgentFailureDiagnostic], fault: AgentTaskFault.Kind?, logsRead: Int) {
         var diagnostics: [AgentFailureDiagnostic] = []
         var fault: AgentTaskFault.Kind?
         var logsRead = 0
-        for jobID in Set(failures.map(\.jobID)).sorted().prefix(4) {
+        let failedJobs = observedJobs.filter {
+            $0.run_id == run.id && $0.head_sha == revision && $0.status == "completed" &&
+            ["failure", "timed_out", "cancelled", "startup_failure"].contains($0.conclusion ?? "")
+        }
+        let jobIDs = Set(failures.map(\.jobID) + failedJobs.map(\.id)).sorted()
+        var identities = Set<String>()
+        for jobID in jobIDs {
             do {
                 let log = try await failureLog(jobID: jobID, runID: run.id, workflow: workflow,
                                                revision: revision, expectedAttempt: run.run_attempt)
-                diagnostics.append(contentsOf: AgentFailureDiagnostic.extract(log, allowedPaths: allowedPaths))
+                for diagnostic in AgentFailureDiagnostic.extract(log, allowedPaths: allowedPaths) {
+                    let identity = "\(diagnostic.path):\(diagnostic.line):\(diagnostic.category):\(diagnostic.signature)"
+                    if identities.insert(identity).inserted && diagnostics.count < 96 { diagnostics.append(diagnostic) }
+                }
                 logsRead += 1
             } catch is CancellationError {
                 throw CancellationError()
@@ -512,26 +521,29 @@ actor AgentActionsReader {
     }
 
     func replayFailureDiagnostic(_ diagnostic: AgentFailureDiagnostic,
-                                 context: AgentRepairContext, workflow: Int) async throws -> AgentFailedCheck {
+                                 context: AgentRepairContext, workflow: Int) async throws -> String {
         let run = try await run(id: context.runID, workflow: workflow, revision: context.revision)
         guard run.run_attempt == context.runAttempt, run.status == "completed", run.conclusion == "failure",
               let log else { throw AgentActionsError.mismatchedRun }
         let jobs = try await jobs(for: run, revision: context.revision)
-        for jobID in Set(context.failures.map(\.jobID)).sorted().prefix(4) {
+        let jobIDs = Set(context.failures.map(\.jobID) + (context.additionalFailedJobIDs ?? [])).sorted()
+        for jobID in jobIDs {
             try Task.checkCancellation()
-            guard let job = jobs.first(where: { $0.id == jobID && $0.status == "completed" && $0.conclusion == "failure" }),
-                  let failed = context.failures.first(where: { failure in
+            guard let job = jobs.first(where: { $0.id == jobID && $0.status == "completed" && $0.conclusion == "failure" }) else { continue }
+            let failed = context.failures.first(where: { failure in
                       failure.jobID == jobID && failure.jobName == job.name &&
                       job.steps?.contains(where: {
                           $0.number == failure.step && $0.name == failure.stepName && $0.conclusion == "failure"
                       }) == true
-                  }) else { continue }
+            })
+            guard failed != nil || context.additionalFailedJobIDs?.contains(jobID) == true else { continue }
+            let base = "actions/run/\(run.id)/attempt/\(run.run_attempt)/job/\(jobID)"
             let replayed = AgentFailureDiagnostic.extract(try await log(jobID), allowedPaths: [diagnostic.path])
             if replayed.contains(diagnostic) {
                 let latest = try await self.run(id: run.id, workflow: workflow, revision: context.revision)
                 guard latest.run_attempt == run.run_attempt, latest.status == "completed",
                       latest.conclusion == "failure" else { throw AgentActionsError.mismatchedRun }
-                return failed
+                return failed.map { base + "/step/\($0.step)" } ?? base
             }
         }
         throw AgentActionsError.denied

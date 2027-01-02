@@ -105,7 +105,7 @@ enum AgentAutonomousStep: Equatable, Sendable {
     case startPlanning, proposePlan, acceptPlan(UUID), startImplementation, claimWork
     case runRole(AgentRole), stageCoder, write(UUID), startVerification(UUID), verify(UUID)
     case diagnose, planRepair, resumeAfterDiagnosis, finishWork, nextWork, readyForFinalAudit
-    case waitingForReconciliation, waitingForReview, inactive
+    case waitingForReconciliation, waitingForReview, waitingForClarification, inactive
 }
 
 struct AgentFailedCheck: Codable, Equatable, Sendable {
@@ -123,6 +123,7 @@ struct AgentRepairContext: Codable, Sendable {
     let runAttempt: Int
     let revision: String
     let failures: [AgentFailedCheck]
+    var additionalFailedJobIDs: [Int]? = nil
     var diagnostics: [AgentFailureDiagnostic]?
     var patchIdentity: String?
     var editIdentity: String?
@@ -130,6 +131,7 @@ struct AgentRepairContext: Codable, Sendable {
 
     var evidenceReferences: Set<String> {
         Set(failures.map { "actions/run/\(runID)/attempt/\(runAttempt)/job/\($0.jobID)/step/\($0.step)" })
+            .union((additionalFailedJobIDs ?? []).map { "actions/run/\(runID)/attempt/\(runAttempt)/job/\($0)" })
     }
 }
 

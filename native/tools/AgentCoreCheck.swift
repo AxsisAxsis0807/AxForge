@@ -711,6 +711,7 @@ import Foundation
                                          paths: ["native/Unauthorized.swift"], phase: .implementing)
         }
         try newPlanTask.transition(to: .planning)
+        try checkClarificationCheckpoint(newPlanTask, revision: revision, target: originalAuthorization.target)
         try await checkRoleGenerationFault(checkpoint: newPlanTask, role: .planner, workID: newPlanTask.id,
                                            revision: revision, directory: directory)
         var independent = newPlanTask
@@ -1029,6 +1030,25 @@ import Foundation
             }
         }
     }
+}
+
+private func checkClarificationCheckpoint(_ checkpoint: AgentTaskState, revision: String,
+                                          target: AgentFindingTarget) throws {
+    var task = checkpoint
+    let attempt = try task.reserveRole(.planner, workID: task.id, revision: revision,
+                                       expectedPhase: .planning, requirementIDs: task.requirements)
+    let proposal = AgentBoundRoleResponse(role: .planner, taskID: task.id, workID: task.id, revision: revision,
+        summary: "Clarify the expected result", requirementIDs: task.requirements.sorted(), evidenceReferences: [],
+        findings: [], proposedActions: [], unresolved: [], clarifyingQuestions: ["Which existing result must be preserved?"])
+    try task.finishRole(attempt.id, result: .proposed, proposal: proposal)
+    let waiting = try task.nextAutonomousStep(revision: revision, target: target)
+    precondition(waiting == .waitingForClarification)
+    var resumed = try JSONDecoder().decode(AgentTaskState.self, from: JSONEncoder().encode(task))
+    guard let question = resumed.clarifications?.first else { fatalError("Question was not persisted") }
+    try resumed.answerClarification(question.id, answer: " Keep the existing result. ")
+    let next = try resumed.nextAutonomousStep(revision: revision, target: target)
+    precondition(next == .proposePlan && resumed.clarifications?.first?.answer == " Keep the existing result. " &&
+                 resumed.roleAttempts?.first?.id == attempt.id)
 }
 
 private func checkRoleGenerationFault(checkpoint: AgentTaskState, role: AgentRole, workID: UUID,

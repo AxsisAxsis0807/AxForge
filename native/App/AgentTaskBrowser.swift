@@ -10,6 +10,7 @@ struct AgentTaskBrowser: View {
     @State private var unreadable = 0
     @State private var loadFailed = false
     @State private var showKnowledge = false
+    @State private var showTextTask = false
 
     private let store = AgentTaskStore.application
 
@@ -39,8 +40,10 @@ struct AgentTaskBrowser: View {
             .toolbar {
                 Button("閉じる") { dismiss() }
                 Button("ローカル知識") { showKnowledge = true }
+                if conversationID == nil { Button("指示から作成") { showTextTask = true } }
             }
             .sheet(isPresented: $showKnowledge) { AgentKnowledgeLibraryView() }
+            .sheet(isPresented: $showTextTask, onDismiss: { Task { await reload() } }) { AgentTextTaskEntry() }
             .task { await reload() }
             .refreshable { await reload() }
         }
@@ -58,6 +61,29 @@ struct AgentTaskBrowser: View {
             loadFailed = false
         } catch {
             loadFailed = true
+        }
+    }
+}
+
+private struct AgentTextTaskEntry: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var instruction = ""
+    @State private var draft: NativeConversationLibrary.Attachment?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextEditor(text: $instruction).frame(minHeight: 220).accessibilityLabel("開発指示の全文")
+                Button("要件の確認へ") {
+                    draft = .init(id: UUID(), name: "開発指示",
+                                  pages: [.init(number: 1, text: instruction)])
+                }
+                .disabled(instruction.utf8.count > 8 * 1_024 * 1_024 ||
+                          instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .navigationTitle("開発指示")
+            .toolbar { Button("閉じる") { dismiss() } }
+            .sheet(item: $draft) { AgentDocumentTaskView(attachment: $0, source: nil) }
         }
     }
 }
@@ -82,6 +108,7 @@ private struct AgentTaskReportView: View {
     @State private var pullRequestPreview: AgentPullRequestIntent?
     @State private var showExternalProposal = false
     @State private var externalProposalText = ""
+    @State private var answers: [UUID: String] = [:]
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -111,9 +138,14 @@ private struct AgentTaskReportView: View {
                 LabeledContent("検証済み", value: String(report.verifiedEvidence.count))
                 LabeledContent("未解決", value: String(report.unresolved.count))
                 if let id = report.activeWorkID { LabeledContent("作業ID", value: id.uuidString) }
+                if let revision = report.lastVerifiedRevision {
+                    LabeledContent("最後の検証済みコミット", value: revision).textSelection(.enabled)
+                }
                 if let reason = report.reason { Text(reason).textSelection(.enabled) }
                 if hasUnresolvedOperation { Text("結果が未確定の操作があります。").foregroundStyle(.secondary) }
             }
+            instructionAndQuestions
+            savedWork
             if report.phase != .completed {
                 Section("タスク操作") {
                     if supportsPause {
@@ -154,7 +186,8 @@ private struct AgentTaskReportView: View {
                             Button("この画面での実行を中断") { runningAutonomy = false }
                         } else {
                             Button("通常モードを開始") { runningAutonomy = true }
-                                .disabled(report.executionSettings == nil || acting)
+                                .disabled(report.executionSettings == nil || acting ||
+                                          report.clarifications?.contains(where: { $0.answer == nil }) == true)
                         }
                     }
                     if let executionMessage { Text(executionMessage).foregroundStyle(.secondary) }
@@ -433,6 +466,7 @@ private struct AgentTaskReportView: View {
                 AgentSpecificationApprovalView(review: review, didSave: refresh)
             }
         }
+        .task { await refresh() }
         .refreshable { await refresh() }
         .confirmationDialog("独立調査の修正を許可しますか？", isPresented: $confirmIndependent, titleVisibility: .visible) {
             if let findingToApprove {
@@ -497,6 +531,102 @@ private struct AgentTaskReportView: View {
                     Button("ローカルに保存") { importExternalProposal() }
                         .disabled(acting || externalProposalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private var instructionAndQuestions: some View {
+        if let pages = report.originalPages, !pages.isEmpty {
+            Section {
+                DisclosureGroup("元の指示全文") {
+                    ForEach(pages, id: \.number) { page in
+                        Text(page.text ?? "ページ \(page.number) のテキストを取得できません。")
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        if let questions = report.clarifications, !questions.isEmpty {
+            Section("Plannerからの確認") {
+                ForEach(questions) { item in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(item.question).textSelection(.enabled)
+                        if let answer = item.answer {
+                            Text(answer).foregroundStyle(.secondary).textSelection(.enabled)
+                        } else if report.phase == .planning || report.resumePhase == .planning {
+                            let draft = Binding(get: { answers[item.id] ?? "" }, set: { answers[item.id] = $0 })
+                            TextField("回答", text: draft, axis: .vertical)
+                            Button("回答を保存") { saveClarification(item.id) }
+                                .disabled(acting || runningAutonomy || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        } else {
+                            Text("未回答").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        if let plan = report.workPlan {
+            Section("作業計画") {
+                ForEach(plan.units, id: \.id) { unit in
+                    let status = report.verifiedWork?[unit.id] != nil ? "検証済み" :
+                        (report.activeWorkID == unit.id ? "現在の作業" : "未完了")
+                    LabeledContent(unit.title, value: status)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var savedWork: some View {
+        if let patch = report.savedPatch, let changes = patch.diff {
+            Section {
+                DisclosureGroup("保存済みの変更案") {
+                    Text(patch.expectedHEAD).font(.caption.monospaced()).textSelection(.enabled)
+                    ForEach(changes, id: \.path) { file in
+                        DisclosureGroup(file.path) {
+                            if let before = file.before {
+                                Text("変更前")
+                                Text(verbatim: String(decoding: before, as: UTF8.self))
+                                    .font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                            if let after = file.after {
+                                Text("変更後")
+                                Text(verbatim: String(decoding: after, as: UTF8.self))
+                                    .font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let decisions = (report.roleAttempts ?? []).filter { $0.result != .pending }
+        if !decisions.isEmpty {
+            Section {
+                DisclosureGroup("保存済みのロール判断") {
+                    ForEach(decisions, id: \.id) { attempt in
+                        LabeledContent(attempt.role.rawValue, value: attempt.result.rawValue)
+                        if let proposal = attempt.proposal {
+                            if let accepted = proposal.reviewAccepted { Text(accepted ? "承認" : "差し戻し") }
+                            Text(proposal.summary).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor private func saveClarification(_ id: UUID) {
+        guard !acting, !runningAutonomy, let answer = answers[id] else { return }
+        acting = true
+        actionError = nil
+        let taskID = report.taskID
+        Task {
+            defer { acting = false }
+            do {
+                try await AgentTaskStore.application.update(taskID) { try $0.answerClarification(id, answer: answer) }
+                answers.removeValue(forKey: id)
+                await refresh()
+            } catch {
+                actionError = "回答を保存できませんでした。入力とタスク状態を確認してください。"
             }
         }
     }
@@ -748,6 +878,8 @@ private struct AgentTaskReportView: View {
                 executionMessage = "外部操作の結果を確定できませんでした。"
             case .quiescent(.waitingForReview):
                 executionMessage = "レビューで承認されなかったため、書き込みを停止しました。"
+            case .quiescent(.waitingForClarification):
+                executionMessage = "Planner の質問を保存しました。回答を保存すると作業を再開できます。"
             case .quiescent(.readyForFinalAudit):
                 executionMessage = "検証結果を保存しました。残りの作業と最終監査を確認してください。"
             default:

@@ -174,6 +174,11 @@ actor AgentCoordinator {
         try await store.load(taskID).executionSettings?.roleTimeoutSeconds
     }
 
+    func answeredClarifications(taskID: UUID) async throws -> [AgentClarification] {
+        let state = try await store.load(taskID)
+        return (state.clarifications ?? []).filter { $0.answer != nil }
+    }
+
     func saveRepairObservations(taskID: UUID, knowledge: AgentKnowledgeStore = .application) async {
         do {
             let task = try await store.load(taskID)
@@ -662,7 +667,8 @@ actor AgentCoordinator {
         }
         let approved = try authorization.developmentPaths(declared: Set(state.instruction?.requirements.flatMap(\.paths) ?? []))
         let logs = try await actions.collectFailureDiagnostics(failures: context.failures, run: run,
-            workflow: observation.workflow, revision: revision, allowedPaths: Set(approved))
+            workflow: observation.workflow, revision: revision, allowedPaths: Set(approved),
+            observedJobs: observation.jobs ?? [])
         guard logs.logsRead > 0 else { throw AgentActionsError.denied }
         guard try await writer.currentHEAD() == revision else { throw AgentStateError.staleApproval }
         try Task.checkCancellation()
