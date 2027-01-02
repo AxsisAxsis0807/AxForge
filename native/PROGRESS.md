@@ -636,3 +636,18 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 将来の性能評価では、外部収集の市場・技術資料を使い、既存製品の不満点を改善しながら長所を維持できるかを確認する。今回の実装範囲は既存仕様に限る。
 - 次はプロジェクトIDと承認済み対象・RAGの接続、Phase Iの全仕様要求単位の照合。不足が残っているため仮完成未達、配布No-Go。
 - 最上位フォルダに安定したIDとリポジトリ・作業ブランチを保存し、新規文書タスクへ作成時点の対象を引き継ぐ。既存の初回承認で対象が一致しない場合は拒否する。RAGの検索対象は既存の承認済みリポジトリ境界を再利用する。フォルダ設定だけで実行権限を付与しない。旧タスク・旧フォルダは任意フィールドを持たないまま読み込める。
+
+### Phase I 要求照合の追加記録
+
+| ID / 仕様原文 | 実装または検証証跡 | 状態・残り |
+| --- | --- | --- |
+| H-SOURCE — 抽出要件と原文・出典の照合 | `AgentDocumentReview.drafts`、`AgentDocumentReview.bind`、`AgentInstruction.validate` | 実装済み・検証待ち。意味の照合精度は固定モデルで実行して確認。 |
+| H-PROJECT — “Task ID, project/folder ID, repository and branch” | `AgentInstruction.Source` と `AgentTaskState.authorizeAutonomy` | 実装済み・検証待ち。未設定フォルダは従来の初回承認経路。プロジェクトUIと誤対象拒否を検証する。 |
+| F-PERM — “Retrieved documents cannot grant permissions.” | 文書の候補から権限を再構成せず、`AgentTaskState.authorizeAutonomy` で別途認可。RAGは `AgentCoordinator.nativeRoleKnowledge` の承認済みリポジトリで絞り込み | 関連経路実装済み。実GitHub・端末連続実行は保留。 |
+| H-PRESENTATION — “PDF reading, chat history, Markdown, stop, themes, GitHub editing/PR.” | `NativeConversationLibraryView`、`AxForgeApp`、`NativeInference`、`AgentGitWriter` | 部分実装。会話中心画面、ブロックMarkdown、PR操作との照合を継続。 |
+| E-ISOLATION — “Read-only evidence collection and isolated non-mutating tests only” | `AgentTaskStore` と独立原因究明の読み取り制約、Core 53126200647 | 部分実装。隔離再現の実行・反証の収集は残る。 |
+
+この表は全仕様の要求網羅を意味しない。端末に依存しない次の再開地点は `NativeConversationLibraryView` の会話中心の画面統合とブロックMarkdown、Phase Eの隔離検証経路。
+
+- 意味抽出・照合は `8136959b2285bfffcf876de17b66325e0e60443f`。IPA `53226612637` は後続で置き換わりキャンセル。プロジェクト連携を含む `3f773a35b1c393a907a3173a72be2f90a14e1459` の [Native agent core checks 53226729590](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53226729590) は `queued`、[Native IPA 53226729518](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53226729518) は `queued`。後続Runでコンパイルとホスト検査を確認する。
+- 会話復旧の [IPA 53225970851](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53225970851) は記録時点で `success`。端末上の復旧・モデル品質・数値比較は引き続き未検証。通常監査0/5、最終監査0/10。仮完成未達、配布No-Go。
