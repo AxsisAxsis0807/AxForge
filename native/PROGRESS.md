@@ -846,3 +846,22 @@ GitHub のブランチ別一覧で 53232640436 / 53232640417 より新しい Run
 
 Web ローカルモバイル表示は Chromium で幅390 px、横方向のページ全体オーバーフローなし、推論検証ボタンと三段階推論実験のパネル表示後に捕捉したコンソール・ページエラー0。証跡はワークスペースの `/workspace/scratch/axforge-web-mobile.png`。GPU governor と queue drain の既存テストも成功。公開 Pages 用の cross-site smoke は今回未実施。
 - 既存の `tests/cache-recovery-ui.cjs` がローカル Chromium で成功。HTTP再試行、メタデータ・ハッシュ処理のキャンセル、Worker タイムアウト、OPFS 再走査、再読み込みと再開、進捗、Web Lock、キャッシュ保全、模擬 verifier 引き継ぎを確認。 `tests/three-stage-core.cjs` はロック済み依存へ戻した後に成功。小型 ONNX 合成モデルで WASM の全体・複数 prefill サイズ・逐次セッションの出力と状態経路、障害後の未確定状態を検証。固定モデルの実機結果とは別。
+
+### 再開時の停止原因・反映・既存保存修正の CI
+
+- 最初の最終報告で「実行枠」と記載したが、参照可能な会話・ツール結果に明示的なクレジット、時間、コンテキスト上限による終了通知はない。作業が残った状態でアシスタントが最終回答を送った。具体的なシステム制限は確認できず、前回の記載を訂正する。その後の別ターンでは公開 Pages のアクセス申請中にターン中断が通知された。両者は別の停止。
+- 工程 00・03・05-01。開始時 `origin/native/phase1` は `7d572f6e12088be284ed482e660a55d364a9a857`、ローカルとの差は 0/2、作業ツリーはクリーン。実装 `f87a263aedc90062c1107ea244c580816391a73e` と進捗 `344524d5e5a676ad672d0b6ad52f7ac62ab8cdfc` を別々に通常 push。リモートが後者と一致し、両元コミットを保持。CI の対象は前者。
+- Phase A / SD-07 / A-CHECKPOINT。macOS Core [53274907435](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53274907435) 試行1、Job 164983966991。Step 3 のコンパイル・隔離 Core 実行と Step 4 のアップロードが成功。ZIP 18456208468 を取得し、API の ZIP SHA-256 と ZIP 内の `isolated-core.json` の SHA-256 が成果物名の `ffb64a1e15472373e3166cc145144263705effafe47942ef3275df89731438fa` と一致した。JSON 内の対象 SHA、リポジトリ、Run、試行、3ケースの結果を検証。端末取り込みと補助実Runは別工程。
+- Phase G/H / SD-05・07。IPA [53274907503](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53274907503) 試行1、Job 164983967271。Step 3/7/13/14/16–19 の保存・Tokenizer・分割・会話復旧・arm64ビルド・ORT依存・IPA検査・アップロードが成功。Step 11 はキャッシュ保存をスキップ。成果物 [18455873347](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53274907503/artifacts/18455873347) の ZIP、IPA の付属 SHA-256 `88c5366e86f8e5855015194f093a2deed874f469c28c2099d8a51dfed2187abd`、IPA ZIP の CRC、Bundle ID、arm64 Mach-O ヘッダーを確認。診断用の小型 ONNX 3個を確認し、q4f16グラフ・外部重みの内包は検出されなかった。実機インストール未実施。
+- 工程 09-04。公開親 Pages のビルド識別子へのローカル HTTP は 403。既存の公開検証 Run 51752669600 は過去の公開版で成功。現在の同一公開ビルドの smoke としては未集計。アクセス申請中の中断後、環境の追加許可ホストは空と確認した。
+
+### 04-02〜07 — 調査と原因候補に結び付く実行時再現依頼
+
+- Phase E / SD-02・04 / E-REPRO。開始 `344524d5e5a676ad672d0b6ad52f7ac62ab8cdfc`、実装 `890f191c33e6e7fe43bda6f0b496c4905c52ce13`。対象は `AgentTaskState`、`AgentActionsReader`、`AgentApplicationAutonomy`、`AgentTaskBrowser`、`isolated-typecheck.py` と `AgentCoreCheck`。
+- アプリには既存の管理者用 `readOnlyBoundary.swift` ケースを登録。対象 Swift パス、終了コード、出力ハッシュをそのケースに固定。現在の独立調査で記録された原因候補、タスク、調査、リポジトリ、対象 SHA、元の失敗 Run・試行を保存してから JSON をプレビューする。依頼の再作成時には同じ ID を返す。既存のワークフローの30秒と1 MiBの実行時上限を使用する。
+- 補助 Run の JSON 取り込みでは既存の Workflow・Run・試行・SHA・成果物バイト照合の後、保存済み依頼との完全一致と現在の調査・原因候補・失敗証跡を確認。成功した再現だけを候補に参考証跡として関連付ける。旧チェックポイント内の参考証跡は読込可能。未紐付けの実行時 JSON の新規取り込みは拒否する。コンパイラ依頼と補助・必須 CI の区分は既存経路を使用。
+- ローカル Swift 構文解析と Python の依頼契約検査（新旧正常入力と9拒否入力）が成功。追加 Core 検証は依頼の再起動後の保持、別 Workflow、未紐付け、ハーネス差し替え、未再現、必須証跡と候補の独立を対象とする。任意の障害への登録ケース拡充、管理者承認済みの実Run、端末取り込み、旧調査の新規依頼には調査の再開始が必要。SD-04 は部分実装。
+- 03。旧 Core 18437309294、18439580191、18439136949 も ZIP を取得。各 ZIP の API SHA-256、JSON の成果物名 SHA-256、対象 SHA・Run・試行1、固定3ケースを確認した。
+- 09-04。既存の公開検証 Job のみを再実行し、公開 Pages の cross-site smoke が成功。[Run 51752669600 試行2 / public-verification 164987293763](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51752669600/attempts/2)。実ログで公開親・子3つ・Workers のビルド `1b936f968e6eef323c2a310a493bd8f15a5fdbb2` と protocol 3、JSPI/Asyncify の logits・状態、予算拒否と逐次解放、A/B/C/D の2ステップ出力、OPFS 保全を確認。デプロイ Job は全てスキップ。これは公開中の Web ビルドの証跡。
+- `890f191` の [IPA 53275625675](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53275625675) は成功、成果物 18456373069。Core 53275625703 はコンパイル後の実行で `staleApproval`、Step 3 失敗。Core fixture の通常自動書き込み対象を特別承認ファイル `AgentPermission.swift` に変えたことが既存ガードに反した。通常 fixture の対象を戻し、実行時再現候補だけをきり分けた修正 `737617ba45ed5702d45e4aa73e2e7c2e7e97a8e9` を反映した。製品の保護ガードは従来どおり。
+- 05-01・06・07 / Phase A/D/E / SD-07 / A-CHECKPOINT・A-RECOVERY。実装 `e84bb4f7622be68f93445c0b4a7cbba6ee731318`。チェックポイント保存の段階別障害注入をストアで利用できるようにし、送信前の保存失敗、GitHub 応答消失と照合保存失敗、Actions dispatch 応答消失と照合保存失敗、最終照合中断と回復保存失敗を Core に追加。再試行後の消費回数・操作ID・重複送信・成功証跡の有無を検査する。Planner・Coder・Reviewer・Guardian・Debugger は模擬タイムアウトを注入し、再読込後の試行と既存承認・証跡を検査する。構文解析済み。修正版 `737617b` の Core 53276091670 / IPA 53276091661 で検証する。実モデル生成、実際の OS 強制終了、全障害連鎖の網羅は残存。
