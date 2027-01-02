@@ -636,10 +636,21 @@ struct AgentTaskState: Codable {
                 throw AgentStateError.missingEvidence
             }
         }
-        guard evidenceRevision == currentRevision, hasCompletionEvidence(for: currentRevision) else {
+        guard evidenceRevision == currentRevision, hasCompletionEvidence(for: currentRevision),
+              autonomy == nil || hasFinalActionsEvidence(for: currentRevision) else {
             throw AgentStateError.missingEvidence
         }
         phase = .completed
+    }
+
+    func hasFinalActionsEvidence(for revision: String) -> Bool {
+        guard evidenceRevision == revision, !requirements.isEmpty else { return false }
+        let references = Set(requirements.compactMap { evidence[$0] })
+        guard requirements.allSatisfy({ evidence[$0] != nil }) else { return false }
+        return history.contains {
+            $0.kind == .finalAudit && $0.revision == revision && $0.outcome == "passed" &&
+            references.isSubset(of: Set($0.evidence))
+        }
     }
 
     private func hasCompletionEvidence(for revision: String) -> Bool {
@@ -724,13 +735,32 @@ struct AgentTaskState: Codable {
         phase = .investigating
     }
 
+    func compilerReproductionRequest() throws -> AgentCompilerReproductionRequest {
+        guard independentInvestigation == true, phase == .investigating,
+              let authorization = autonomy, let workflow = executionSettings?.reproductionWorkflow, workflow > 0,
+              let context = repairContext, context.workID == activeWorkID,
+              let diagnostic = context.diagnostics?.first(where: {
+                  $0.category == "compiler error" && authorization.allows($0.path)
+              }) else { throw AgentStateError.missingEvidence }
+        let declared = Set(instruction?.requirements.flatMap(\.paths) ?? [])
+        let paths = try authorization.developmentPaths(declared: declared)
+        let request = AgentCompilerReproductionRequest(revision: context.revision, paths: paths,
+            path: diagnostic.path, line: diagnostic.line, signature: diagnostic.signature)
+        guard request.valid else { throw AgentStateError.missingEvidence }
+        return request
+    }
+
     mutating func recordIsolatedEvidence(_ item: AgentIsolatedEvidence, target: AgentFindingTarget,
                                          workflow: Int) throws {
-        guard autonomy?.target == target, executionSettings?.workflow == workflow, item.valid,
+        guard let settings = executionSettings, autonomy?.target == target,
+              (item.request == nil ? settings.workflow : settings.reproductionWorkflow) == workflow, item.valid,
               item.repository.caseInsensitiveCompare(target.repository) == .orderedSame,
               gitOperations?.contains(where: {
                   $0.commit == item.revision && $0.repository == target.repository && $0.branch == target.branch
               }) == true else { throw AgentStateError.missingEvidence }
+        if let request = item.request {
+            guard try compilerReproductionRequest() == request else { throw AgentStateError.missingEvidence }
+        }
         var records = isolatedEvidence ?? []
         guard !records.contains(item) else { return }
         guard records.count < 32 else { throw AgentStateError.exhausted }

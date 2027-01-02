@@ -5,6 +5,7 @@ on:
     paths:
       - 'native/App/Agent*.swift'
       - 'native/tools/AgentCoreCheck.swift'
+      - '.github/axforge/isolated-runtime.sb'
       - '.github/workflows/native-agent-core.yml'
   workflow_dispatch:
 permissions:
@@ -29,13 +30,7 @@ jobs:
           mkdir "$scratch/source" "$scratch/home" "$scratch/tmp"
           git archive --format=tar "$GITHUB_SHA" native/App native/tools/AgentCoreCheck.swift |
             tar -xf - -C "$scratch/source"
-          cat > "$scratch/runtime.sb" <<'PROFILE'
-          (version 1)
-          (allow default)
-          (deny network*)
-          (deny file-write*)
-          (allow file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))
-          PROFILE
+          cp .github/axforge/isolated-runtime.sb "$scratch/runtime.sb"
           cd "$scratch/source"
           export TMPDIR="$scratch/tmp"
           swiftc native/App/AgentTaskState.swift native/App/AgentTaskStore.swift native/App/AgentPermission.swift native/App/AgentCoordinator.swift native/App/AgentRolePrompt.swift native/App/AgentInstruction.swift native/App/AgentWorkPlan.swift native/App/AgentFault.swift native/App/AgentKnowledge.swift native/App/AgentKnowledgeStore.swift native/App/AgentGitScope.swift native/App/AgentGitOperation.swift native/App/AgentGitWriter.swift native/App/AgentActionsReader.swift native/App/AgentGitReader.swift native/App/AgentGitCredentials.swift native/tools/AgentCoreCheck.swift -o "$scratch/agent-core-check"

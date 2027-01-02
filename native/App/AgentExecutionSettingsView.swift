@@ -7,6 +7,7 @@ struct AgentExecutionSettingsView: View {
 
     @State private var token = ""
     @State private var workflow = ""
+    @State private var reproductionWorkflow = ""
     @State private var checks: [String: AgentCheckBinding] = [:]
     @State private var retryStartupFailures = false
     @State private var allowDispatch = false
@@ -22,7 +23,8 @@ struct AgentExecutionSettingsView: View {
             workflowSHA256: AgentActionsDispatchPolicy.guardedWorkflowSHA256) : nil
         return AgentExecutionSettings(workflow: workflowID, job: "", step: "",
                                contextLimit: Int(context) ?? 0, maximumNewTokens: Int(generation) ?? 0,
-                               retryStartupFailures: retryStartupFailures, checksByRequirement: checks, dispatchPolicy: policy)
+                               retryStartupFailures: retryStartupFailures, checksByRequirement: checks, dispatchPolicy: policy,
+                               reproductionWorkflow: reproductionWorkflow.isEmpty ? nil : (Int(reproductionWorkflow) ?? 0))
     }
 
     var body: some View {
@@ -52,6 +54,11 @@ struct AgentExecutionSettingsView: View {
                     Text("要件ごとに実際に検証する既存のpushチェックを指定してください。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                Section("隔離再現の参考証跡") {
+                    TextField("手動実行する補助ワークフローID", text: $reproductionWorkflow).keyboardType(.numberPad)
+                    Text("必須チェックとは別に、保護済みの隔離再現ワークフローを指定できます。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 ForEach(requirementIDs.sorted(), id: \.self) { id in
                     Section(id) {
                         TextField("ジョブ名", text: binding(id, field: \.job))
@@ -74,6 +81,7 @@ struct AgentExecutionSettingsView: View {
             .onAppear {
                 guard let saved = report.executionSettings else { return }
                 workflow = String(saved.workflow)
+                reproductionWorkflow = saved.reproductionWorkflow.map { String($0) } ?? ""
                 checks = saved.resolveChecks(for: requirementIDs) ?? [:]
                 retryStartupFailures = saved.retryStartupFailures == true
                 allowDispatch = saved.dispatchPolicy != nil

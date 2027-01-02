@@ -4,6 +4,22 @@ enum AgentActionsError: Error {
     case denied, mismatchedRun, incompletePage
 }
 
+struct AgentCompilerReproductionRequest: Codable, Equatable, Sendable {
+    let revision: String
+    let paths: [String]
+    let path: String
+    let line: Int
+    let signature: String
+
+    var valid: Bool {
+        (1...32).contains(paths.count) && Set(paths).count == paths.count &&
+        paths.contains(path) && (1...1_000_000).contains(line) &&
+        revision.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil &&
+        signature.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil &&
+        paths.allSatisfy { $0.range(of: "^native/App/[A-Za-z][A-Za-z0-9_]*[.]swift$", options: .regularExpression) != nil }
+    }
+}
+
 struct AgentIsolatedEvidence: Codable, Equatable, Sendable {
     struct CaseResult: Codable, Equatable, Sendable {
         let scenario: String
@@ -25,16 +41,25 @@ struct AgentIsolatedEvidence: Codable, Equatable, Sendable {
     let remote: String
     let scenario: String
     var additionalCases: [CaseResult]? = nil
+    var request: AgentCompilerReproductionRequest? = nil
 
     enum CodingKeys: String, CodingKey {
         case schema, kind, repository, revision, run_id, run_attempt, result, remote
         case scenario = "case"
         case additionalCases = "additional_cases"
+        case request
     }
 
     var recordKey: String { "\(run_id)/\(run_attempt)/" + scenario }
 
     var valid: Bool {
+        guard schema == 1, run_id > 0, run_attempt > 0 else { return false }
+        if kind == "isolated-swift-typecheck" {
+            return scenario == "swift-compiler-diagnostic" && remote == "none" &&
+                ["reproduced", "not-reproduced"].contains(result) && additionalCases == nil &&
+                request?.valid == true && request?.revision == revision
+        }
+        guard request == nil else { return false }
         let others = additionalCases ?? []
         let allowed: Set<String> = ["wrong-actions-attempt", "changed-compiler-diagnostic"]
         return others.count == Set(others.map(\.scenario)).count &&
@@ -46,6 +71,7 @@ struct AgentIsolatedEvidence: Codable, Equatable, Sendable {
 }
 
 actor AgentActionsReader {
+    static let auxiliaryCompilerJob = "Auxiliary Swift diagnostic reproduction"
     struct Run: Codable, Sendable {
         let id: Int
         let workflow_id: Int
@@ -298,8 +324,17 @@ actor AgentActionsReader {
             throw AgentActionsError.denied
         }
         let selected = try await run(id: evidence.run_id, workflow: workflow, revision: evidence.revision)
-        guard selected.run_attempt == evidence.run_attempt, selected.status == "completed",
+        guard (evidence.request == nil || selected.event == "workflow_dispatch"),
+              selected.run_attempt == evidence.run_attempt, selected.status == "completed",
               selected.conclusion == "success" else { throw AgentActionsError.mismatchedRun }
+        if evidence.request != nil {
+            let jobs = try await jobs(for: selected, revision: evidence.revision)
+            guard jobs.count == 1, let job = jobs.first, job.name == Self.auxiliaryCompilerJob,
+                  job.status == "completed", job.conclusion == "success",
+                  job.steps?.contains(where: {
+                      $0.name == "Typecheck in the isolated runner" && $0.status == "completed" && $0.conclusion == "success"
+                  }) == true else { throw AgentActionsError.denied }
+        }
         let name = "isolated-core-evidence-a\(evidence.run_attempt)-" + AgentGitOperation.digest(data)
         let listed = try await artifacts(runID: selected.id, workflow: workflow, revision: selected.head_sha)
         let current = try await run(id: selected.id, workflow: workflow, revision: selected.head_sha)
@@ -338,6 +373,7 @@ actor AgentActionsReader {
             throw AgentActionsError.denied
         }
         let jobs = try await jobs(for: selected, revision: revision)
+        guard !jobs.contains(where: { $0.name == Self.auxiliaryCompilerJob }) else { throw AgentActionsError.denied }
         return try requirements.mapValues { requirement in
             let matchingJobs = jobs.filter { $0.name == requirement.job }
             guard matchingJobs.count == 1, let job = matchingJobs.first, job.status == "completed",

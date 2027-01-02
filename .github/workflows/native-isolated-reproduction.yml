@@ -1,0 +1,43 @@
+name: AxForge isolated reproduction
+on:
+  workflow_dispatch:
+    inputs:
+      reproduction_request:
+        description: "AxForge JSON request for a pinned Swift compiler diagnostic"
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    name: Auxiliary Swift diagnostic reproduction
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Typecheck in the isolated runner
+        id: isolated
+        shell: bash
+        env:
+          AXFORGE_REPRODUCTION_REQUEST: ${{ inputs.reproduction_request }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          scratch="$(mktemp -d "$RUNNER_TEMP/axforge-repro.XXXXXX")"
+          scratch="$(cd "$scratch" && pwd -P)"
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir "$scratch/source" "$scratch/home" "$scratch/tmp"
+          git archive --format=tar "$GITHUB_SHA" native/App | tar -xf - -C "$scratch/source"
+          cp .github/axforge/isolated-runtime.sb "$scratch/runtime.sb"
+          mkdir -p "$RUNNER_TEMP/axforge-evidence"
+          output="$RUNNER_TEMP/axforge-evidence/isolated-core.json"
+          python3 .github/axforge/isolated-typecheck.py "$scratch" "$output"
+          digest="$(shasum -a 256 "$output" | cut -d ' ' -f 1)"
+          printf 'artifact=isolated-core-evidence-a%s-%s\n' "$GITHUB_RUN_ATTEMPT" "$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.isolated.outputs.artifact }}
+          path: ${{ runner.temp }}/axforge-evidence/isolated-core.json
+          if-no-files-found: error

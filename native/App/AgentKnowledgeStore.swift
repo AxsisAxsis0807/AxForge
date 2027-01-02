@@ -73,7 +73,7 @@ actor AgentKnowledgeStore {
         _ = try AgentKnowledgeIndex(entries: entries)
         let data = try JSONEncoder().encode(entries)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: file, options: .atomic)
+        try AgentCheckpointFile.replace(data, at: file)
     }
 
     func index() throws -> AgentKnowledgeIndex {

@@ -76,6 +76,7 @@ private struct AgentTaskReportView: View {
     @State private var findingToApprove: AgentFinding?
     @State private var confirmIndependent = false
     @State private var importingIsolatedEvidence = false
+    @State private var reproductionRequest: String?
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -210,6 +211,13 @@ private struct AgentTaskReportView: View {
                 Section("独立原因究明") {
                     Button("失敗証跡から原因候補を取得") { independentAction(nil) }
                         .disabled(acting || runningAutonomy)
+                    if report.executionSettings?.reproductionWorkflow != nil {
+                        Button("隔離再現の入力を作成") { prepareReproduction() }
+                            .disabled(acting || runningAutonomy)
+                        if let reproductionRequest {
+                            ShareLink("手動ワークフロー用JSONを共有", item: reproductionRequest)
+                        }
+                    }
                 }
             }
             if !report.findings.isEmpty {
@@ -314,6 +322,21 @@ private struct AgentTaskReportView: View {
             Button("タスクを停止", role: .destructive) { perform(.stop) }
         } message: {
             Text("送信済みのGitHub操作やActions Runは別途照合されます。")
+        }
+    }
+
+    @MainActor private func prepareReproduction() {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        reproductionRequest = nil
+        actionError = nil
+        Task { @MainActor in
+            defer { acting = false }
+            do {
+                reproductionRequest = try await AgentApplicationAutonomy.shared.exportCompilerReproduction(taskID: report.taskID)
+            } catch {
+                actionError = "承認済みファイルとコンパイラ診断を照合できませんでした。"
+            }
         }
     }
 

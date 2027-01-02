@@ -184,6 +184,7 @@ struct AgentCheckBinding: Codable, Sendable {
     var step = ""
 
     var isValid: Bool {
+        job != AgentActionsReader.auxiliaryCompilerJob &&
         !job.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !step.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -198,10 +199,12 @@ struct AgentExecutionSettings: Codable, Sendable {
     var retryStartupFailures: Bool? = nil
     var checksByRequirement: [String: AgentCheckBinding]? = nil
     var dispatchPolicy: AgentActionsDispatchPolicy? = nil
+    var reproductionWorkflow: Int? = nil
 
     var isValid: Bool {
         workflow > 0 && (1...262_144).contains(contextLimit) && (1...contextLimit).contains(maximumNewTokens) &&
-        (dispatchPolicy.map { $0.isValid && $0.workflow == workflow } ?? true)
+        (dispatchPolicy.map { $0.isValid && $0.workflow == workflow } ?? true) &&
+        (reproductionWorkflow.map { $0 > 0 && $0 != workflow } ?? true)
     }
 
     func resolveChecks(for requirements: Set<String>) -> [String: AgentCheckBinding]? {

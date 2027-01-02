@@ -1,6 +1,32 @@
 import Foundation
 import Darwin
 
+enum AgentCheckpointFile {
+    static func replace(_ data: Data, at destination: URL) throws {
+        // Foundation's atomic write can use an OS replacement directory outside the
+        // allowed scratch directory. A same-directory rename provides atomic visibility.
+        let temporary = destination.deletingLastPathComponent()
+            .appendingPathComponent(".axforge-" + UUID().uuidString)
+        try data.write(to: temporary, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let handle = try FileHandle(forWritingTo: temporary)
+        do {
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        let result = temporary.withUnsafeFileSystemRepresentation { source in
+            destination.withUnsafeFileSystemRepresentation { target in
+                guard let source, let target else { return EINVAL }
+                return Darwin.rename(source, target) == 0 ? 0 : errno
+            }
+        }
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
+    }
+}
+
 struct AgentStopReport: Codable {
     let taskID: UUID
     let source: AgentInstruction.Source?
@@ -187,7 +213,7 @@ actor AgentTaskStore {
 
     private func persist(_ state: AgentTaskState) throws {
         let data = try JSONEncoder().encode(state)
-        try data.write(to: location(state.id), options: .atomic)
+        try AgentCheckpointFile.replace(data, at: location(state.id))
     }
 
     func load(_ id: UUID) throws -> AgentTaskState {

@@ -56,6 +56,14 @@ actor AgentApplicationAutonomy {
             approval: AgentRepairApproval(finding: finding, taskID: taskID), writer: writer)
     }
 
+    func exportCompilerReproduction(taskID: UUID) async throws -> String {
+        let state = try await AgentTaskStore.application.load(taskID)
+        let request = try state.compilerReproductionRequest()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(request), as: UTF8.self)
+    }
+
     func importIsolatedEvidence(taskID: UUID, data: Data) async throws {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID
@@ -68,11 +76,16 @@ actor AgentApplicationAutonomy {
         let scope = AgentGitScope(repository: authorization.target.repository, branch: authorization.target.branch,
                                   allowedDirectories: authorization.directories.sorted(),
                                   allowedFiles: authorization.filePaths.sorted())
-        let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [settings.workflow], token: token)
-        let evidence = try await actions.verifyIsolatedEvidence(data, workflow: settings.workflow)
+        guard (1...8192).contains(data.count) else { throw AgentActionsError.denied }
+        let candidate = try JSONDecoder().decode(AgentIsolatedEvidence.self, from: data)
+        guard let workflow = candidate.request == nil ? settings.workflow : settings.reproductionWorkflow else {
+            throw AgentStateError.missingEvidence
+        }
+        let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [workflow], token: token)
+        let evidence = try await actions.verifyIsolatedEvidence(data, workflow: workflow)
         try Task.checkCancellation()
         try await AgentTaskStore.application.update(taskID) {
-            try $0.recordIsolatedEvidence(evidence, target: authorization.target, workflow: settings.workflow)
+            try $0.recordIsolatedEvidence(evidence, target: authorization.target, workflow: workflow)
         }
     }
 
@@ -186,6 +199,26 @@ actor AgentApplicationAutonomy {
                 } else {
                     return result
                 }
+            case .quiescent(.readyForFinalAudit):
+                let current = try await writer.currentHEAD()
+                let latest = try await AgentTaskStore.application.load(taskID)
+                let target = AgentFindingTarget(repository: scope.repository, branch: scope.branch)
+                guard try latest.nextAutonomousStep(revision: current, target: target) == .readyForFinalAudit else {
+                    throw AgentStateError.missingEvidence
+                }
+                if !latest.hasFinalActionsEvidence(for: current) {
+                    guard let finalRun = latest.actionsObservations?.last(where: {
+                        $0.revision == current && $0.workflow == settings.workflow &&
+                        $0.run?.status == "completed" && $0.run?.conclusion == "success"
+                    })?.run else { return result }
+                    let requiredChecks = checks.filter { latest.requirements.contains($0.key) }
+                    guard Set(requiredChecks.keys) == latest.requirements else { throw AgentStateError.missingEvidence }
+                    try await AgentCoordinator.application.verifyActions(taskID: taskID, actions: actions,
+                        runID: finalRun.id, workflow: settings.workflow, revision: current,
+                        requirements: requiredChecks, finalAudit: true)
+                }
+                try await AgentCoordinator.application.complete(taskID: taskID, writer: writer)
+                return .quiescent(.inactive)
             case .waitingForActions:
                 let now = DispatchTime.now().uptimeNanoseconds
                 let started = waitingSince ?? now

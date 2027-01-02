@@ -1033,6 +1033,16 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     try await coordinator.advanceAutonomousCheckpoint(taskID: id, step: .finishWork, revision: newRevision, target: target)
     let audited = try await coordinator.inspectAutonomousTask(taskID: id, revision: newRevision, target: target)
     precondition(audited.step == .readyForFinalAudit)
+    do {
+        try await coordinator.complete(taskID: id, writer: writer)
+        fatalError("Completed autonomous task with work-unit evidence alone")
+    } catch AgentStateError.missingEvidence {}
+    try await coordinator.verifyActions(taskID: id, actions: repairedCI, runID: 72, workflow: 80,
+        revision: newRevision, requirements: ["A": .init(job: "build", step: "Check")], finalAudit: true)
+    try await coordinator.complete(taskID: id, writer: writer)
+    let completed = try await store.load(id)
+    precondition(completed.phase == .completed)
+
 
 }
 

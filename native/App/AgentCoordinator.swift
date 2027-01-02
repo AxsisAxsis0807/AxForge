@@ -555,7 +555,13 @@ actor AgentCoordinator {
                        finalAudit: Bool) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
-        defer { busy = false }
+        controlledTask = taskID
+        interruptionRequested = false
+        defer {
+            controlledTask = nil
+            interruptionRequested = false
+            busy = false
+        }
         guard revision.utf8.count == 40,
               revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw AgentCoordinatorError.denied
@@ -571,6 +577,7 @@ actor AgentCoordinator {
             evidence = try await actions.evidence(runID: runID, workflow: workflow, revision: revision,
                                                   requirements: requirements)
             try Task.checkCancellation()
+            guard !interruptionRequested else { throw CancellationError() }
         } catch {
             try await store.update(taskID) { state in
                 try state.recordOutcome(AgentHistoryEntry(kind: kind, attempt: count, revision: revision,
