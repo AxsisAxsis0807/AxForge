@@ -608,3 +608,5 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 会話生成中は約1秒間隔で取得済み本文を未完了として原子的に保存する。次回起動時はその本文を閲覧でき、自動で生成や書き込みを再実行しない。保存異常は当該生成経路を停止する。保存済み入力とORTのトークン再生を用いる明示再開は残る。
 - 要件候補と出典の実装 `b6b50dd3ecf6ecfd8979c63c5c46274ecbad3258`。CI確認時点は Native agent core checks 53222690798 (in_progress)、Native IPA 53222690812 (in_progress)。iPhone 16eの端末比較は引き続き未検証。
 - 会話の「関連するタスク」から、保存時に同じ会話IDを記録したタスクを既存タスク画面で開ける。旧タスクは全タスク一覧から引き続き開ける。作業対象は引き続き既存のリポジトリ・ブランチ承認で確認する。プロジェクト単位の設定とRAGの紐付けは残る。
+- 会話本文の途中保存 `ecb79c985793bbe2aef1ef0d0e3052cefd6bc369` のIPA `53222749023` は後続Runで置き換わりキャンセル。会話とタスク導線を含む実装 `b0d13f6608077c10c2b74eaaefbfb472837e2056` でまとめて検証する。記録時点の [Native agent core checks 53222815802](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53222815802) は `in_progress`、[Native IPA 53222815747](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53222815747) は `pending`。
+- 再開時は上記CIの結果を確認し、`AgentDocumentTaskView.swift` の意味別抽出とGuardianの照合、`NativeConversationLibraryView.swift` の明示再開、安定したプロジェクト参照によるRAG・権限の統合を進める。全要求単位の照合は開始条件を満たしていない。仮完成未達、No-Go。
