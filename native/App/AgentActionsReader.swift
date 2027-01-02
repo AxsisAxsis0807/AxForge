@@ -34,6 +34,28 @@ struct AgentRuntimeReproductionRequest: Codable, Equatable, Sendable {
     static let boundaryHarness = "readOnlyBoundary.swift"
     static let boundaryPath = "native/App/AgentPermission.swift"
     static let boundaryOutput = "646489215d70991724002ea91e0bcf283d40a99ad952d8d6d112d0930acd862e"
+    static let catalogPath = ".github/axforge/reproduction-host/catalog.json"
+
+    struct Registration: Decodable, Sendable {
+        let paths: [String]
+        let harness: String
+        let exit_code: Int
+        let output_sha256: String
+
+        static let boundary = Self(paths: [AgentRuntimeReproductionRequest.boundaryPath],
+                                   harness: AgentRuntimeReproductionRequest.boundaryHarness,
+                                   exit_code: 0, output_sha256: AgentRuntimeReproductionRequest.boundaryOutput)
+
+        static func select(from data: Data?, for path: String) throws -> Self {
+            if data == nil, path == AgentRuntimeReproductionRequest.boundaryPath { return .boundary }
+            guard let data, (1...32_768).contains(data.count) else { throw AgentStateError.missingEvidence }
+            let cases = try JSONDecoder().decode([Self].self, from: data)
+            guard (1...64).contains(cases.count) else { throw AgentStateError.missingEvidence }
+            let matching = cases.filter { $0.paths.first == path }
+            guard matching.count == 1, let selected = matching.first else { throw AgentStateError.missingEvidence }
+            return selected
+        }
+    }
 
     let revision: String
     let paths: [String]

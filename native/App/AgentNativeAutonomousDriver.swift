@@ -67,12 +67,7 @@ extension AgentCoordinator {
             case .runRole(let role):
                 component = .inference
                 try await prepareAutonomousInference()
-                switch role {
-                case .coder: component = .coder
-                case .reviewer: component = .reviewer
-                case .guardian: component = .guardian
-                default: component = .coordinator
-                }
+                component = .init(role: role)
                 guard try await executeNextAutonomousRole(taskID: taskID, writer: writer, sourcePaths: policy.sourcePaths,
                                                           contextLimit: policy.contextLimit,
                                                           maximumNewTokens: policy.maximumNewTokens,
@@ -155,17 +150,24 @@ extension AgentCoordinator {
                                                                target: target, failures: failures, diagnostics: diagnostics)
                         return .advanced
                     }
+                    component = .tester
                     try await verifyActions(taskID: taskID, actions: actions, runID: run.id, workflow: policy.workflow,
                                             revision: revision, requirements: checks, finalAudit: false)
                 }
+                component = .gitHub
                 let latest = try await writer.currentHEAD()
                 guard latest == revision else { throw AgentStateError.staleApproval }
+                component = .checkpoint
                 try await advanceAfterAutonomousVerification(taskID: taskID, operationID: operationID,
                                                               revision: latest, target: target, required: state.requirements)
             case .waitingForReconciliation, .waitingForReview, .readyForFinalAudit, .inactive:
                 return .quiescent(state.step)
             }
             return .advanced
+        } catch let failure as AgentRoleCheckpointFailure {
+            try? await recordAutonomousFault(taskID: taskID, component: .init(role: failure.role),
+                                              kind: failure.roleKind, checkpointKind: failure.checkpointKind)
+            throw failure
         } catch {
             // Never replace the original failure or a corrupt checkpoint if recording fails.
             try? await recordAutonomousFault(taskID: taskID, component: component, kind: AgentTaskFault.classify(error))

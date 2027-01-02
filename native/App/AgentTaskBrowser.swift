@@ -284,9 +284,8 @@ private struct AgentTaskReportView: View {
                             }
                             if report.independentInvestigation == true,
                                report.phase == .investigating || report.phase == .repairApproval,
-                               report.executionSettings?.reproductionWorkflow != nil,
-                               finding.path == AgentRuntimeReproductionRequest.boundaryPath {
-                                Button("読み取り専用境界の実行時再現を準備") {
+                               report.executionSettings?.reproductionWorkflow != nil {
+                                Button("登録済みの実行時再現を準備") {
                                     prepareRuntimeReproduction(finding.id)
                                 }
                                 .disabled(acting || runningAutonomy)
@@ -331,6 +330,9 @@ private struct AgentTaskReportView: View {
                             LabeledContent("発生工程", value: fault.phase.taskLabel)
                             LabeledContent("再開地点", value: fault.resumePhase.taskLabel)
                             LabeledContent("未確定の操作", value: String(fault.pendingOperationIDs.count))
+                            if let checkpointKind = fault.checkpointKind {
+                                LabeledContent("同時に発生した保存障害", value: checkpointKind.rawValue)
+                            }
                             Text(fault.recovery.rawValue).foregroundStyle(.secondary)
                         }
                     }
@@ -650,6 +652,8 @@ private struct AgentTaskReportView: View {
             }
         } catch is CancellationError {
             executionMessage = "この画面での連続実行を中断しました。"
+        } catch let failure as AgentRoleCheckpointFailure {
+            executionMessage = failure.localizedDescription
         } catch AgentStateError.staleApproval {
             executionMessage = "対象HEAD・作業範囲・個別承認を確認してください。"
         } catch {

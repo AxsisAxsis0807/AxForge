@@ -68,8 +68,14 @@ actor AgentApplicationAutonomy {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID
         defer { runningTask = nil }
+        let state = try await AgentTaskStore.application.load(taskID)
+        let source = try state.runtimeReproductionSource(findingID: findingID)
+        let writer = try await investigationWriter(taskID: taskID)
+        let catalog = try await writer.remote.file(path: AgentRuntimeReproductionRequest.catalogPath, revision: source.revision)
+        let registration = try AgentRuntimeReproductionRequest.Registration.select(from: catalog, for: source.path)
         let request = try await AgentTaskStore.application.update(taskID) {
-            try $0.prepareRuntimeReproduction(findingID: findingID)
+            try $0.prepareRuntimeReproduction(findingID: findingID, registration: registration,
+                                              catalogRevision: source.revision)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -151,6 +157,14 @@ actor AgentApplicationAutonomy {
         runningTask = taskID
         defer { runningTask = nil }
         let state = try await AgentTaskStore.application.load(taskID)
+        if state.roleAttempts?.contains(where: { $0.result == .pending }) == true {
+            _ = try await AgentTaskStore.application.recoverRoleAttempt(taskID)
+            return .quiescent(.inactive)
+        }
+        if state.readOnlyActionsAudit != nil {
+            _ = try await AgentTaskStore.application.recoverReadOnlyActionsAudit(taskID)
+            return .quiescent(.inactive)
+        }
         guard let authorization = state.autonomy, let settings = state.executionSettings,
               let bindings = settings.resolveChecks(for: authorization.requirements), let instruction = state.instruction,
               let token = try await AgentGitCredentials().load(repository: authorization.target.repository) else {

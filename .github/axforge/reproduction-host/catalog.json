@@ -1,0 +1,14 @@
+[
+  {
+    "paths": ["native/App/AgentPermission.swift"],
+    "harness": "readOnlyBoundary.swift",
+    "exit_code": 0,
+    "output_sha256": "646489215d70991724002ea91e0bcf283d40a99ad952d8d6d112d0930acd862e"
+  },
+  {
+    "paths": ["native/App/AgentInstruction.swift"],
+    "harness": "documentSourceGap.swift",
+    "exit_code": 0,
+    "output_sha256": "b0164e713268e6db22332ed38453fc7fe6d0dd25f254209f1bb770ae8610d3ef"
+  }
+]

@@ -9,7 +9,7 @@ enum AgentOperation: String, Codable {
     case read, localReadOnlyTest, proposePatch, writeBranch, triggerCI, deploy, merge
 }
 
-enum AgentRole: String, Codable {
+enum AgentRole: String, Codable, Sendable {
     case planner, coder, reviewer, guardian, debugger, tester, git, memory
 }
 

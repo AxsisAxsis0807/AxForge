@@ -480,9 +480,11 @@ import Foundation
         require(didRecover)
         let recovered = try await store.load(recoveryID)
         require(recovered.roleAttempts?.count == 1 && recovered.roleAttempts?.first?.result == .interrupted)
-        require(recovered.phase == .implementing && recovered.activeWorkID == firstID)
+        require(recovered.phase == .paused && recovered.resumePhase == .implementing && recovered.activeWorkID == firstID)
+        require(recovered.faults?.last?.component == .coder && recovered.faults?.last?.kind == .interrupted)
         let didRecoverAgain = try await otherStore.recoverRoleAttempt(recoveryID)
         require(!didRecoverAgain)
+        try await coordinator.control(taskID: recoveryID, .resume)
         var interruptedAudit = try AgentTaskState(requirements: ["A"], limits: limits)
         try interruptedAudit.transition(to: .planning)
         try interruptedAudit.transition(to: .implementing)
@@ -1030,6 +1032,33 @@ private func checkRoleGenerationFault(checkpoint: AgentTaskState, role: AgentRol
     precondition(attempts.dropLast().map(\.id) == (checkpoint.roleAttempts ?? []).map(\.id))
     precondition(attempts.dropLast().map(\.result) == (checkpoint.roleAttempts ?? []).map(\.result))
     precondition(failed.gitOperations?.count == checkpoint.gitOperations?.count)
+    if role == .reviewer {
+        let marker = location.appendingPathComponent("inject-save-failure")
+        let failedStore = AgentTaskStore(directory: location) { stage in
+            if stage == .rename && FileManager.default.fileExists(atPath: marker.path) {
+                throw POSIXError(.ENOSPC)
+            }
+        }
+        do {
+            _ = try await AgentCoordinator(store: failedStore).executeRole(taskID: checkpoint.id,
+                workID: workID, role: role, revision: revision, phase: checkpoint.phase,
+                requirements: ["A"], patchID: patchID) {
+                    try Data().write(to: marker)
+                    throw URLError(.timedOut)
+                }
+            fatalError("Accepted a timed-out review without a durable outcome")
+        } catch let failure as AgentRoleCheckpointFailure {
+            precondition(failure.roleKind == .timedOut && failure.checkpointKind == .unavailable)
+        }
+        let pending = try await reopened.load(checkpoint.id)
+        precondition(pending.roleAttempts?.last?.result == .pending && pending.evidence == failed.evidence)
+        try FileManager.default.removeItem(at: marker)
+        let recovered = try await reopened.recoverRoleAttempt(checkpoint.id)
+        let paused = try await reopened.load(checkpoint.id)
+        precondition(recovered && paused.phase == .paused &&
+                     paused.roleAttempts?.count == attempts.count + 1 &&
+                     paused.roleAttempts?.last?.result == .interrupted)
+    }
 }
 
 private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitScope, revision: String,

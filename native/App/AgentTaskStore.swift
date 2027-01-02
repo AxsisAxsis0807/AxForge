@@ -263,7 +263,11 @@ actor AgentTaskStore {
         let state = try load(id)
         guard let attempt = state.roleAttempts?.first(where: { $0.result == .pending }) else { return false }
         return try update(id) { state in
+            state.recordFault(component: .init(role: attempt.role), kind: .interrupted)
             try state.finishRole(attempt.id, result: .interrupted)
+            if [.planning, .implementing, .verifying, .reviewing, .investigating].contains(state.phase) {
+                try state.pause()
+            }
             return true
         }
     }
@@ -317,8 +321,9 @@ actor AgentTaskStore {
     }
 
     func recoverUnfinishedRoles() throws -> Int {
-        var failures = 0
-        for report in try reports().reports where report.roleAttempts?.contains(where: { $0.result == .pending }) == true {
+        let listing = try reports()
+        var failures = listing.unreadable
+        for report in listing.reports where report.roleAttempts?.contains(where: { $0.result == .pending }) == true {
             do {
                 _ = try recoverRoleAttempt(report.taskID)
             } catch AgentCoordinatorError.busy {
@@ -327,7 +332,7 @@ actor AgentTaskStore {
                 failures += 1
             }
         }
-        for report in try reports().reports where report.readOnlyActionsAudit != nil {
+        for report in listing.reports where report.readOnlyActionsAudit != nil {
             do {
                 try recoverReadOnlyActionsAudit(report.taskID)
             } catch AgentCoordinatorError.busy {

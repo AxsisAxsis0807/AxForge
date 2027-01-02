@@ -101,7 +101,8 @@ struct AgentTaskState: Codable {
         workPlan = plan
     }
 
-    mutating func recordFault(component: AgentTaskFault.Component, kind: AgentTaskFault.Kind) {
+    mutating func recordFault(component: AgentTaskFault.Component, kind: AgentTaskFault.Kind,
+                             checkpointKind: AgentTaskFault.Kind? = nil) {
         let pendingGit = (gitOperations ?? []).filter { $0.commit == nil }.map(\.id)
         let observations = actionsObservations ?? []
         let pendingRetries = observations.flatMap { $0.retries ?? [] }
@@ -112,12 +113,13 @@ struct AgentTaskState: Codable {
         let pendingRoles = (roleAttempts ?? []).filter { $0.result == .pending }.map(\.id)
         let recovery: AgentTaskFault.Recovery
         if !pendingGit.isEmpty || !pendingCI.isEmpty { recovery = .reconcileRemote }
-        else if component == .actions { recovery = .waitForVerification }
+        else if component == .actions || component == .tester { recovery = .waitForVerification }
         else if component == .inference { recovery = .inspectModel }
         else if kind == .deniedOrLimited { recovery = .inspectConfiguration }
         else { recovery = .resumeFromCheckpoint }
         let incident = AgentTaskFault(id: UUID(), time: Date(), taskID: id, component: component, phase: phase,
-                                      kind: kind, candidateCause: nil, confirmedCause: nil, affectedWorkID: activeWorkID,
+                                      kind: kind, checkpointKind: checkpointKind, candidateCause: nil,
+                                      confirmedCause: nil, affectedWorkID: activeWorkID,
                                       relatedFiles: patchReview?.patch.changes.map(\.path) ?? [],
                                       availableFunctions: ["saved task browsing", "diagnostics", "settings"],
                                       lastVerifiedRevision: evidenceRevision,
@@ -811,35 +813,42 @@ struct AgentTaskState: Codable {
         return request
     }
 
-    private func runtimeReproductionContext(findingID: UUID) throws -> AgentRepairContext {
+    private func runtimeReproductionContext(findingID: UUID) throws -> (AgentRepairContext, String) {
         guard independentInvestigation == true, !hasPendingAttempt,
               phase == .investigating || phase == .repairApproval,
               let authorization = autonomy,
               let workflow = executionSettings?.reproductionWorkflow, workflow > 0,
               let first = independentFindingStart, (0...findings.count).contains(first),
               let finding = findings.dropFirst(first).first(where: { $0.id == findingID }),
-              finding.path == AgentRuntimeReproductionRequest.boundaryPath,
               authorization.allows(finding.path), finding.details?.target == authorization.target,
               let context = repairContext, context.workID == activeWorkID,
               context.revision == finding.revision,
               Set(finding.evidence).isSubset(of: context.evidenceReferences) else {
             throw AgentStateError.missingEvidence
         }
-        return context
+        return (context, finding.path)
     }
 
-    mutating func prepareRuntimeReproduction(findingID: UUID) throws -> AgentRuntimeReproductionRequest {
-        let context = try runtimeReproductionContext(findingID: findingID)
-        guard let investigationID = independentInvestigationID, let authorization = autonomy else {
+    func runtimeReproductionSource(findingID: UUID) throws -> (revision: String, path: String) {
+        let (context, path) = try runtimeReproductionContext(findingID: findingID)
+        return (context.revision, path)
+    }
+
+    mutating func prepareRuntimeReproduction(findingID: UUID,
+        registration: AgentRuntimeReproductionRequest.Registration = .boundary,
+        catalogRevision: String? = nil) throws -> AgentRuntimeReproductionRequest {
+        let (context, path) = try runtimeReproductionContext(findingID: findingID)
+        guard let investigationID = independentInvestigationID, let authorization = autonomy,
+              catalogRevision.map({ $0 == context.revision }) ?? true,
+              registration.paths.first == path, registration.paths.allSatisfy(authorization.allows) else {
             throw AgentStateError.missingEvidence
         }
         var requests = runtimeReproductionRequests ?? []
         if let existing = requests.first(where: { $0.binding?.findingID == findingID }) { return existing }
         guard requests.count < 32 else { throw AgentStateError.exhausted }
         let request = AgentRuntimeReproductionRequest(revision: context.revision,
-            paths: [AgentRuntimeReproductionRequest.boundaryPath],
-            harness: AgentRuntimeReproductionRequest.boundaryHarness, exit_code: 0,
-            output_sha256: AgentRuntimeReproductionRequest.boundaryOutput,
+            paths: registration.paths, harness: registration.harness, exit_code: registration.exit_code,
+            output_sha256: registration.output_sha256,
             binding: .init(requestID: UUID(), taskID: id, investigationID: investigationID,
                 findingID: findingID, repository: authorization.target.repository,
                 failureRunID: context.runID, failureRunAttempt: context.runAttempt))
@@ -867,9 +876,11 @@ struct AgentTaskState: Codable {
                   runtimeReproductionRequests?.contains(runtime) == true else {
                 throw AgentStateError.missingEvidence
             }
-            let context = try runtimeReproductionContext(findingID: binding.findingID)
+            let (context, path) = try runtimeReproductionContext(findingID: binding.findingID)
             guard context.revision == runtime.revision, context.runID == binding.failureRunID,
-                  context.runAttempt == binding.failureRunAttempt else { throw AgentStateError.missingEvidence }
+                  context.runAttempt == binding.failureRunAttempt, runtime.paths.first == path,
+                  let authorization = autonomy,
+                  runtime.paths.allSatisfy(authorization.allows) else { throw AgentStateError.missingEvidence }
         }
         var records = isolatedEvidence ?? []
         guard !records.contains(item) else { return }

@@ -2,7 +2,20 @@ import Foundation
 
 struct AgentTaskFault: Codable, Sendable {
     enum Component: String, Codable, Sendable {
-        case planner, coder, reviewer, guardian, debugger, gitHub, actions, inference, knowledge, checkpoint, interface, coordinator
+        case planner, coder, reviewer, guardian, debugger, tester, gitHub, actions, inference, knowledge, checkpoint, interface, coordinator
+
+        init(role: AgentRole) {
+            switch role {
+            case .planner: self = .planner
+            case .coder: self = .coder
+            case .reviewer: self = .reviewer
+            case .guardian: self = .guardian
+            case .debugger: self = .debugger
+            case .tester: self = .tester
+            case .git: self = .gitHub
+            case .memory: self = .knowledge
+            }
+        }
     }
 
     enum Kind: String, Codable, Sendable {
@@ -19,6 +32,7 @@ struct AgentTaskFault: Codable, Sendable {
     let component: Component
     let phase: AgentPhase
     let kind: Kind
+    var checkpointKind: Kind? = nil
     let candidateCause: String?
     let confirmedCause: String?
     let affectedWorkID: UUID?
@@ -46,7 +60,19 @@ struct AgentTaskFault: Codable, Sendable {
             if (500...599).contains(status) { return .unavailable }
         }
         if let stateError = error as? AgentStateError, case .exhausted = stateError { return .exhausted }
+        if let storage = error as? POSIXError,
+           [.ENOSPC, .EIO, .EACCES, .EROFS].contains(storage.code) { return .unavailable }
         if error is AgentRolePromptError || error is DecodingError { return .invalidOutput }
         return .unknown
+    }
+}
+
+struct AgentRoleCheckpointFailure: LocalizedError {
+    let role: AgentRole
+    let roleKind: AgentTaskFault.Kind
+    let checkpointKind: AgentTaskFault.Kind
+
+    var errorDescription: String? {
+        "ロール \(role.rawValue) の中断後、チェックポイントを更新できませんでした。再開前に保存状態を照合してください。"
     }
 }

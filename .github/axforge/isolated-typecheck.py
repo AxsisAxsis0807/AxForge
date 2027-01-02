@@ -18,6 +18,19 @@ BOUND_RUNTIME = RUNTIME | {"binding"}
 BINDING_IDS = {"requestID", "taskID", "investigationID", "findingID"}
 HARNESS = re.compile(r"[A-Za-z][A-Za-z0-9_]*[.]swift")
 
+def require_registered_case(request, source):
+    catalog = source / ".github/axforge/reproduction-host/catalog.json"
+    if not catalog.is_file() or catalog.resolve() != catalog or catalog.stat().st_size > 32_768:
+        raise ValueError("Runtime reproduction catalog unavailable")
+    cases = json.loads(catalog.read_text(encoding="utf-8"))
+    if not isinstance(cases, list) or not 1 <= len(cases) <= 64:
+        raise ValueError("Invalid runtime reproduction catalog")
+    contract = {key: request[key] for key in RUNTIME - {"revision"}}
+    matching = [case for case in cases if isinstance(case, dict)
+                and isinstance(case.get("paths"), list) and case["paths"][:1] == request["paths"][:1]]
+    if len(matching) != 1 or matching[0] != contract or type(matching[0]["exit_code"]) is not int:
+        raise ValueError("Unregistered runtime case")
+
 
 def checked_request(raw, revision, source, repository=None):
     if not 0 < len(raw.encode("utf-8")) <= 8192:
@@ -47,10 +60,7 @@ def checked_request(raw, revision, source, repository=None):
                     or any(not isinstance(binding[key], str)
                            or str(uuid.UUID(binding[key])) != binding[key].lower() for key in BINDING_IDS)):
                 raise ValueError("Invalid runtime request binding")
-            if (request["paths"] != ["native/App/AgentPermission.swift"]
-                    or request["harness"] != "readOnlyBoundary.swift" or request["exit_code"] != 0
-                    or request["output_sha256"] != "646489215d70991724002ea91e0bcf283d40a99ad952d8d6d112d0930acd862e"):
-                raise ValueError("Unregistered runtime case")
+        require_registered_case(request, source)
     elif (request["path"] not in paths or type(request["line"]) is not int
           or not 1 <= request["line"] <= 1_000_000 or not isinstance(request["signature"], str)
           or not DIGEST.fullmatch(request["signature"])):

@@ -237,8 +237,10 @@ actor AgentCoordinator {
     }
 
     func recordAutonomousFault(taskID: UUID, component: AgentTaskFault.Component,
-                               kind: AgentTaskFault.Kind) async throws {
-        try await store.update(taskID) { state in state.recordFault(component: component, kind: kind) }
+                               kind: AgentTaskFault.Kind, checkpointKind: AgentTaskFault.Kind? = nil) async throws {
+        try await store.update(taskID) {
+            $0.recordFault(component: component, kind: kind, checkpointKind: checkpointKind)
+        }
     }
 
     func replanAfterAutonomousFailure(taskID: UUID, operationID: UUID, observationID: UUID,
@@ -492,8 +494,14 @@ actor AgentCoordinator {
             return proposal
         } catch {
             let result: AgentRoleAttemptRecord.Result = error is CancellationError ? .interrupted : .rejected
-            try await store.update(taskID) { state in
-                try state.finishRole(reservation.id, result: result)
+            let roleKind = AgentTaskFault.classify(error)
+            do {
+                try await store.update(taskID) { state in
+                    try state.finishRole(reservation.id, result: result)
+                }
+            } catch {
+                throw AgentRoleCheckpointFailure(role: role, roleKind: roleKind,
+                                                 checkpointKind: AgentTaskFault.classify(error))
             }
             throw error
         }
