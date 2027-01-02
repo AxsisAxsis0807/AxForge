@@ -171,8 +171,7 @@ import Foundation
         require(resumed.phase == .implementing && resumed.history.count == 1)
         let scope = AgentGitScope(repository: "owner/repository", branch: "native/phase1",
                                   allowedDirectories: ["native"])
-        let change = AgentGitFileChange(path: AgentRuntimeReproductionRequest.boundaryPath,
-                                        before: nil, after: Data("new".utf8))
+        let change = AgentGitFileChange(path: "native/App.swift", before: nil, after: Data("new".utf8))
         let operation = try AgentGitOperation(taskID: concurrentID, scope: scope, defaultBranch: "main",
                                               expectedHEAD: revision, observedHEAD: revision,
                                               phase: .implementing, changes: [change])
@@ -450,7 +449,7 @@ import Foundation
         let corruptBytes = Data("{".utf8)
         try corruptBytes.write(to: corrupt)
         do {
-            try await reportStore.update(corruptID) { _ in fatalError("Mutated unreadable checkpoint") }
+            try await reportStore.update(corruptID) { _ -> Void in fatalError("Mutated unreadable checkpoint") }
             fatalError("Updated unreadable checkpoint")
         } catch is DecodingError {}
         let listing = try await reportStore.reports()
@@ -633,7 +632,8 @@ import Foundation
                                                         requirements: [sourceRequirement]))
         let originalAuthorization = AgentAutonomyAuthorization(
             target: AgentFindingTarget(repository: scope.repository, branch: scope.branch),
-            directories: [], filePaths: [change.path], requirements: ["A"])
+            directories: [], filePaths: [change.path, AgentRuntimeReproductionRequest.boundaryPath],
+            requirements: ["A"])
         require(originalAuthorization.isValid)
         for unsafePath in ["native/../package.json", ".github/workflows/build.yml", "/native", "native//App.swift"] {
             require(!AgentAutonomyAuthorization(target: originalAuthorization.target,
@@ -1074,6 +1074,17 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     let stillInvestigating = try await store.load(id)
     precondition(stillInvestigating.phase == .investigating && stillInvestigating.findings == checkpoint.findings)
     print("AXFORGE_REPRODUCTION stale-head-during-source-read preserved-investigation")
+    let target = AgentFindingTarget(repository: scope.repository, branch: scope.branch)
+    let references = context.evidenceReferences.sorted()
+    let runtimeFinding = AgentFinding(id: UUID(), revision: revision,
+        path: AgentRuntimeReproductionRequest.boundaryPath, firstLine: 73, lastLine: 73,
+        excerpt: "static func allows(_ operation: AgentOperation, role: AgentRole, phase: AgentPhase) -> Bool {",
+        evidence: references, confidence: .uncertain,
+        details: .init(target: target, symptom: "Fixture permission uncertainty", expected: "Reject write",
+            actual: "Unknown", explanation: "Check the read-only boundary", reproduction: "Run boundary harness",
+            opposingEvidence: [], directEvidence: references, impact: "Investigation",
+            repairOptions: [], unresolved: ["No runtime observation yet"]))
+    try await store.update(id) { try $0.recordFinding(runtimeFinding) }
     mark("matching evidence")
     try await coordinator.saveIndependentCandidate(taskID: id, writer: writer, actions: matchingActions)
     let investigation = try await store.load(id)
@@ -1082,12 +1093,11 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     }
     precondition(investigation.phase == .repairApproval && finding.excerpt == "new")
     precondition(finding.details?.diagnosticSHA256 == context.diagnostics?.first?.signature)
-    let target = AgentFindingTarget(repository: scope.repository, branch: scope.branch)
-    let request = try await store.update(id) { try $0.prepareRuntimeReproduction(findingID: finding.id) }
+    let request = try await store.update(id) { try $0.prepareRuntimeReproduction(findingID: runtimeFinding.id) }
     let sameRequest = try await AgentTaskStore(directory: directory).update(id) {
-        try $0.prepareRuntimeReproduction(findingID: finding.id)
+        try $0.prepareRuntimeReproduction(findingID: runtimeFinding.id)
     }
-    precondition(request == sameRequest && request.binding?.taskID == id && request.binding?.findingID == finding.id)
+    precondition(request == sameRequest && request.binding?.taskID == id && request.binding?.findingID == runtimeFinding.id)
     precondition(request.binding?.failureRunID == context.runID && request.binding?.failureRunAttempt == context.runAttempt)
     let runtime = AgentIsolatedEvidence(schema: 1, kind: "isolated-swift-runtime", repository: scope.repository,
         revision: revision, run_id: 92, run_attempt: 1, result: "reproduced", remote: "none",
@@ -1099,6 +1109,14 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     var unbound = runtime
     unbound.runtimeRequest?.binding = nil
     AgentCoreCheck.rejects { try negative.recordIsolatedEvidence(unbound, target: target, workflow: 81) }
+    if let binding = request.binding {
+        var changedTask = runtime
+        changedTask.runtimeRequest?.binding = .init(requestID: binding.requestID, taskID: UUID(),
+            investigationID: binding.investigationID, findingID: binding.findingID,
+            repository: binding.repository, failureRunID: binding.failureRunID,
+            failureRunAttempt: binding.failureRunAttempt)
+        AgentCoreCheck.rejects { try negative.recordIsolatedEvidence(changedTask, target: target, workflow: 81) }
+    }
     let unmatched = AgentIsolatedEvidence(schema: 1, kind: runtime.kind, repository: scope.repository,
         revision: revision, run_id: 92, run_attempt: 1, result: "not-reproduced", remote: "none",
         scenario: runtime.scenario, runtimeRequest: request, observedExit: 1,
