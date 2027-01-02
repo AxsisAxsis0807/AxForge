@@ -69,6 +69,7 @@ struct AgentStopReport: Codable {
     let faults: [AgentTaskFault]?
     let reviewForSpecificationApproval: AgentPatchReview?
     let specificationApproval: AgentSpecificationApproval?
+    let rejectedPatchID: UUID?
 
     init(state: AgentTaskState) {
         taskID = state.id
@@ -98,6 +99,7 @@ struct AgentStopReport: Codable {
         independentInvestigation = state.independentInvestigation
         faults = state.faults
         specificationApproval = state.specificationApproval
+        rejectedPatchID = state.rejectedReviewPatch()?.patch.id
         reviewForSpecificationApproval = state.specificationReviewCandidate()
     }
 }

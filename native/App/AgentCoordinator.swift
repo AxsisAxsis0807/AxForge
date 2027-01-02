@@ -430,8 +430,9 @@ actor AgentCoordinator {
         let approvedPath = state.approvedRepair.flatMap { approval in
             state.findings.first(where: { $0.id == approval.findingID })?.path
         }
+        let unitPaths = Set(try authorization.developmentPaths(declared: declared))
         let selected = paths.filter {
-            declared.contains($0) &&
+            unitPaths.contains($0) &&
                 (state.independentInvestigation == true ? $0 == approvedPath : (plan?.paths.contains($0) ?? true))
         }
         guard !selected.isEmpty, selected.allSatisfy(authorization.allows) else {
@@ -447,7 +448,9 @@ actor AgentCoordinator {
         let state = try await store.load(taskID)
         guard let role = try state.nextImplementationRole(revision: revision),
               let unit = state.workPlan?.units.first(where: { $0.id == state.activeWorkID }) else { return nil }
-        let staged = state.currentPatchReview(revision: revision)
+        let staged = role == .coder ? state.reviewRevision.flatMap {
+            $0.workID == unit.id && $0.patch.expectedHEAD == revision ? $0 : nil
+        } : state.currentPatchReview(revision: revision)
         let proposals = (state.roleAttempts ?? []).filter {
             $0.workID == unit.id && $0.revision == revision && $0.result == .proposed &&
             ($0.id == staged?.coderAttemptID || ($0.patchID != nil && $0.patchID == staged?.patch.id))

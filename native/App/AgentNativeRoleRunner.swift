@@ -204,7 +204,8 @@ extension AgentCoordinator {
                                              document: String(decoding: payload, as: UTF8.self),
                                              contextLimit: contextLimit, maximumNewTokens: maximumNewTokens,
                                              maximumOutputBytes: maximumOutputBytes)
-        return try await executeNativeRole(request, followSchedule: true, patchID: context.patch?.id)
+        return try await executeNativeRole(request, followSchedule: true,
+                                           patchID: context.role == .coder ? nil : context.patch?.id)
     }
 
     func executeNativeRole(_ request: AgentNativeRoleRequest, followSchedule: Bool = false,

@@ -50,6 +50,7 @@ struct AgentTaskState: Codable {
     private var independentFindingStart: Int?
     private var runtimeReproductionRequests: [AgentRuntimeReproductionRequest]?
     private(set) var patchReview: AgentPatchReview?
+    private(set) var reviewRevision: AgentPatchReview?
     private(set) var activeWorkID: UUID?
     private(set) var verifiedWork: [UUID: AgentWorkVerification]?
     private(set) var roleBudget: Int?
@@ -432,6 +433,7 @@ struct AgentTaskState: Codable {
         verifiedWork = completed
         self.activeWorkID = nil
         patchReview = nil
+        reviewRevision = nil
         repairContext = nil
     }
 
@@ -446,7 +448,13 @@ struct AgentTaskState: Codable {
     }
 
     func latestCoder(workID: UUID, revision: String) -> AgentRoleAttemptRecord? {
-        (roleAttempts ?? []).dropFirst(independentInvestigation == true ? (independentRoleStart ?? 0) : 0).last {
+        let attempts = roleAttempts ?? []
+        var start = independentInvestigation == true ? (independentRoleStart ?? 0) : 0
+        if let previous = reviewRevision, previous.workID == workID, previous.patch.expectedHEAD == revision,
+           let index = attempts.firstIndex(where: { $0.id == previous.coderAttemptID }) {
+            start = max(start, index + 1)
+        }
+        return attempts.dropFirst(start).last {
             $0.workID == workID && $0.revision == revision && $0.role == .coder && $0.result == .proposed
         }
     }
@@ -482,6 +490,24 @@ struct AgentTaskState: Codable {
             $0.patchID == review.patch.id && $0.workID == review.workID &&
             $0.revision == review.patch.expectedHEAD && $0.result == .proposed
         }
+    }
+
+    func rejectedReviewPatch() -> AgentPatchReview? {
+        guard phase == .implementing, !hasPendingAttempt,
+              let staged = patchReview, let review = currentPatchReview(revision: staged.patch.expectedHEAD),
+              let last = patchReviews(review).last,
+              last.role == .reviewer || last.role == .guardian,
+              last.proposal?.reviewAccepted == false else { return nil }
+        return review
+    }
+
+    mutating func requestReviewRevision(patchID: UUID) throws {
+        guard let rejected = rejectedReviewPatch(), rejected.patch.id == patchID else {
+            throw AgentStateError.staleApproval
+        }
+        reviewRevision = rejected
+        patchReview = nil
+        specificationApproval = nil
     }
 
     func requireReviewedPatch(_ patch: AgentGitOperation) throws {
@@ -790,6 +816,7 @@ struct AgentTaskState: Codable {
         independentFindingStart = findings.count
         runtimeReproductionRequests = nil
         patchReview = nil
+        reviewRevision = nil
         specificationApproval = nil
         approvedRepair = nil
         approvedRepairTarget = nil

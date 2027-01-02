@@ -131,25 +131,49 @@ actor AgentApplicationAutonomy {
         }
     }
 
-    func reconcileDispatch(taskID: UUID) async throws -> Bool {
+    func reconcileExternalOperations(taskID: UUID) async throws -> (remaining: Int, readFailed: Bool) {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID
         defer { runningTask = nil }
-        let state = try await AgentTaskStore.application.load(taskID)
-        guard let authorization = state.autonomy, let settings = state.executionSettings,
-              let observation = state.actionsObservations?.first(where: { $0.dispatchIntent != nil && $0.run == nil }),
-              observation.workflow == settings.workflow,
-              let token = try await AgentGitCredentials().load(repository: authorization.target.repository) else {
-            throw AgentStateError.missingEvidence
+        let store = AgentTaskStore.application
+        let coordinator = AgentCoordinator.application
+        let state = try await store.load(taskID)
+        let writer = try await investigationWriter(taskID: taskID)
+        var readFailed = false
+        for operation in (state.gitOperations ?? []) where operation.commit == nil {
+            try Task.checkCancellation()
+            do {
+                try await coordinator.reconcileGit(taskID: taskID, operationID: operation.id, writer: writer)
+            } catch AgentGitWriteError.unresolved {
+                // The marker has not been observed. Keep the durable reservation.
+            } catch {
+                try Task.checkCancellation()
+                readFailed = true
+            }
         }
-        let scope = AgentGitScope(repository: authorization.target.repository, branch: authorization.target.branch,
-                                  allowedDirectories: authorization.directories.sorted(),
-                                  allowedFiles: authorization.filePaths.sorted())
-        let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [settings.workflow], token: token)
-        try await AgentCoordinator.application.reconcileActionsDispatch(taskID: taskID, observationID: observation.id,
-                                                                        actions: actions)
-        let refreshed = try await AgentTaskStore.application.load(taskID)
-        return refreshed.actionsObservations?.first(where: { $0.id == observation.id })?.run != nil
+        if let settings = state.executionSettings,
+           let token = try await AgentGitCredentials().load(repository: writer.scope.repository) {
+            let actions = try AgentActionsReader(scope: writer.scope, allowedWorkflows: [settings.workflow], token: token)
+            for observation in state.actionsObservations ?? [] where observation.workflow == settings.workflow {
+                try Task.checkCancellation()
+                do {
+                    if observation.dispatchIntent != nil, observation.run == nil {
+                        try await coordinator.reconcileActionsDispatch(taskID: taskID, observationID: observation.id, actions: actions)
+                    } else if observation.retries?.contains(where: { $0.observedAttempt == nil }) == true {
+                        try await coordinator.reconcileActionsRetry(taskID: taskID, observationID: observation.id, actions: actions)
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                    readFailed = true
+                }
+            }
+        }
+        let refreshed = try await store.load(taskID)
+        let pendingGit = (refreshed.gitOperations ?? []).filter { $0.commit == nil }.count
+        let pendingRuns = (refreshed.actionsObservations ?? []).filter {
+            ($0.dispatchIntent != nil && $0.run == nil) || $0.retries?.contains { $0.observedAttempt == nil } == true
+        }.count
+        return (pendingGit + pendingRuns, readFailed)
     }
 
     func run(taskID: UUID) async throws -> AgentAutonomousAdvance {

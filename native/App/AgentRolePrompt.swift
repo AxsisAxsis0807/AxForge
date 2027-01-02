@@ -16,7 +16,7 @@ enum AgentRolePrompt {
         let focus: String
         switch role {
         case .planner: focus = "Decompose requirements into ordered tasks and acceptance checks."
-        case .coder: focus = "Propose minimal scoped patches; preserve existing behavior and requirements."
+        case .coder: focus = "Propose minimal scoped patches; preserve existing behavior and requirements. Address any supplied rejection findings against the actual source."
         case .reviewer: focus = "Find regressions and missing tests using actual evidence."
         case .guardian: focus = "Check every mandatory requirement and identify omissions."
         case .debugger: focus = "Investigate read-only. Identify file, lines, excerpt, evidence and uncertainty. Do not edit."

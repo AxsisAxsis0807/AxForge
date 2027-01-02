@@ -10,5 +10,11 @@
     "harness": "documentSourceGap.swift",
     "exit_code": 0,
     "output_sha256": "b0164e713268e6db22332ed38453fc7fe6d0dd25f254209f1bb770ae8610d3ef"
+  },
+  {
+    "paths": ["native/App/AgentGitScope.swift", "native/App/AgentPermission.swift"],
+    "harness": "writeScopeHeadGuard.swift",
+    "exit_code": 0,
+    "output_sha256": "2fc094283de34bbc9851c303f7d43b371a866c706d5257baab45ffe5d46e8c6b"
   }
 ]

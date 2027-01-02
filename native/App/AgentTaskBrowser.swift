@@ -87,11 +87,14 @@ private struct AgentTaskReportView: View {
         _report = State(initialValue: report)
     }
 
-    private var hasUnresolvedOperation: Bool {
+    private var hasUnresolvedExternalOperation: Bool {
         report.gitOperations?.contains(where: { $0.commit == nil }) == true ||
         report.actionsObservations?.contains(where: { ($0.dispatchIntent != nil && $0.run == nil) ||
-            $0.retries?.contains { $0.observedAttempt == nil } == true }) == true ||
-        report.roleAttempts?.contains(where: { $0.result == .pending }) == true ||
+            $0.retries?.contains { $0.observedAttempt == nil } == true }) == true
+    }
+
+    private var hasUnresolvedOperation: Bool {
+        hasUnresolvedExternalOperation || report.roleAttempts?.contains(where: { $0.result == .pending }) == true ||
         report.attempts.contains { kind, count in
             count > 0 && !report.history.contains { $0.kind == kind && $0.attempt == count }
         }
@@ -116,8 +119,8 @@ private struct AgentTaskReportView: View {
                     if supportsPause {
                         Button("一時停止") { perform(.pause) }
                     }
-                    if report.actionsObservations?.contains(where: { $0.dispatchIntent != nil && $0.run == nil }) == true {
-                        Button("起動結果をもう一度照合") { reconcileDispatch() }
+                    if hasUnresolvedExternalOperation {
+                        Button("GitHub・Actions の未確定操作を照合") { reconcileExternalOperations() }
                             .disabled(runningAutonomy)
                     }
                     if report.phase == .paused {
@@ -176,6 +179,20 @@ private struct AgentTaskReportView: View {
                     } else {
                         Button("重大な変更を確認") { showSpecification = true }
                     }
+                }
+            }
+            if let rejectedPatchID = report.rejectedPatchID {
+                Section("修正案のレビュー") {
+                    if let rejected = report.roleAttempts?.last(where: {
+                        $0.patchID == rejectedPatchID && $0.proposal?.reviewAccepted == false
+                    })?.proposal {
+                        Text(rejected.summary).textSelection(.enabled)
+                        ForEach(Array(rejected.findings.enumerated()), id: \.offset) { _, finding in
+                            Text(finding).textSelection(.enabled)
+                        }
+                    }
+                    Button("レビューを踏まえて修正案を作り直す") { requestReviewRevision(rejectedPatchID) }
+                        .disabled(acting || runningAutonomy)
                 }
             }
             Section("要件") {
@@ -641,7 +658,7 @@ private struct AgentTaskReportView: View {
         }
     }
 
-    @MainActor private func reconcileDispatch() {
+    @MainActor private func reconcileExternalOperations() {
         guard !acting, !runningAutonomy else { return }
         acting = true
         actionError = nil
@@ -649,11 +666,29 @@ private struct AgentTaskReportView: View {
         Task {
             defer { acting = false }
             do {
-                let found = try await AgentApplicationAutonomy.shared.reconcileDispatch(taskID: id)
-                executionMessage = found ? "対象Runを確認しました。" : "対象Runはまだ確認できません。"
+                let result = try await AgentApplicationAutonomy.shared.reconcileExternalOperations(taskID: id)
                 await refresh()
+                executionMessage = result.remaining == 0 ? "未確定操作を照合しました。" : "未確定の操作が \(result.remaining) 件あります。"
+                if result.readFailed { actionError = "一部の照合に失敗しました。保存済みの操作は保持されています。" }
             } catch {
-                actionError = "起動結果を確認できませんでした。接続と設定を確認してください。"
+                actionError = "外部操作を確認できませんでした。接続と設定を確認してください。"
+            }
+        }
+    }
+
+    @MainActor private func requestReviewRevision(_ patchID: UUID) {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        let id = report.taskID
+        Task {
+            defer { acting = false }
+            do {
+                try await AgentTaskStore.application.update(id) { try $0.requestReviewRevision(patchID: patchID) }
+                await refresh()
+                executionMessage = "指摘を保存しました。通常モードから修正案の作成を再開できます。"
+            } catch {
+                actionError = "レビュー内容が変わりました。タスクを更新して確認してください。"
             }
         }
     }

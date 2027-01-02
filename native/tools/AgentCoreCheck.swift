@@ -549,6 +549,12 @@ import Foundation
         require(rejectedPlan == nil)
         let newRevision = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: staleRevision)
         require(newRevision?.role == .coder && newRevision?.proposals.isEmpty == true)
+        try await store.update(recoveryID) { try $0.requestReviewRevision(patchID: firstPatch.id) }
+        let revisionContext = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: revision)
+        require(revisionContext?.role == .coder && revisionContext?.patch?.id == firstPatch.id)
+        require(revisionContext?.proposals.contains(where: { $0.reviewAccepted == false }) == true)
+        let invalidated = try await store.load(recoveryID)
+        rejects { try invalidated.requireReviewedPatch(firstPatch) }
         try await checkAutonomousRepair(store: store, otherStore: otherStore, coordinator: coordinator,
                                         first: first, scope: scope, change: change, revision: revision,
                                         staleRevision: staleRevision, limits: limits, directory: directory)
