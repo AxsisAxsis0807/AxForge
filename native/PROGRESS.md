@@ -610,3 +610,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 会話の「関連するタスク」から、保存時に同じ会話IDを記録したタスクを既存タスク画面で開ける。旧タスクは全タスク一覧から引き続き開ける。作業対象は引き続き既存のリポジトリ・ブランチ承認で確認する。プロジェクト単位の設定とRAGの紐付けは残る。
 - 会話本文の途中保存 `ecb79c985793bbe2aef1ef0d0e3052cefd6bc369` のIPA `53222749023` は後続Runで置き換わりキャンセル。会話とタスク導線を含む実装 `b0d13f6608077c10c2b74eaaefbfb472837e2056` でまとめて検証する。記録時点の [Native agent core checks 53222815802](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53222815802) は `in_progress`、[Native IPA 53222815747](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53222815747) は `pending`。
 - 再開時は上記CIの結果を確認し、`AgentDocumentTaskView.swift` の意味別抽出とGuardianの照合、`NativeConversationLibraryView.swift` の明示再開、安定したプロジェクト参照によるRAG・権限の統合を進める。全要求単位の照合は開始条件を満たしていない。仮完成未達、No-Go。
+
+### Phase H 会話の明示再開
+
+- 基準 `43cc11f6c8ec1c6ad0777ce6f1cfcf7b6262975b`。関連タスク導線の IPA 53222815747 と Core 53222815802 は成功。
+- 生成前に応答IDと入力スナップショットを原子的に保存する。中断後は利用者が最後の未完了応答を選択して同じ入力をローカルモデルで再生し、保存済みUTF-8前方一致を検査して残りだけを同じ応答へ保存する。照合失敗は既存本文を保全する。旧応答は閲覧可能。自動再実行や外部書き込みは発生しない。
+- 仮完成後の検討事項は外部知識パック、公式資料取得、自律Web検索・再検索、外部情報の信頼性検証、知識不足の自律検知、調査結果のRAG蓄積。仕様との全件照合で必須と判明した項目は実装残へ移す。
+- 意味別の要件抽出とGuardian照合、プロジェクトと権限・RAGの統合、全要求単位のPhase I照合は残る。実機復旧検証待ち。通常0/5・最終0/10・配布No-Go。

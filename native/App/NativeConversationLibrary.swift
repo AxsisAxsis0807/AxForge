@@ -12,6 +12,7 @@ struct NativeConversationLibrary: Codable {
         let assistant: Bool
         var text: String
         var incomplete: Bool
+        var pendingRequest: Data? = nil
     }
 
     struct Attachment: Identifiable, Codable, Sendable {

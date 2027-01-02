@@ -121,6 +121,10 @@ struct NativeConversationLibraryView: View {
                     Text(entry.assistant ? "AxForge" : "ユーザー").font(.caption).foregroundStyle(.secondary)
                     messageText(entry.text).textSelection(.enabled)
                     if entry.incomplete { Text("中断または未完了").font(.caption) }
+                    if entry.incomplete, entry.pendingRequest != nil, entry.id == selected.entries.last?.id {
+                        Button("この応答を再開") { resume(entry, conversationID: selected.id) }
+                            .disabled(generation != nil)
+                    }
                 }
             }
             if !transient.isEmpty { Text(transient).textSelection(.enabled) }
@@ -277,7 +281,6 @@ struct NativeConversationLibraryView: View {
     private func send(_ selected: NativeConversationLibrary.Conversation) {
         let text = message
         let user = NativeConversationLibrary.Entry(id: UUID(), assistant: false, text: text, incomplete: false)
-        let assistant = NativeConversationLibrary.Entry(id: UUID(), assistant: true, text: "", incomplete: true)
         let pages = selected.attachments.flatMap(\.pages)
         guard pages.allSatisfy({ $0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }) else {
             error = "読み取れない添付ページがあります。"
@@ -295,18 +298,38 @@ struct NativeConversationLibraryView: View {
                 content: documents.joined(separator: "\n\n") + "\n\n" + text)
         }
         let request = GenerationRequest(id: UUID(), messages: messages, maxNewTokens: 128, contextLimit: 4096)
+        let encoded: Data
+        do { encoded = try JSONEncoder().encode(request) }
+        catch { self.error = error.localizedDescription; return }
+        let assistant = NativeConversationLibrary.Entry(id: request.id, assistant: true, text: "",
+                                                        incomplete: true, pendingRequest: encoded)
         guard update({
             guard let index = $0.conversations.firstIndex(where: { $0.id == selected.id }) else { return }
             if $0.conversations[index].entries.isEmpty { $0.conversations[index].title = String(text.prefix(40)) }
             $0.conversations[index].entries.append(contentsOf: [user, assistant])
         }) else { return }
         message = ""
+        runResponse(request, conversationID: selected.id, prefix: "")
+    }
+
+    private func resume(_ entry: NativeConversationLibrary.Entry, conversationID: UUID) {
+        guard generation == nil, let bytes = entry.pendingRequest else { return }
+        do {
+            let request = try JSONDecoder().decode(GenerationRequest.self, from: bytes)
+            guard request.id == entry.id else { throw NativeConversationLibrary.Failure.invalidLibrary }
+            runResponse(request, conversationID: conversationID, prefix: entry.text)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func runResponse(_ request: GenerationRequest, conversationID: UUID, prefix: String) {
+        guard generation == nil else { return }
         transient = ""
         generation = Task { @MainActor in
             defer { generation = nil }
             var finished = false
             var failure: String?
-            var saved = ""
+            var saved = prefix
+            var replayed = Data()
             var checkpointTime = ProcessInfo.processInfo.systemUptime
             do {
                 let inference = NativeInference.shared
@@ -316,24 +339,40 @@ struct NativeConversationLibraryView: View {
                 for try await event in stream {
                     switch event {
                     case .textDelta(let text):
-                        transient += text
+                        if replayed.count < prefix.utf8.count {
+                            replayed.append(contentsOf: text.utf8)
+                            let expected = Data(prefix.utf8)
+                            let compared = min(replayed.count, expected.count)
+                            guard replayed.prefix(compared) == expected.prefix(compared) else {
+                                throw InferenceFailure(detail: "保存済みの応答と再生結果が一致しません。")
+                            }
+                            if replayed.count > expected.count {
+                                transient += String(decoding: replayed.dropFirst(expected.count), as: UTF8.self)
+                            }
+                        } else {
+                            transient += text
+                        }
                         let now = ProcessInfo.processInfo.systemUptime
                         if now - checkpointTime >= 1 {
                             let draft = saved + transient
-                            guard saveResponse(draft, conversationID: selected.id, entryID: assistant.id, finished: false)
+                            guard saveResponse(draft, conversationID: conversationID, entryID: request.id, finished: false)
                             else { throw InferenceFailure(detail: error) }
                             saved = draft
                             transient = ""
                             checkpointTime = now
                         }
-                    case .finished(.limit), .finished(.eos): finished = true
+                    case .finished(.limit), .finished(.eos):
+                        guard replayed.count >= prefix.utf8.count else {
+                            throw InferenceFailure(detail: "保存済みの応答まで再生できませんでした。")
+                        }
+                        finished = true
                     case .finished(.failed(let detail)): failure = detail
                     default: break
                     }
                 }
             } catch is CancellationError {
             } catch { failure = error.localizedDescription }
-            if saveResponse(saved + transient, conversationID: selected.id, entryID: assistant.id, finished: finished) {
+            if saveResponse(saved + transient, conversationID: conversationID, entryID: request.id, finished: finished) {
                 transient = ""
             }
             if let failure { error = failure }
@@ -348,6 +387,7 @@ struct NativeConversationLibraryView: View {
             }
             $0.conversations[index].entries[entry].text = text
             $0.conversations[index].entries[entry].incomplete = !finished
+            if finished { $0.conversations[index].entries[entry].pendingRequest = nil }
         }
     }
 }
