@@ -908,11 +908,11 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     try await coordinator.control(taskID: id, .stop)
     try await coordinator.startInvestigation(taskID: id)
     guard let context = checkpoint.repairContext, let failed = context.failures.first,
-          let observation = checkpoint.actionsObservations?.first(where: { $0.run?.id == context.runID }) else {
+          let failureObservation = checkpoint.actionsObservations?.first(where: { $0.run?.id == context.runID }) else {
         fatalError("Missing isolated diagnostic fixture")
     }
     func replayReader(attempt: Int, message: String) -> AgentActionsReader {
-        AgentActionsReader(repository: scope.repository, branch: scope.branch, allowedWorkflows: [observation.workflow],
+        AgentActionsReader(repository: scope.repository, branch: scope.branch, allowedWorkflows: [failureObservation.workflow],
                            log: { _ in "\(path):1:1: error: \(message)" }) { endpoint, _ in
             if endpoint.last == "jobs" {
                 let job = AgentActionsReader.Job(id: failed.jobID, run_id: context.runID, name: failed.jobName,
@@ -922,7 +922,7 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
                 let bytes = try JSONEncoder().encode(job)
                 return Data("{\"total_count\":1,\"jobs\":[\(String(decoding: bytes, as: UTF8.self))]}".utf8)
             }
-            let run = AgentActionsReader.Run(id: context.runID, workflow_id: observation.workflow,
+            let run = AgentActionsReader.Run(id: context.runID, workflow_id: failureObservation.workflow,
                 head_sha: revision, head_branch: scope.branch, event: "push", status: "completed",
                 conclusion: "failure", run_attempt: attempt, run_started_at: nil, updated_at: nil, display_title: nil)
             return try JSONEncoder().encode(run)
