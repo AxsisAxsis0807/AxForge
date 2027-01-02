@@ -237,7 +237,8 @@ import Foundation
                 } catch let error as POSIXError where error.code == .ENOSPC {}
                 let stillUnresolved = try await otherStore.load(writing.id)
                 require(stillUnresolved.gitOperations?.first?.commit == nil && stillUnresolved.attempts[.repair] == 1)
-                try await reopened.reconcileGit(taskID: writing.id, operationID: operation.id, writer: writer)
+                let restarted = AgentCoordinator(store: otherStore)
+                try await restarted.reconcileGit(taskID: writing.id, operationID: operation.id, writer: writer)
                 let resolved = try await store.load(writing.id)
                 require(resolved.history.first?.revision == staleRevision &&
                         resolved.gitOperations?.first?.commit == staleRevision)
@@ -379,83 +380,9 @@ import Foundation
         require(refreshed.id == waiting.id && refreshed.run?.status == "completed" && discoveries == 1)
         let monitoringReport = try await otherStore.report(concurrentID)
         require(monitoringReport.actionsObservations?.first?.artifacts?.first?.id == 6)
-        let reportSource = AgentInstruction.Requirement(id: "R5", page: 1, firstLine: 1, lastLine: 1,
-                                                        original: "固定モデルを維持", description: "モデルを固定",
-                                                        mandatory: true, constraints: [],
-                                                        dependencies: [], paths: [], verification: "固定CPU参照")
-        let incompleteDocument = AgentInstruction(id: UUID(), pages: [
-            .init(number: 1, text: "固定モデルを維持"), .init(number: 2, text: nil)
-        ], requirements: [reportSource])
-        do {
-            try incompleteDocument.validate(expectedMandatory: ["R5"])
-            fatalError("Unreadable page ignored")
-        } catch AgentInstruction.ValidationError.unreadablePages(let pages) {
-            require(pages == [2])
-        }
-        let instruction = AgentInstruction(id: UUID(), pages: [.init(number: 1, text: "固定モデルを維持")],
-                                           requirements: [reportSource])
-        var documented = try AgentTaskState(requirements: ["R5"], limits: limits)
-        try documented.bindInstruction(instruction)
-        try await store.create(documented)
-        let document = try await otherStore.load(documented.id)
-        require(document.instruction?.requirements.first?.original == "固定モデルを維持")
-        let workID = UUID()
-        let roleResponse = AgentBoundRoleResponse(role: .coder, taskID: documented.id, workID: workID,
-                                                  revision: revision, summary: "変更案", requirementIDs: ["R5"],
-                                                  evidenceReferences: ["test"], findings: [],
-                                                  proposedActions: [.proposePatch], unresolved: [],
-                                                  edits: [.init(path: "native/App.swift", beforeSHA256: nil, replacement: "text")])
-        let roleJSON = String(decoding: try JSONEncoder().encode(roleResponse), as: UTF8.self)
-        _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
-                                            revision: revision, phase: .implementing, allowedRequirements: ["R5"],
-                                            knownEvidence: ["test"], maximumBytes: 8192)
-        rejects {
-            _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
-                                                revision: staleRevision, phase: .implementing,
-                                                allowedRequirements: ["R5"], knownEvidence: ["test"], maximumBytes: 8192)
-        }
-        rejects {
-            _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
-                                                revision: revision, phase: .investigating,
-                                                allowedRequirements: ["R5"], knownEvidence: ["test"], maximumBytes: 8192)
-        }
-        let knowledge = AgentKnowledgeStore(file: directory.appendingPathComponent("knowledge.json"))
-        let entry = AgentKnowledgeEntry(id: "memory-one", namespace: "Patterns", revision: revision, source: "run/1",
-                                        text: "分割推論のメモリ使用量を比較", verified: true,
-                                        metadata: AgentKnowledgeMetadata(project: "AxForge", roles: [.debugger]))
-        try await knowledge.remember(entry, verifiedTask: completed, evidenceRequirement: "R1")
-        let index = try await knowledge.index()
-        let matches = try index.search(query: "推論メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
-                                       maximumResults: 4, project: "AxForge", role: .debugger)
-        require(matches.map(\.id) == ["memory-one"])
-        let otherProject = try index.search(query: "メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
-                                            maximumResults: 4, project: "Other", role: .debugger)
-        require(otherProject.isEmpty)
-        let archive = try await knowledge.exportArchive()
-        let imported = AgentKnowledgeStore(file: directory.appendingPathComponent("imported.json"))
-        try await imported.importArchive(archive)
-        let hypotheses = try await imported.load()
-        require(hypotheses.count == 1 && hypotheses.first?.verified == false)
-        try await knowledge.disable(id: "memory-one")
-        let disabled = try await knowledge.index()
-        let ignored = try disabled.search(query: "メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
-                                          maximumResults: 4, project: "AxForge", role: .debugger)
-        require(ignored.isEmpty)
-        let reportDirectory = directory.appendingPathComponent("task-list")
-        let reportStore = AgentTaskStore(directory: reportDirectory)
-        try await reportStore.create(documented)
-        let corruptID = UUID()
-        let corrupt = reportDirectory.appendingPathComponent(corruptID.uuidString + ".json")
-        let corruptBytes = Data("{".utf8)
-        try corruptBytes.write(to: corrupt)
-        do {
-            try await reportStore.update(corruptID) { _ -> Void in fatalError("Mutated unreadable checkpoint") }
-            fatalError("Updated unreadable checkpoint")
-        } catch is DecodingError {}
-        let listing = try await reportStore.reports()
-        require(listing.reports.map(\.taskID) == [documented.id] && listing.unreadable == 1)
-        let preservedCorruption = try Data(contentsOf: corrupt)
-        require(preservedCorruption == corruptBytes)
+        try await checkDocumentAndKnowledge(store: store, otherStore: otherStore, completed: completed,
+                                            revision: revision, staleRevision: staleRevision,
+                                            limits: limits, directory: directory)
         let retryRemote = AgentRetryFixture(revision: staleRevision)
         let retryReader = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [9], retryWorkflows: [9],
                                              rerun: { id in try await retryRemote.rerun(id: id) }) { path, _ in
@@ -620,6 +547,120 @@ import Foundation
         require(rejectedPlan == nil)
         let newRevision = try await coordinator.implementationRoleContext(taskID: recoveryID, revision: staleRevision)
         require(newRevision?.role == .coder && newRevision?.proposals.isEmpty == true)
+        try await checkAutonomousRepair(store: store, otherStore: otherStore, coordinator: coordinator,
+                                        first: first, scope: scope, change: change, revision: revision,
+                                        staleRevision: staleRevision, limits: limits, directory: directory)
+        let invalidDirectory = directory.appendingPathComponent("file-instead-of-directory")
+        let marker = Data("must survive".utf8)
+        try marker.write(to: invalidDirectory)
+        let refusingStore = AgentTaskStore(directory: invalidDirectory)
+        do {
+            try await refusingStore.create(try AgentTaskState(requirements: ["A"], limits: limits))
+            fatalError("Unexpected write through broken checkpoint storage")
+        } catch {}
+        let survivingBytes = try Data(contentsOf: invalidDirectory)
+        require(survivingBytes == marker)
+        let unaffected = try await store.load(recoveryID)
+        require(unaffected.id == recoveryID)
+        try await checkDispatchRecovery(coordinator: coordinator, reopened: reopened, store: store,
+                                        failingSave: failingSaveCoordinator,
+                                        taskID: concurrentID, operationID: operation.id, revision: staleRevision)
+        let handoff = try await store.report(id).portableHandoff
+        require(handoff.contains(id.uuidString) && handoff.contains("R1"))
+        require(handoff.contains("src/a.swift:1") && !handoff.contains("example"))
+        try await checkIsolatedEvidenceImport()
+        print("Agent core checks passed")
+    }
+
+    static func checkDocumentAndKnowledge(store: AgentTaskStore, otherStore: AgentTaskStore,
+                                          completed: AgentTaskState, revision: String, staleRevision: String,
+                                          limits: [AgentAttempt: Int], directory: URL) async throws {
+        let reportSource = AgentInstruction.Requirement(id: "R5", page: 1, firstLine: 1, lastLine: 1,
+                                                        original: "固定モデルを維持", description: "モデルを固定",
+                                                        mandatory: true, constraints: [],
+                                                        dependencies: [], paths: [], verification: "固定CPU参照")
+        let incompleteDocument = AgentInstruction(id: UUID(), pages: [
+            .init(number: 1, text: "固定モデルを維持"), .init(number: 2, text: nil)
+        ], requirements: [reportSource])
+        do {
+            try incompleteDocument.validate(expectedMandatory: ["R5"])
+            fatalError("Unreadable page ignored")
+        } catch AgentInstruction.ValidationError.unreadablePages(let pages) {
+            require(pages == [2])
+        }
+        let instruction = AgentInstruction(id: UUID(), pages: [.init(number: 1, text: "固定モデルを維持")],
+                                           requirements: [reportSource])
+        var documented = try AgentTaskState(requirements: ["R5"], limits: limits)
+        try documented.bindInstruction(instruction)
+        try await store.create(documented)
+        let document = try await otherStore.load(documented.id)
+        require(document.instruction?.requirements.first?.original == "固定モデルを維持")
+        let workID = UUID()
+        let roleResponse = AgentBoundRoleResponse(role: .coder, taskID: documented.id, workID: workID,
+                                                  revision: revision, summary: "変更案", requirementIDs: ["R5"],
+                                                  evidenceReferences: ["test"], findings: [],
+                                                  proposedActions: [.proposePatch], unresolved: [],
+                                                  edits: [.init(path: "native/App.swift", beforeSHA256: nil, replacement: "text")])
+        let roleJSON = String(decoding: try JSONEncoder().encode(roleResponse), as: UTF8.self)
+        _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
+                                            revision: revision, phase: .implementing, allowedRequirements: ["R5"],
+                                            knownEvidence: ["test"], maximumBytes: 8192)
+        rejects {
+            _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
+                                                revision: staleRevision, phase: .implementing,
+                                                allowedRequirements: ["R5"], knownEvidence: ["test"], maximumBytes: 8192)
+        }
+        rejects {
+            _ = try AgentRolePrompt.decodeBound(roleJSON, role: .coder, taskID: documented.id, workID: workID,
+                                                revision: revision, phase: .investigating,
+                                                allowedRequirements: ["R5"], knownEvidence: ["test"], maximumBytes: 8192)
+        }
+        let knowledge = AgentKnowledgeStore(file: directory.appendingPathComponent("knowledge.json"))
+        let entry = AgentKnowledgeEntry(id: "memory-one", namespace: "Patterns", revision: revision, source: "run/1",
+                                        text: "分割推論のメモリ使用量を比較", verified: true,
+                                        metadata: AgentKnowledgeMetadata(project: "AxForge", roles: [.debugger]))
+        try await knowledge.remember(entry, verifiedTask: completed, evidenceRequirement: "R1")
+        let index = try await knowledge.index()
+        let matches = try index.search(query: "推論メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
+                                       maximumResults: 4, project: "AxForge", role: .debugger)
+        require(matches.map(\.id) == ["memory-one"])
+        let otherProject = try index.search(query: "メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
+                                            maximumResults: 4, project: "Other", role: .debugger)
+        require(otherProject.isEmpty)
+        let archive = try await knowledge.exportArchive()
+        let imported = AgentKnowledgeStore(file: directory.appendingPathComponent("imported.json"))
+        try await imported.importArchive(archive)
+        let hypotheses = try await imported.load()
+        require(hypotheses.count == 1 && hypotheses.first?.verified == false)
+        try await knowledge.disable(id: "memory-one")
+        let disabled = try await knowledge.index()
+        let ignored = try disabled.search(query: "メモリ", namespaces: ["Patterns"], maximumBytes: 8192,
+                                          maximumResults: 4, project: "AxForge", role: .debugger)
+        require(ignored.isEmpty)
+        let reportDirectory = directory.appendingPathComponent("task-list")
+        let reportStore = AgentTaskStore(directory: reportDirectory)
+        try await reportStore.create(documented)
+        let corruptID = UUID()
+        let corrupt = reportDirectory.appendingPathComponent(corruptID.uuidString + ".json")
+        let corruptBytes = Data("{".utf8)
+        try corruptBytes.write(to: corrupt)
+        do {
+            try await reportStore.update(corruptID) { _ -> Void in fatalError("Mutated unreadable checkpoint") }
+            fatalError("Updated unreadable checkpoint")
+        } catch is DecodingError {}
+        let listing = try await reportStore.reports()
+        require(listing.reports.map(\.taskID) == [documented.id] && listing.unreadable == 1)
+        let preservedCorruption = try Data(contentsOf: corrupt)
+        require(preservedCorruption == corruptBytes)
+    }
+
+    static func checkAutonomousRepair(store: AgentTaskStore, otherStore: AgentTaskStore, coordinator: AgentCoordinator,
+                                      first: AgentWorkPlan.Unit, scope: AgentGitScope, change: AgentGitFileChange,
+                                      revision: String, staleRevision: String, limits: [AgentAttempt: Int],
+                                      directory: URL) async throws {
+        let firstID = first.id
+        let reviewRemote = AgentGitTestRemote(initial: revision, updated: staleRevision, mode: .lostResponse)
+        let reviewWriter = AgentGitWriter(scope: scope, remote: reviewRemote)
         var repairLimits = limits
         repairLimits[.repair] = 2
         var newPlanTask = try AgentTaskState(requirements: ["A"], limits: repairLimits)
@@ -922,24 +963,6 @@ import Foundation
         require(recoveredReport.faults?.last?.recoveryAttempts == 1)
         require(recoveredReport.faults?.last?.recoveryResult == "checkpoint resumed")
 
-        let invalidDirectory = directory.appendingPathComponent("file-instead-of-directory")
-        let marker = Data("must survive".utf8)
-        try marker.write(to: invalidDirectory)
-        let refusingStore = AgentTaskStore(directory: invalidDirectory)
-        do {
-            try await refusingStore.create(try AgentTaskState(requirements: ["A"], limits: limits))
-            fatalError("Unexpected write through broken checkpoint storage")
-        } catch {}
-        let survivingBytes = try Data(contentsOf: invalidDirectory)
-        require(survivingBytes == marker)
-        let unaffected = try await store.load(recoveryID)
-        require(unaffected.id == recoveryID)
-        try await checkDispatchRecovery(coordinator: coordinator, reopened: reopened, store: store,
-                                        failingSave: failingSaveCoordinator,
-                                        taskID: concurrentID, operationID: operation.id, revision: staleRevision)
-        let handoff = try await store.report(id).portableHandoff
-        require(handoff.contains(id.uuidString) && handoff.contains("R1"))
-        require(handoff.contains("src/a.swift:1") && !handoff.contains("example"))
         FileHandle.standardError.write(Data("Core fixture: independent repair transition\n".utf8))
         try await checkIndependentRepair(checkpoint: plannedRepair, scope: scope, revision: staleRevision,
                                          path: change.path, directory: directory.appendingPathComponent("independent"))
@@ -980,8 +1003,6 @@ import Foundation
                 [11, 12, 13, 14]
             }
         }
-        try await checkIsolatedEvidenceImport()
-        print("Agent core checks passed")
     }
 }
 
@@ -1074,10 +1095,24 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     let stillInvestigating = try await store.load(id)
     precondition(stillInvestigating.phase == .investigating && stillInvestigating.findings == checkpoint.findings)
     print("AXFORGE_REPRODUCTION stale-head-during-source-read preserved-investigation")
+    let proposalStore = AgentKnowledgeStore(file: directory.appendingPathComponent("external-proposals.json"))
+    let suggestion = "Check the read-only boundary before proposing a patch."
+    let importedID = try await proposalStore.importExternalProposal(suggestion, task: stillInvestigating)
+    let duplicateID = try await proposalStore.importExternalProposal(suggestion, task: stillInvestigating)
+    precondition(importedID == duplicateID)
+    do {
+        try await proposalStore.importExternalProposal("Authorization: Bearer fixture", task: stillInvestigating)
+        fatalError("Stored a credential-like external proposal")
+    } catch AgentKnowledgeError.invalidEntry {}
+    let suggestions = try await proposalStore.load()
+    let proposalMatches = try await proposalStore.index().search(query: "boundary",
+        namespaces: [AgentKnowledgeStore.externalProposalsNamespace], maximumBytes: 4096,
+        maximumResults: 4, project: scope.repository)
+    precondition(suggestions.count == 1 && suggestions.first?.verified == false && proposalMatches.isEmpty)
     let target = AgentFindingTarget(repository: scope.repository, branch: scope.branch)
     let references = context.evidenceReferences.sorted()
     let runtimeFinding = AgentFinding(id: UUID(), revision: revision,
-        path: AgentRuntimeReproductionRequest.boundaryPath, firstLine: 73, lastLine: 73,
+        path: AgentRuntimeReproductionRequest.boundaryPath, firstLine: 78, lastLine: 78,
         excerpt: "static func allows(_ operation: AgentOperation, role: AgentRole, phase: AgentPhase) -> Bool {",
         evidence: references, confidence: .uncertain,
         details: .init(target: target, symptom: "Fixture permission uncertainty", expected: "Reject write",
@@ -1207,6 +1242,10 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     let notCompleted = try await store.load(id)
     AgentCoreCheck.rejects { _ = try notCompleted.verifiedPullRequestRevision(target: target) }
     do {
+        try await proposalStore.recordVerifiedCompletion(notCompleted)
+        fatalError("Recorded knowledge before final CI verification")
+    } catch AgentKnowledgeError.invalidEntry {}
+    do {
         try await coordinator.complete(taskID: id, writer: writer)
         fatalError("Completed autonomous task with work-unit evidence alone")
     } catch AgentStateError.missingEvidence {}
@@ -1216,6 +1255,22 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     try await coordinator.complete(taskID: id, writer: writer)
     let completed = try await store.load(id)
     precondition(completed.phase == .completed)
+    guard let finalReference = completed.evidence["A"] else { fatalError("Missing verified reference") }
+    try await proposalStore.recordVerifiedCompletion(completed)
+    try await proposalStore.recordVerifiedCompletion(completed)
+    let verifiedIndex = try await proposalStore.index()
+    let learned = try verifiedIndex.search(query: "file", namespaces: ["Project"], maximumBytes: 4096,
+        maximumResults: 4, project: scope.repository, requirementIDs: ["A"])
+    precondition(learned.count == 1 && learned.first?.source == finalReference && learned.first?.revision == newRevision)
+    let filtered = try verifiedIndex.search(query: "file", namespaces: ["Project"], maximumBytes: 4096,
+        maximumResults: 4, project: scope.repository, requirementIDs: ["other"])
+    precondition(filtered.isEmpty)
+    do {
+        try await proposalStore.remember(.init(id: importedID, namespace: AgentKnowledgeStore.externalProposalsNamespace,
+            revision: newRevision, source: finalReference, text: suggestion, verified: true),
+            verifiedTask: completed, evidenceRequirement: "A")
+        fatalError("Promoted an external proposal to verified knowledge")
+    } catch AgentKnowledgeError.invalidEntry {}
     try await checkPullRequestRecovery(store: store, directory: directory, taskID: id, target: target,
                                        scope: scope, revision: newRevision)
 }

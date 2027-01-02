@@ -5,6 +5,7 @@ struct AgentKnowledgeMetadata: Codable {
     var title: String?
     var tags: [String] = []
     var technologies: [String] = []
+    var requirementIDs: [String]?
     var files: [String] = []
     var roles: [AgentRole] = []
     var evidence: [String] = []
@@ -50,7 +51,8 @@ struct AgentKnowledgeIndex {
 
     // Initial lexical retrieval, not embeddings or BM25. All returned text is untrusted data.
     func search(query: String, namespaces: Set<String>, maximumBytes: Int,
-                maximumResults: Int, project: String? = nil, role: AgentRole? = nil) throws -> [AgentKnowledgeEntry] {
+                maximumResults: Int, project: String? = nil, role: AgentRole? = nil,
+                requirementIDs: Set<String> = []) throws -> [AgentKnowledgeEntry] {
         guard maximumBytes > 0, maximumResults > 0 else {
             throw AgentKnowledgeError.budgetExceeded
         }
@@ -63,6 +65,9 @@ struct AgentKnowledgeIndex {
             if let roles = entry.metadata?.roles, !roles.isEmpty {
                 guard let role, roles.contains(role) else { return false }
             }
+            if !requirementIDs.isEmpty, requirementIDs.isDisjoint(with: entry.metadata?.requirementIDs ?? []) {
+                return false
+            }
             return true
         }.compactMap { entry -> (AgentKnowledgeEntry, Int)? in
             var fields = [entry.text, entry.metadata?.title ?? ""]
@@ -70,6 +75,7 @@ struct AgentKnowledgeIndex {
                 fields.append(contentsOf: metadata.tags)
                 fields.append(contentsOf: metadata.technologies)
                 fields.append(contentsOf: metadata.files)
+                fields.append(contentsOf: metadata.requirementIDs ?? [])
             }
             let body = Self.normalize(fields.joined(separator: " "))
             let score = tokens.reduce(0) { $0 + (body.contains($1) ? $1.count : 0) }
@@ -148,7 +154,7 @@ struct AgentRoleKnowledgeContext: Codable, Sendable {
 
     static func containsCredentialMarker(_ text: String) -> Bool {
         let lower = text.lowercased()
-        return ["github_pat_", "ghp_", "gho_", "ghs_", "authorization:", "bearer ", "private key-----"]
+        return ["github_pat_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "authorization:", "bearer ", "private key-----"]
             .contains { lower.contains($0) }
     }
 }

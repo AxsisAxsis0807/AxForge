@@ -43,6 +43,7 @@ enum AgentCheckpointFile {
 struct AgentStopReport: Codable {
     let taskID: UUID
     let source: AgentInstruction.Source?
+    let originalRequirements: [AgentInstruction.Requirement]?
     let isolatedEvidence: [AgentIsolatedEvidence]?
     let readOnlyActionsAudit: AgentActionsAuditReservation?
     let phase: AgentPhase
@@ -70,6 +71,7 @@ struct AgentStopReport: Codable {
     init(state: AgentTaskState) {
         taskID = state.id
         source = state.instruction?.source
+        originalRequirements = state.instruction?.requirements
         isolatedEvidence = state.isolatedEvidence
         readOnlyActionsAudit = state.readOnlyActionsAudit
         phase = state.phase
@@ -97,12 +99,21 @@ struct AgentStopReport: Codable {
 }
 
 
-// A user can review and share this handoff without exporting the checkpoint's
-// source bytes, model output, remote log bodies, or credential-bearing URLs.
 extension AgentStopReport {
-    var portableHandoff: String {
+    var portableHandoff: String { handoff(includeSource: false) }
+
+    func handoff(includeSource: Bool) -> String {
+        func safe(_ value: String) -> String {
+            let lower = value.lowercased()
+            if AgentRoleKnowledgeContext.containsCredentialMarker(value) ||
+                ["x-amz-signature=", "sig=", "password=", "api_key="].contains(where: lower.contains) {
+                return "機密の可能性があるため省略"
+            }
+            return value
+        }
         var lines = ["# AxForge タスク引き継ぎ", "", "- タスク: " + taskID.uuidString,
                      "- 工程: " + phase.rawValue, "- 再開地点: " + (resumePhase ?? phase).rawValue]
+        if let reason { lines.append("- 停止理由: " + safe(reason)) }
         if let scope = autonomy {
             lines.append("- 対象: " + scope.target.repository + " @ " + scope.target.branch)
         }
@@ -111,6 +122,10 @@ extension AgentStopReport {
         lines.append(contentsOf: ["", "## 要件と試行"])
         lines.append("- 検証済み: " + verifiedEvidence.keys.sorted().joined(separator: ", "))
         lines.append("- 未解決: " + unresolved.joined(separator: ", "))
+        for requirement in originalRequirements ?? [] where includeSource {
+            lines.append("- " + safe(requirement.id) + " / p.\(requirement.page) L\(requirement.firstLine)–\(requirement.lastLine)")
+            lines.append(safe(requirement.original))
+        }
         for attempt in AgentAttempt.allCases {
             lines.append("- " + attempt.rawValue + ": " + String(attempts[attempt, default: 0]) +
                          "/" + String(limits[attempt, default: 0]))
@@ -119,6 +134,12 @@ extension AgentStopReport {
         for item in actionsObservations ?? [] {
             if let run = item.run {
                 lines.append("- Run " + String(run.id) + " / 試行 " + String(run.run_attempt) + " / " + item.revision)
+                for job in item.jobs ?? [] {
+                    lines.append("  - Job \(job.id) " + safe(job.name) + " / " + (job.conclusion ?? job.status))
+                    for step in job.steps ?? [] {
+                        lines.append("    - Step \(step.number) " + safe(step.name) + " / " + (step.conclusion ?? step.status))
+                    }
+                }
             } else if let intent = item.dispatchIntent {
                 lines.append("- 起動結果未確定: " + intent.id.uuidString)
             }
@@ -136,8 +157,25 @@ extension AgentStopReport {
         }
         lines.append(contentsOf: ["", "## 原因候補の参照"])
         for item in findings {
-            lines.append("- " + item.path + ":" + String(item.firstLine) + " @ " + item.revision +
+            lines.append("- " + safe(item.path) + ":\(item.firstLine)–\(item.lastLine)" + " @ " + item.revision +
                          " / " + item.confidence.rawValue)
+            if includeSource {
+                lines.append(safe(item.excerpt))
+                if let details = item.details {
+                    lines.append("  - 症状: " + safe(details.symptom))
+                    lines.append("  - 期待: " + safe(details.expected))
+                    lines.append("  - 実際: " + safe(details.actual))
+                    lines.append("  - 支持証拠: " + safe(details.directEvidence.joined(separator: ", ")))
+                    lines.append("  - 反証: " + safe(details.opposingEvidence.joined(separator: ", ")))
+                }
+            }
+        }
+        if !history.isEmpty {
+            lines.append(contentsOf: ["", "## 試行履歴"])
+            for entry in history {
+                lines.append("- \(entry.kind.rawValue) #\(entry.attempt) / \(entry.revision) / " + safe(entry.outcome))
+                lines.append("  " + safe(entry.summary))
+            }
         }
         if let fault = faults?.last {
             lines.append(contentsOf: ["", "## 最新の障害",

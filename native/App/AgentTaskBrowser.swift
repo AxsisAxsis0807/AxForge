@@ -73,12 +73,15 @@ private struct AgentTaskReportView: View {
     @State private var runningAutonomy = false
     @State private var executionMessage: String?
     @State private var showHandoff = false
+    @State private var includeHandoffSource = false
     @State private var findingToApprove: AgentFinding?
     @State private var confirmIndependent = false
     @State private var importingIsolatedEvidence = false
     @State private var reproductionRequest: String?
     @State private var runtimeReproductionPreview: String?
     @State private var pullRequestPreview: AgentPullRequestIntent?
+    @State private var showExternalProposal = false
+    @State private var externalProposalText = ""
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -196,31 +199,11 @@ private struct AgentTaskReportView: View {
                 }
             }
             if report.phase == .completed && report.autonomy != nil {
-                Section("プルリクエスト") {
-                    if let operation = report.pullRequest {
-                        if let number = operation.number,
-                           let url = URL(string: "https://github.com/\(operation.target.repository)/pull/\(number)") {
-                            Link("下書き PR #\(number) を開く", destination: url)
-                        } else {
-                            Text("作成結果の照合が必要です。")
-                            Button("作成済み PR を照合") { reconcileTaskPullRequest() }
-                                .disabled(acting || runningAutonomy)
-                        }
-                    } else if let draft = pullRequestPreview {
-                        Text(draft.title)
-                        LabeledContent("リポジトリ", value: draft.target.repository)
-                        LabeledContent("変更ブランチ", value: draft.target.branch)
-                        LabeledContent("取り込み先", value: draft.base)
-                        Text(draft.revision).font(.caption.monospaced()).textSelection(.enabled)
-                        Button("承認して下書き PR を作成") { submitTaskPullRequest(draft) }
-                            .disabled(acting || runningAutonomy)
-                        Button("キャンセル") { pullRequestPreview = nil }
-                            .disabled(acting)
-                    } else {
-                        Button("下書き PR をプレビュー") { prepareTaskPullRequest() }
-                            .disabled(acting || runningAutonomy)
-                    }
+                Section("検証済み知識") {
+                    Button("検証結果をローカル知識へ保存") { saveTaskKnowledge() }
+                        .disabled(acting || runningAutonomy)
                 }
+                pullRequestSection
             }
             if report.autonomy != nil && report.executionSettings != nil {
                 Section("隔離CIの参考証跡") {
@@ -295,7 +278,17 @@ private struct AgentTaskReportView: View {
             }
             if [.blocked, .stopped, .investigating, .paused].contains(report.phase) {
                 Section("引き継ぎ") {
-                    Button("共有用の引き継ぎを確認") { showHandoff = true }
+                    Button("共有用の引き継ぎを確認") {
+                        includeHandoffSource = false
+                        showHandoff = true
+                    }
+                    if report.autonomy != nil {
+                        Button("外部AIの提案を取り込む") {
+                            externalProposalText = ""
+                            showExternalProposal = true
+                        }
+                        .disabled(acting || runningAutonomy)
+                    }
                 }
             }
             if let faults = report.faults, !faults.isEmpty {
@@ -333,8 +326,11 @@ private struct AgentTaskReportView: View {
         }
         .sheet(isPresented: $showHandoff) {
             NavigationStack {
+                let handoff = report.handoff(includeSource: includeHandoffSource)
                 ScrollView {
-                    Text(report.portableHandoff)
+                    Toggle("原要求とコード抜粋を含める", isOn: $includeHandoffSource)
+                        .padding([.horizontal, .top])
+                    Text(handoff)
                         .font(.footnote.monospaced())
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -343,10 +339,11 @@ private struct AgentTaskReportView: View {
                 .navigationTitle("引き継ぎ")
                 .toolbar {
                     Button("閉じる") { showHandoff = false }
-                    ShareLink(item: report.portableHandoff) { Text("共有") }
+                    ShareLink(item: handoff) { Text("共有") }
                 }
             }
         }
+        .sheet(isPresented: $showExternalProposal) { externalProposalSheet }
         .sheet(isPresented: $showExecutionSettings) {
             AgentExecutionSettingsView(report: report, didSave: refresh)
         }
@@ -374,6 +371,57 @@ private struct AgentTaskReportView: View {
             Button("タスクを停止", role: .destructive) { perform(.stop) }
         } message: {
             Text("送信済みのGitHub操作やActions Runは別途照合されます。")
+        }
+    }
+
+    private var pullRequestSection: some View {
+        Section("プルリクエスト") {
+            if let operation = report.pullRequest {
+                if let number = operation.number,
+                   let url = URL(string: "https://github.com/\(operation.target.repository)/pull/\(number)") {
+                    Link("下書き PR #\(number) を開く", destination: url)
+                } else {
+                    Text("作成結果の照合が必要です。")
+                    Button("作成済み PR を照合") { reconcileTaskPullRequest() }
+                        .disabled(acting || runningAutonomy)
+                }
+            } else if let draft = pullRequestPreview {
+                Text(draft.title)
+                LabeledContent("リポジトリ", value: draft.target.repository)
+                LabeledContent("変更ブランチ", value: draft.target.branch)
+                LabeledContent("取り込み先", value: draft.base)
+                Text(draft.revision).font(.caption.monospaced()).textSelection(.enabled)
+                Button("承認して下書き PR を作成") { submitTaskPullRequest(draft) }
+                    .disabled(acting || runningAutonomy)
+                Button("キャンセル") { pullRequestPreview = nil }
+                    .disabled(acting)
+            } else {
+                Button("下書き PR をプレビュー") { prepareTaskPullRequest() }
+                    .disabled(acting || runningAutonomy)
+            }
+        }
+    }
+
+    private var externalProposalSheet: some View {
+        NavigationStack {
+            Form {
+                Text("提案は未検証としてローカル知識に保存されます。資格情報を除いて貼り付けてください。")
+                TextEditor(text: $externalProposalText)
+                    .frame(minHeight: 180)
+                    .accessibilityLabel("外部AIの提案")
+                if let actionError { Text(actionError).foregroundStyle(.secondary) }
+            }
+            .navigationTitle("未検証の提案")
+            .interactiveDismissDisabled(acting)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { showExternalProposal = false }.disabled(acting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("ローカルに保存") { importExternalProposal() }
+                        .disabled(acting || externalProposalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
         }
     }
 
@@ -473,6 +521,39 @@ private struct AgentTaskReportView: View {
             } catch {
                 if let updated = try? await AgentTaskStore.application.report(report.taskID) { report = updated }
                 actionError = "PR の作成または照合を完了できませんでした。"
+            }
+        }
+    }
+
+    @MainActor private func importExternalProposal() {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        let text = externalProposalText
+        Task { @MainActor in
+            defer { acting = false }
+            do {
+                let state = try await AgentTaskStore.application.load(report.taskID)
+                try await AgentKnowledgeStore.application.importExternalProposal(text, task: state)
+                externalProposalText = ""
+                showExternalProposal = false
+            } catch {
+                actionError = "提案を保存できませんでした。対象コミットと入力内容を確認してください。"
+            }
+        }
+    }
+
+    @MainActor private func saveTaskKnowledge() {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        Task { @MainActor in
+            defer { acting = false }
+            do {
+                try await AgentApplicationAutonomy.shared.saveVerifiedKnowledge(taskID: report.taskID)
+                executionMessage = "検証結果をローカル知識と照合しました。"
+            } catch {
+                actionError = "検証結果をローカル知識へ保存できませんでした。"
             }
         }
     }

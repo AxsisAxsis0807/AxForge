@@ -254,6 +254,12 @@ actor AgentApplicationAutonomy {
                         requirements: requiredChecks, finalAudit: true)
                 }
                 try await AgentCoordinator.application.complete(taskID: taskID, writer: writer)
+                do {
+                    try await saveVerifiedKnowledge(taskID: taskID)
+                } catch {
+                    try await AgentCoordinator.application.recordAutonomousFault(taskID: taskID,
+                                                                                component: .knowledge, kind: .unavailable)
+                }
                 return .quiescent(.inactive)
             case .waitingForActions:
                 let now = DispatchTime.now().uptimeNanoseconds
@@ -271,5 +277,10 @@ actor AgentApplicationAutonomy {
             }
         }
         throw CancellationError()
+    }
+
+    func saveVerifiedKnowledge(taskID: UUID) async throws {
+        let completed = try await AgentTaskStore.application.load(taskID)
+        try await AgentKnowledgeStore.application.recordVerifiedCompletion(completed)
     }
 }

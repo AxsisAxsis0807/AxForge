@@ -9,6 +9,7 @@ struct AgentKnowledgeLibraryView: View {
     @State private var importing = false
     @State private var exporting = false
     @State private var saving = false
+    @State private var query = ""
     @State private var document: AgentKnowledgeDocument?
     @State private var disableID: String?
     @State private var confirmDisable = false
@@ -22,7 +23,7 @@ struct AgentKnowledgeLibraryView: View {
                 }
                 .disabled(saving)
                 if let message { Text(message).foregroundStyle(.secondary) }
-                ForEach(entries, id: \.id) { item in
+                ForEach(visibleEntries, id: \.id) { item in
                     DisclosureGroup {
                         Text(item.text).textSelection(.enabled)
                         Text(item.revision).font(.caption.monospaced()).textSelection(.enabled)
@@ -43,6 +44,7 @@ struct AgentKnowledgeLibraryView: View {
                 }
             }
             .navigationTitle("ローカル知識")
+            .searchable(text: $query, prompt: "本文、要件ID、プロジェクト、ファイル")
             .toolbar { Button("閉じる") { dismiss() } }
             .task { await reload() }
             .refreshable { await reload() }
@@ -58,6 +60,19 @@ struct AgentKnowledgeLibraryView: View {
                 if case .failure = result { message = "書き出しに失敗しました。" }
                 document = nil
             }
+        }
+    }
+
+    private var visibleEntries: [AgentKnowledgeEntry] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return entries }
+        return entries.filter { item in
+            guard item.metadata?.active != false else { return false }
+            let metadata = item.metadata
+            let fields = [item.id, item.namespace, item.text, metadata?.title, metadata?.project].compactMap { $0 }
+            let labels = (metadata?.requirementIDs ?? []) + (metadata?.files ?? []) +
+                (metadata?.tags ?? []) + (metadata?.technologies ?? [])
+            return (fields + labels).contains { $0.localizedStandardContains(term) }
         }
     }
 
