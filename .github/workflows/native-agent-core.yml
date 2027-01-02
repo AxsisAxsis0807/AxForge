@@ -15,7 +15,55 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Compile and run isolated core
+        shell: bash
         run: |
-          swiftc native/App/AgentTaskState.swift native/App/AgentTaskStore.swift native/App/AgentPermission.swift native/App/AgentCoordinator.swift native/App/AgentRolePrompt.swift native/App/AgentInstruction.swift native/App/AgentWorkPlan.swift native/App/AgentFault.swift native/App/AgentKnowledge.swift native/App/AgentKnowledgeStore.swift native/App/AgentGitScope.swift native/App/AgentGitOperation.swift native/App/AgentGitWriter.swift native/App/AgentActionsReader.swift native/App/AgentGitReader.swift native/App/AgentGitCredentials.swift native/tools/AgentCoreCheck.swift -o "$RUNNER_TEMP/agent-core-check"
-          "$RUNNER_TEMP/agent-core-check"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          scratch="$(mktemp -d "$RUNNER_TEMP/axforge-core.XXXXXX")"
+          scratch="$(cd "$scratch" && pwd -P)"
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir "$scratch/source" "$scratch/home" "$scratch/tmp"
+          git archive --format=tar "$GITHUB_SHA" native/App native/tools/AgentCoreCheck.swift |
+            tar -xf - -C "$scratch/source"
+          cat > "$scratch/runtime.sb" <<'PROFILE'
+          (version 1)
+          (allow default)
+          (deny network*)
+          (deny file-write*)
+          (allow file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))
+          PROFILE
+          cd "$scratch/source"
+          export TMPDIR="$scratch/tmp"
+          swiftc native/App/AgentTaskState.swift native/App/AgentTaskStore.swift native/App/AgentPermission.swift native/App/AgentCoordinator.swift native/App/AgentRolePrompt.swift native/App/AgentInstruction.swift native/App/AgentWorkPlan.swift native/App/AgentFault.swift native/App/AgentKnowledge.swift native/App/AgentKnowledgeStore.swift native/App/AgentGitScope.swift native/App/AgentGitOperation.swift native/App/AgentGitWriter.swift native/App/AgentActionsReader.swift native/App/AgentGitReader.swift native/App/AgentGitCredentials.swift native/tools/AgentCoreCheck.swift -o "$scratch/agent-core-check"
+          /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin \
+            /usr/bin/sandbox-exec -D "SCRATCH=$scratch" -f "$scratch/runtime.sb" "$scratch/agent-core-check" |
+            tee "$scratch/result.log"
+          grep -Fxq 'AXFORGE_REPRODUCTION stale-head-during-source-read preserved-investigation' "$scratch/result.log"
+          mkdir -p "$RUNNER_TEMP/axforge-evidence"
+          python3 - "$RUNNER_TEMP/axforge-evidence/isolated-core.json" <<'PYTHON'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          evidence = {
+              "schema": 1,
+              "kind": "isolated-product-core-execution",
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "revision": os.environ["GITHUB_SHA"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "case": "stale-head-during-source-read",
+              "result": "preserved-investigation",
+              "remote": "in-memory-fixture",
+          }
+          Path(sys.argv[1]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isolated-core-evidence
+          path: ${{ runner.temp }}/axforge-evidence/isolated-core.json
+          if-no-files-found: error

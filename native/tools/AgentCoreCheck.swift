@@ -947,6 +947,7 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     } catch AgentStateError.staleApproval {}
     let stillInvestigating = try await store.load(id)
     precondition(stillInvestigating.phase == .investigating && stillInvestigating.findings == checkpoint.findings)
+    print("AXFORGE_REPRODUCTION stale-head-during-source-read preserved-investigation")
     try await coordinator.saveIndependentCandidate(taskID: id, writer: writer, actions: matchingActions)
     let investigation = try await store.load(id)
     guard let finding = investigation.findings.last, let work = investigation.activeWorkID else {

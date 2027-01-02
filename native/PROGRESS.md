@@ -683,3 +683,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 基準の確認済み [署名なしIPA 18435584703](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53227346028/artifacts/18435584703) の実装SHAは `bddb66f05d2eb20e2f8754566ab63a4546ae9af9`。今回の変更を含むIPAは後続Runの成果物を使用する。
 - 実装 `8fb8662bb9e4f4e08bb2cc967a30dfa861cd4fd4` の [Core 53228840573](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53228840573) は記録時点で `queued`、[IPA 53228840604](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53228840604) は `queued`。
 - 再開地点は上記Runの確定、`AgentActionsReader.replayFailureDiagnostic` で拒否された際の故障報告と関連試験、隔離環境での製品コード再現、承認対象での端末全工程検証、Phase I要求単位の残り照合。自己開発移行未達、仮完成未達、正式完成未達、配布No-Go。通常0/5、最終0/10。
+
+### P0 隔離した製品コア実行の証跡
+
+- 基準 `10b04fe33561d3c1341bc48a867c40be968a9a48`。コアCIはcheckoutのSHAを確認し、そのSHAから製品コードとテストを一時領域に展開してコンパイルする。製品コアの実行はGitHub資格情報を渡さない環境で、ネットワークと一時領域外書き込みを拒否するmacOSの隔離プロファイル下で行う。
+- 模擬リモートでソース読取中にHEADを変更し、実際の製品Coordinatorが候補を保存せず調査状態を維持することを検査する。テスト通過時のみ、実装SHA、Run/attempt、ケース名、結果を構造化成果物へ保存する。既存の診断ログ再解析とは別の証跡。対象はこの競合ケースで、個別利用者の任意の製品障害をアプリから隔離再実行する機能は未実装。
+- 次に新規Runの成功と成果物を照合する。証跡を端末の独立調査へ取り込む検証済みアダプタ、承認付き全工程実証、Phase Iの全要求照合は残る。P2は保留。自己開発移行未達、仮完成未達、配布No-Go。
