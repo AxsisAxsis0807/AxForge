@@ -607,7 +607,7 @@ actor AgentCoordinator {
         }
     }
 
-    func saveIndependentCandidate(taskID: UUID, writer: AgentGitWriter) async throws {
+    func saveIndependentCandidate(taskID: UUID, writer: AgentGitWriter, actions: AgentActionsReader) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
         controlledTask = taskID
@@ -621,6 +621,11 @@ actor AgentCoordinator {
         let revision = try await writer.currentHEAD()
         let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
         let context = try state.independentDiagnosticContext(target: target, revision: revision)
+        guard let observation = state.actionsObservations?.first(where: {
+            $0.gitOperationID == context.operationID && $0.run?.id == context.runID && $0.revision == revision
+        }), await actions.allowsMonitoring(target: target, workflow: observation.workflow) else {
+            throw AgentStateError.missingEvidence
+        }
         guard let diagnostic = context.diagnostics?.first(where: {
             $0.category == "compiler error" && state.autonomy?.allows($0.path) == true
         }), let file = try await writer.coderSources(paths: [diagnostic.path], expectedHEAD: revision).first,
@@ -631,11 +636,12 @@ actor AgentCoordinator {
         guard !AgentRoleKnowledgeContext.containsCredentialMarker(line) else {
             throw AgentStateError.missingEvidence
         }
+        let replayed = try await actions.replayFailureDiagnostic(diagnostic, context: context, workflow: observation.workflow)
         guard try await writer.currentHEAD() == revision else { throw AgentStateError.staleApproval }
         try Task.checkCancellation()
         guard !interruptionRequested else { throw CancellationError() }
         try await store.update(taskID) { state in
-            try state.saveIndependentCandidate(target: target, revision: revision, diagnostic: diagnostic, sourceLine: line)
+            try state.saveIndependentCandidate(target: target, revision: revision, diagnostic: diagnostic, sourceLine: line, replayed: replayed)
         }
     }
 

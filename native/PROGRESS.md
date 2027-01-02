@@ -663,3 +663,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 調査時のHEAD競合検査は、独立したホストテスト関数内で直接 `precondition` を呼ぶよう修正した。中間コミットのCore結果と修正後の検証を区別する。
 - 指定されたプロジェクト連携のCore [53226729590](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53226729590) は `in_progress`、IPA [53226729518](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53226729518) は `queued`。記録時点の状態。P0修正を含む実装 `bddb66f05d2eb20e2f8754566ab63a4546ae9af9` のCore [53227346089](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53227346089) は `queued`、IPA [53227346028](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53227346028) は `pending`。
 - 次は最新Coreで調査中のHEAD更新・承認・再検証の回帰を確認し、隔離再現から検証証跡への接続、AxForge作業ブランチの承認付き全工程検証、Phase Iの全要求照合へ進む。通常監査0/5、最終監査0/10。
+
+### P0 再現可能な診断証跡と P1 文書タスクの作業ファイル
+
+- 基準 `ef9e32dc25929649ce2e99e1b77b773a4b46a048`。指定のCore 53226729590、IPA 53226729518、修正後Core 53227346089、IPA 53227346028 はすべて成功。成功済みRunの再実行なし。
+- 独立調査では保存済み失敗と同一のRun・attempt・SHAのジョブを読み直し、必須Stepの失敗とコンパイラ診断の構造・ハッシュをメモリ内で再現してから候補を保存する。新規CI、書き込み、製品コードの実行は行わない。証跡には再現したRun/attempt/job/stepと診断ハッシュのみを記録する。これは診断の再現であり、製品の根本原因を隔離環境で再実行する機能は残る。
+- 文書から作ったタスクにファイルが指定されていない場合、初回承認で個別指定されたファイルを作業候補に使う。指示書にファイルがある場合はその一覧を優先し、承認外を拒否する。ディレクトリからの自動展開は行わない。
+- Coreの模擬経路で、異なるattempt・診断の拒否、証跡保存、HEAD競合、明示承認、修正、同一SHAの再検証を扱う。実GitHub、iPhone 16e、全要求単位のPhase Iは未完了。自己開発移行未達、仮完成未達、正式完成未達、配布No-Go。

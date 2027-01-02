@@ -75,6 +75,16 @@ struct AgentAutonomyAuthorization: Codable, Sendable {
             }
     }
 
+    func developmentPaths(declared: Set<String>) throws -> [String] {
+        // An empty source list must not silently make an otherwise valid task unusable.
+        // Only individually approved paths may fill that gap.
+        let paths = declared.isEmpty ? filePaths : declared
+        guard (1...64).contains(paths.count), paths.allSatisfy({ AgentGitScope.validPath($0) && allows($0) }) else {
+            throw AgentStateError.missingEvidence
+        }
+        return paths.sorted()
+    }
+
     func allows(_ path: String) -> Bool {
         filePaths.contains(path) || directories.contains { path.hasPrefix($0 + "/") }
     }
@@ -98,7 +108,7 @@ enum AgentAutonomousStep: Equatable, Sendable {
     case waitingForReconciliation, waitingForReview, inactive
 }
 
-struct AgentFailedCheck: Codable, Sendable {
+struct AgentFailedCheck: Codable, Equatable, Sendable {
     let requirement: String
     let jobID: Int
     let step: Int

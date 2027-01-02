@@ -22,7 +22,13 @@ actor AgentApplicationAutonomy {
         runningTask = taskID
         defer { runningTask = nil }
         let writer = try await investigationWriter(taskID: taskID)
-        try await AgentCoordinator.application.saveIndependentCandidate(taskID: taskID, writer: writer)
+        let state = try await AgentTaskStore.application.load(taskID)
+        guard let settings = state.executionSettings,
+              let token = try await AgentGitCredentials().load(repository: writer.scope.repository) else {
+            throw AgentStateError.missingEvidence
+        }
+        let actions = try AgentActionsReader(scope: writer.scope, allowedWorkflows: [settings.workflow], token: token)
+        try await AgentCoordinator.application.saveIndependentCandidate(taskID: taskID, writer: writer, actions: actions)
     }
 
     func approveIndependentRepair(taskID: UUID, finding: AgentFinding) async throws {
@@ -74,7 +80,7 @@ actor AgentApplicationAutonomy {
                                             retryWorkflows: settings.retryStartupFailures == true ? [settings.workflow] : [],
                                             dispatchPolicy: settings.dispatchPolicy, token: token)
         let checks = bindings.mapValues { AgentActionsReader.Requirement(job: $0.job, step: $0.step) }
-        let paths = Set(instruction.requirements.flatMap(\.paths)).sorted()
+        let paths = try authorization.developmentPaths(declared: Set(instruction.requirements.flatMap(\.paths)))
         let policy = AgentNativeAutonomousPolicy(
             sourcePaths: paths, contextLimit: settings.contextLimit,
             maximumNewTokens: settings.maximumNewTokens, maximumOutputBytes: 2_000_000,

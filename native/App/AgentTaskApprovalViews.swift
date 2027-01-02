@@ -34,6 +34,8 @@ struct AgentInitialAuthorizationView: View {
 
                 Section {
                     TextField("ディレクトリ", text: $directories, axis: .vertical)
+                    Text("指示書に作業ファイルがない場合は、対象ファイルを個別に指定してください。")
+                        .font(.caption).foregroundStyle(.secondary)
                     TextField("個別ファイル", text: $paths, axis: .vertical)
                 } header: {
                     Text("変更を許可する範囲")

@@ -300,6 +300,32 @@ actor AgentActionsReader {
         return try await log(jobID)
     }
 
+    func replayFailureDiagnostic(_ diagnostic: AgentFailureDiagnostic,
+                                 context: AgentRepairContext, workflow: Int) async throws -> AgentFailedCheck {
+        let run = try await run(id: context.runID, workflow: workflow, revision: context.revision)
+        guard run.run_attempt == context.runAttempt, run.status == "completed", run.conclusion == "failure",
+              let log else { throw AgentActionsError.mismatchedRun }
+        let jobs = try await jobs(for: run, revision: context.revision)
+        for jobID in Set(context.failures.map(\.jobID)).sorted().prefix(4) {
+            try Task.checkCancellation()
+            guard let job = jobs.first(where: { $0.id == jobID && $0.status == "completed" && $0.conclusion == "failure" }),
+                  let failed = context.failures.first(where: { failure in
+                      failure.jobID == jobID && failure.jobName == job.name &&
+                      job.steps?.contains(where: {
+                          $0.number == failure.step && $0.name == failure.stepName && $0.conclusion == "failure"
+                      }) == true
+                  }) else { continue }
+            let replayed = AgentFailureDiagnostic.extract(try await log(jobID), allowedPaths: [diagnostic.path])
+            if replayed.contains(diagnostic) {
+                let latest = try await self.run(id: run.id, workflow: workflow, revision: context.revision)
+                guard latest.run_attempt == run.run_attempt, latest.status == "completed",
+                      latest.conclusion == "failure" else { throw AgentActionsError.mismatchedRun }
+                return failed
+            }
+        }
+        throw AgentActionsError.denied
+    }
+
     private func authorize(workflow: Int, revision: String) throws {
         guard workflow > 0, allowedWorkflows.contains(workflow), revision.utf8.count == 40,
               revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {

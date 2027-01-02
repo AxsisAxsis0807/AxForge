@@ -812,6 +812,15 @@ import Foundation
         require(settingsMapping.resolveChecks(for: ["A", "B"])?.values.count == 2)
         require(settingsMapping.resolveChecks(for: ["A", "B"])?["B"]?.step == "Run")
 
+        let fileApproval = AgentAutonomyAuthorization(target: autonomousTarget, directories: ["native"],
+            filePaths: [change.path], requirements: ["A"])
+        let inferredPaths = try fileApproval.developmentPaths(declared: [])
+        require(inferredPaths == [change.path])
+        rejects { _ = try fileApproval.developmentPaths(declared: ["outside.swift"]) }
+        let directoryOnly = AgentAutonomyAuthorization(target: autonomousTarget, directories: ["native"],
+            filePaths: [], requirements: ["A"])
+        rejects { _ = try directoryOnly.developmentPaths(declared: []) }
+
         let timeout = AgentTaskFault.classify(URLError(.timedOut))
         require(timeout == .timedOut)
         try await afterRestart.recordAutonomousFault(taskID: planTaskID, component: .reviewer, kind: timeout)
@@ -897,21 +906,54 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     try await store.create(checkpoint)
     try await coordinator.control(taskID: id, .stop)
     try await coordinator.startInvestigation(taskID: id)
+    guard let context = checkpoint.repairContext, let failed = context.failures.first,
+          let observation = checkpoint.actionsObservations?.first(where: { $0.run?.id == context.runID }) else {
+        fatalError("Missing isolated diagnostic fixture")
+    }
+    func replayReader(attempt: Int, message: String) -> AgentActionsReader {
+        AgentActionsReader(repository: scope.repository, branch: scope.branch, allowedWorkflows: [observation.workflow],
+                           log: { _ in "\(path):1:1: error: \(message)" }) { endpoint, _ in
+            if endpoint.last == "jobs" {
+                let job = AgentActionsReader.Job(id: failed.jobID, run_id: context.runID, name: failed.jobName,
+                    head_sha: revision, status: "completed", conclusion: "failure", steps: [
+                        .init(name: failed.stepName, number: failed.step, status: "completed", conclusion: "failure")
+                    ])
+                let bytes = try JSONEncoder().encode(job)
+                return Data("{\"total_count\":1,\"jobs\":[\(String(decoding: bytes, as: UTF8.self))]}".utf8)
+            }
+            let run = AgentActionsReader.Run(id: context.runID, workflow_id: observation.workflow,
+                head_sha: revision, head_branch: scope.branch, event: "push", status: "completed",
+                conclusion: "failure", run_attempt: attempt, run_started_at: nil, updated_at: nil, display_title: nil)
+            return try JSONEncoder().encode(run)
+        }
+    }
+    let matchingActions = replayReader(attempt: context.runAttempt, message: "fixture error")
+    do {
+        try await coordinator.saveIndependentCandidate(taskID: id, writer: writer,
+            actions: replayReader(attempt: context.runAttempt + 1, message: "fixture error"))
+        fatalError("Accepted a different workflow attempt")
+    } catch AgentActionsError.mismatchedRun {}
+    do {
+        try await coordinator.saveIndependentCandidate(taskID: id, writer: writer,
+            actions: replayReader(attempt: context.runAttempt, message: "unrelated error"))
+        fatalError("Accepted a different compiler diagnostic")
+    } catch AgentActionsError.denied {}
     let racingRemote = AgentIndependentRemote(revision: revision, newRevision: newRevision, path: path,
                                               advancesOnRead: true)
     let racingWriter = AgentGitWriter(scope: scope, remote: racingRemote)
     do {
-        try await coordinator.saveIndependentCandidate(taskID: id, writer: racingWriter)
+        try await coordinator.saveIndependentCandidate(taskID: id, writer: racingWriter, actions: matchingActions)
         fatalError("Saved a finding after the branch advanced during source retrieval")
     } catch AgentStateError.staleApproval {}
     let stillInvestigating = try await store.load(id)
     precondition(stillInvestigating.phase == .investigating && stillInvestigating.findings == checkpoint.findings)
-    try await coordinator.saveIndependentCandidate(taskID: id, writer: writer)
+    try await coordinator.saveIndependentCandidate(taskID: id, writer: writer, actions: matchingActions)
     let investigation = try await store.load(id)
     guard let finding = investigation.findings.last, let work = investigation.activeWorkID else {
         fatalError("Missing reviewed candidate")
     }
     precondition(investigation.phase == .repairApproval && finding.excerpt == "new")
+    precondition(finding.details?.directEvidence.contains(where: { $0.hasPrefix("diagnostic-sha256:") }) == true)
     let repairedFile = AgentGitFileChange(path: path, before: Data("new".utf8), after: Data("repaired".utf8))
     do {
         try await coordinator.write(taskID: id, writer: writer, expectedHEAD: revision, changes: [repairedFile],

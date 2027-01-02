@@ -733,9 +733,10 @@ struct AgentTaskState: Codable {
     }
 
     mutating func saveIndependentCandidate(target: AgentFindingTarget, revision: String,
-                                          diagnostic: AgentFailureDiagnostic, sourceLine: String) throws {
+                                          diagnostic: AgentFailureDiagnostic, sourceLine: String, replayed: AgentFailedCheck) throws {
         let context = try independentDiagnosticContext(target: target, revision: revision)
-        guard context.diagnostics?.contains(diagnostic) == true, autonomy?.allows(diagnostic.path) == true,
+        guard context.diagnostics?.contains(diagnostic) == true, context.failures.contains(replayed),
+              autonomy?.allows(diagnostic.path) == true,
               diagnostic.category == "compiler error",
               !sourceLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AgentStateError.missingEvidence
@@ -745,8 +746,11 @@ struct AgentTaskState: Codable {
             target: target, symptom: "Compiler reported an error on the selected revision",
             expected: "The required check compiles the changed source", actual: "The required check failed",
             explanation: "The compiler location matches the file and line in the pinned source. The root cause is still a hypothesis.",
-            reproduction: "Re-run the configured required check on this revision",
-            opposingEvidence: [], directEvidence: [], impact: diagnostic.path,
+            reproduction: "Reparsed the pinned Actions attempt log in a read-only replay",
+            opposingEvidence: [], directEvidence: [
+                "actions/run/\(context.runID)/attempt/\(context.runAttempt)/job/\(replayed.jobID)/step/\(replayed.step)",
+                "diagnostic-sha256:" + diagnostic.signature
+            ], impact: diagnostic.path,
             repairOptions: ["Propose a focused change at the reported location"],
             unresolved: ["No independent reproduction of the root cause"])
         let finding = AgentFinding(id: UUID(), revision: revision, path: diagnostic.path,
