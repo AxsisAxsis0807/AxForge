@@ -997,6 +997,18 @@ import Foundation
         let hints = try AgentRoleKnowledgeContext.optionalContext(index: isolated, query: "Add the file",
                                                                   project: scope.repository, role: .coder)
         require(hints.map(\.id) == ["public"])
+        let projectID = UUID()
+        let folderIndex = try AgentKnowledgeIndex(entries: [
+            AgentKnowledgeEntry(id: "matching-folder", namespace: "Project", revision: revision,
+                source: "verify", text: "Add the file", verified: true,
+                metadata: .init(project: scope.repository, projectID: projectID)),
+            AgentKnowledgeEntry(id: "other-folder", namespace: "Project", revision: revision,
+                source: "verify", text: "Add the file", verified: true,
+                metadata: .init(project: scope.repository, projectID: UUID()))
+        ])
+        let scoped = try AgentRoleKnowledgeContext.optionalContext(index: folderIndex, query: "Add the file",
+            project: scope.repository, role: .coder, projectID: projectID)
+        require(scoped.map(\.id) == ["matching-folder"])
         let fitting = try AgentTokenBudget.select(preferred: [11, 12, 13], contextLimit: 4, maximumNewTokens: 2) {
             fatalError("Fitting optional context was unnecessarily decoded again")
         }

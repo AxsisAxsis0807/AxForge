@@ -2,6 +2,7 @@ import Foundation
 
 struct AgentKnowledgeMetadata: Codable {
     var project: String?
+    var projectID: UUID?
     var title: String?
     var tags: [String] = []
     var technologies: [String] = []
@@ -52,7 +53,7 @@ struct AgentKnowledgeIndex {
     // Initial lexical retrieval, not embeddings or BM25. All returned text is untrusted data.
     func search(query: String, namespaces: Set<String>, maximumBytes: Int,
                 maximumResults: Int, project: String? = nil, role: AgentRole? = nil,
-                requirementIDs: Set<String> = []) throws -> [AgentKnowledgeEntry] {
+                requirementIDs: Set<String> = [], projectID: UUID? = nil) throws -> [AgentKnowledgeEntry] {
         guard maximumBytes > 0, maximumResults > 0 else {
             throw AgentKnowledgeError.budgetExceeded
         }
@@ -62,6 +63,10 @@ struct AgentKnowledgeIndex {
             guard entry.verified, namespaces.contains(entry.namespace), entry.metadata?.active != false else { return false }
             if entry.namespace == "Project", project == nil || entry.metadata?.project != project { return false }
             if let entryProject = entry.metadata?.project, entryProject != project { return false }
+            let entryProjectID = entry.metadata?.projectID
+            if entry.namespace == "Project" || entryProjectID != nil {
+                guard entryProjectID == projectID else { return false }
+            }
             if let roles = entry.metadata?.roles, !roles.isEmpty {
                 guard let role, roles.contains(role) else { return false }
             }
@@ -137,7 +142,7 @@ struct AgentRoleKnowledgeContext: Codable, Sendable {
     }
 
     static func optionalContext(index: AgentKnowledgeIndex, query: String, project: String,
-                                role: AgentRole) throws -> [Reference] {
+                                role: AgentRole, projectID: UUID? = nil) throws -> [Reference] {
         // Mandatory specification is sourced separately from the task checkpoint.
         let namespaces: Set<String>
         switch role {
@@ -147,7 +152,7 @@ struct AgentRoleKnowledgeContext: Codable, Sendable {
         case .git, .memory: return []
         }
         return try index.search(query: query, namespaces: namespaces, maximumBytes: 4_096,
-                                maximumResults: 4, project: project, role: role)
+                                maximumResults: 4, project: project, role: role, projectID: projectID)
             .filter { !containsCredentialMarker($0.text) && !containsCredentialMarker($0.id) }
             .map { Reference(id: $0.id, revision: $0.revision, text: $0.text) }
     }

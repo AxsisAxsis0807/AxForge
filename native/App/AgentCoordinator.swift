@@ -363,7 +363,8 @@ actor AgentCoordinator {
         let optional: [AgentRoleKnowledgeContext.Reference]
         do {
             let index = try await knowledge.index()
-            optional = try AgentRoleKnowledgeContext.optionalContext(index: index, query: query, project: project, role: role)
+            optional = try AgentRoleKnowledgeContext.optionalContext(index: index, query: query, project: project,
+                role: role, projectID: state.instruction?.source?.project?.id)
         } catch {
             try Task.checkCancellation()
             // The mandatory source is already validated. Record optional-search degradation and keep it.

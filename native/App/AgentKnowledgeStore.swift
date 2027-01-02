@@ -28,12 +28,14 @@ actor AgentKnowledgeStore {
         guard !entries.contains(where: {
             ($0.id == entry.id && $0.verified) ||
             ($0.verified && $0.namespace == entry.namespace && $0.metadata?.project == entry.metadata?.project &&
+             $0.metadata?.projectID == entry.metadata?.projectID &&
              $0.revision == entry.revision && $0.text == entry.text)
         }) else { throw AgentKnowledgeError.duplicateID }
         // A verified host result may promote its matching imported hypothesis.
         if let index = entries.firstIndex(where: { $0.id == entry.id }) {
             let old = entries[index]
             guard old.namespace == entry.namespace, old.metadata?.project == entry.metadata?.project,
+                  old.metadata?.projectID == entry.metadata?.projectID,
                   old.text == entry.text, old.revision == entry.revision else { throw AgentKnowledgeError.duplicateID }
             entries[index] = entry
         } else {
@@ -62,12 +64,14 @@ actor AgentKnowledgeStore {
             let text = requirement.description + "\nVerification: " + requirement.verification
             if let stored = old[id] {
                 guard stored.verified, stored.namespace == "Project", stored.metadata?.project == target.repository,
+                      stored.metadata?.projectID == instruction.source?.project?.id,
                       stored.revision == revision, stored.source == reference, stored.text == text else {
                     throw AgentKnowledgeError.duplicateID
                 }
                 continue
             }
-            let metadata = AgentKnowledgeMetadata(project: target.repository, title: requirement.id,
+            let metadata = AgentKnowledgeMetadata(project: target.repository, projectID: instruction.source?.project?.id,
+                title: requirement.id,
                 requirementIDs: [requirement.id], files: requirement.paths,
                 evidence: [reference], created: date, updated: date)
             entries.append(AgentKnowledgeEntry(id: id, namespace: "Project", revision: revision,
@@ -94,7 +98,8 @@ actor AgentKnowledgeStore {
             $0.revision == revision && $0.text == content
         }) { return stored.id }
         let id = UUID().uuidString
-        let metadata = AgentKnowledgeMetadata(project: target.repository, title: "外部AIの未検証提案",
+        let metadata = AgentKnowledgeMetadata(project: target.repository, projectID: task.instruction?.source?.project?.id,
+                                              title: "外部AIの未検証提案",
                                               created: date, updated: date)
         entries.append(AgentKnowledgeEntry(id: id, namespace: Self.externalProposalsNamespace, revision: revision,
                                            source: source, text: content, verified: false, metadata: metadata))
