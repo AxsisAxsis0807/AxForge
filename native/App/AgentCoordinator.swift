@@ -644,7 +644,35 @@ actor AgentCoordinator {
         }
     }
 
-    func saveIndependentCandidate(taskID: UUID, writer: AgentGitWriter, actions: AgentActionsReader) async throws {
+    func refreshIndependentDiagnostics(taskID: UUID, writer: AgentGitWriter, actions: AgentActionsReader) async throws -> Int {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
+        let state = try await store.load(taskID)
+        let revision = try await writer.currentHEAD()
+        let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
+        let context = try state.independentDiagnosticContext(target: target, revision: revision)
+        guard let authorization = state.autonomy,
+              let observation = state.actionsObservations?.first(where: {
+                  $0.gitOperationID == context.operationID && $0.revision == revision &&
+                  $0.run?.id == context.runID && $0.run?.run_attempt == context.runAttempt
+              }),
+              let run = observation.run, await actions.allowsMonitoring(target: target, workflow: observation.workflow) else {
+            throw AgentStateError.missingEvidence
+        }
+        let approved = try authorization.developmentPaths(declared: Set(state.instruction?.requirements.flatMap(\.paths) ?? []))
+        let logs = try await actions.collectFailureDiagnostics(failures: context.failures, run: run,
+            workflow: observation.workflow, revision: revision, allowedPaths: Set(approved))
+        guard logs.logsRead > 0 else { throw AgentActionsError.denied }
+        guard try await writer.currentHEAD() == revision else { throw AgentStateError.staleApproval }
+        try Task.checkCancellation()
+        return try await store.update(taskID) {
+            try $0.mergeIndependentDiagnostics(logs.diagnostics, for: context, target: target)
+        }
+    }
+
+    func saveIndependentCandidate(taskID: UUID, writer: AgentGitWriter, actions: AgentActionsReader,
+                                  selecting selected: AgentFailureDiagnostic? = nil) async throws {
         guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
         busy = true
         controlledTask = taskID
@@ -663,9 +691,9 @@ actor AgentCoordinator {
         }), await actions.allowsMonitoring(target: target, workflow: observation.workflow) else {
             throw AgentStateError.missingEvidence
         }
-        guard let diagnostic = context.diagnostics?.first(where: {
-            $0.canReplay && state.autonomy?.allows($0.path) == true
-        }), let file = try await writer.coderSources(paths: [diagnostic.path], expectedHEAD: revision).first,
+        let diagnostics = state.independentDiagnostics
+        guard let diagnostic = selected ?? diagnostics.first, diagnostics.contains(diagnostic),
+              let file = try await writer.coderSources(paths: [diagnostic.path], expectedHEAD: revision).first,
               let text = file.text else { throw AgentStateError.missingEvidence }
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         guard (1...lines.count).contains(diagnostic.line) else { throw AgentStateError.missingEvidence }

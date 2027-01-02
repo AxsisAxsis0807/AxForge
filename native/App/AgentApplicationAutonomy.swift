@@ -17,7 +17,7 @@ actor AgentApplicationAutonomy {
         return AgentGitWriter(scope: scope, remote: try AgentGitHubWriteRemote(scope: scope, token: token))
     }
 
-    func gatherIndependentCandidate(taskID: UUID) async throws {
+    func gatherIndependentCandidate(taskID: UUID, selecting diagnostic: AgentFailureDiagnostic? = nil) async throws {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID
         defer { runningTask = nil }
@@ -29,7 +29,8 @@ actor AgentApplicationAutonomy {
         }
         let actions = try AgentActionsReader(scope: writer.scope, allowedWorkflows: [settings.workflow], token: token)
         do {
-            try await AgentCoordinator.application.saveIndependentCandidate(taskID: taskID, writer: writer, actions: actions)
+            try await AgentCoordinator.application.saveIndependentCandidate(taskID: taskID, writer: writer,
+                                                                           actions: actions, selecting: diagnostic)
         } catch {
             let kind: AgentTaskFault.Kind
             if let actionsError = error as? AgentActionsError {
@@ -56,9 +57,23 @@ actor AgentApplicationAutonomy {
             approval: AgentRepairApproval(finding: finding, taskID: taskID), writer: writer)
     }
 
-    func exportCompilerReproduction(taskID: UUID) async throws -> String {
+    func refreshIndependentDiagnostics(taskID: UUID) async throws -> Int {
+        guard runningTask == nil else { throw AgentCoordinatorError.busy }
+        runningTask = taskID
+        defer { runningTask = nil }
+        let writer = try await investigationWriter(taskID: taskID)
         let state = try await AgentTaskStore.application.load(taskID)
-        let request = try state.compilerReproductionRequest()
+        guard let settings = state.executionSettings,
+              let token = try await AgentGitCredentials().load(repository: writer.scope.repository) else {
+            throw AgentStateError.missingEvidence
+        }
+        let actions = try AgentActionsReader(scope: writer.scope, allowedWorkflows: [settings.workflow], token: token)
+        return try await AgentCoordinator.application.refreshIndependentDiagnostics(taskID: taskID, writer: writer, actions: actions)
+    }
+
+    func exportCompilerReproduction(taskID: UUID, selecting diagnostic: AgentFailureDiagnostic? = nil) async throws -> String {
+        let state = try await AgentTaskStore.application.load(taskID)
+        let request = try state.compilerReproductionRequest(selecting: diagnostic)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return String(decoding: try encoder.encode(request), as: UTF8.self)

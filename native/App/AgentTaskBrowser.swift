@@ -274,11 +274,32 @@ private struct AgentTaskReportView: View {
             }
             if report.independentInvestigation == true && report.phase == .investigating {
                 Section("独立原因究明") {
-                    Button("失敗証跡から原因候補を取得") { independentAction(nil) }
+                    let diagnostics = report.independentDiagnostics ?? []
+                    Button("保存済みの試行から診断を再取得") { refreshFailureDiagnostics() }
                         .disabled(acting || runningAutonomy)
+                    if diagnostics.isEmpty {
+                        Text("照合できるソース位置付きの失敗診断がありません。")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Menu("失敗診断を選んで原因候補を取得") {
+                            ForEach(Array(diagnostics.enumerated()), id: \.offset) { _, diagnostic in
+                                Button("\(diagnostic.path):\(diagnostic.line) · \(diagnostic.category)") {
+                                    independentAction(nil, selecting: diagnostic)
+                                }
+                            }
+                        }
+                        .disabled(acting || runningAutonomy)
+                    }
                     if report.executionSettings?.reproductionWorkflow != nil {
-                        Button("コンパイラ再現の入力を作成") { prepareReproduction() }
+                        let compiler = diagnostics.filter { $0.category == "compiler error" }
+                        if !compiler.isEmpty {
+                            Menu("コンパイラ再現の対象を選ぶ") {
+                                ForEach(Array(compiler.enumerated()), id: \.offset) { _, diagnostic in
+                                    Button("\(diagnostic.path):\(diagnostic.line)") { prepareReproduction(selecting: diagnostic) }
+                                }
+                            }
                             .disabled(acting || runningAutonomy)
+                        }
                         if let reproductionRequest {
                             ShareLink("手動ワークフロー用JSONを共有", item: reproductionRequest)
                         }
@@ -505,7 +526,7 @@ private struct AgentTaskReportView: View {
         }
     }
 
-    @MainActor private func prepareReproduction() {
+    @MainActor private func prepareReproduction(selecting diagnostic: AgentFailureDiagnostic) {
         guard !acting, !runningAutonomy else { return }
         acting = true
         reproductionRequest = nil
@@ -513,7 +534,8 @@ private struct AgentTaskReportView: View {
         Task { @MainActor in
             defer { acting = false }
             do {
-                reproductionRequest = try await AgentApplicationAutonomy.shared.exportCompilerReproduction(taskID: report.taskID)
+                reproductionRequest = try await AgentApplicationAutonomy.shared.exportCompilerReproduction(taskID: report.taskID,
+                                                                                                            selecting: diagnostic)
             } catch {
                 actionError = "承認済みファイルとコンパイラ診断を照合できませんでした。"
             }
@@ -638,7 +660,7 @@ private struct AgentTaskReportView: View {
         }
     }
 
-    @MainActor private func independentAction(_ finding: AgentFinding?) {
+    @MainActor private func independentAction(_ finding: AgentFinding?, selecting diagnostic: AgentFailureDiagnostic? = nil) {
         guard !acting, !runningAutonomy else { return }
         let id = report.taskID
         acting = true
@@ -649,11 +671,28 @@ private struct AgentTaskReportView: View {
                 if let finding {
                     try await AgentApplicationAutonomy.shared.approveIndependentRepair(taskID: id, finding: finding)
                 } else {
-                    try await AgentApplicationAutonomy.shared.gatherIndependentCandidate(taskID: id)
+                    try await AgentApplicationAutonomy.shared.gatherIndependentCandidate(taskID: id, selecting: diagnostic)
                 }
                 await refresh()
             } catch {
                 actionError = "原因情報・対象HEAD・保存済みの失敗証跡を確認してください。"
+            }
+        }
+    }
+
+    @MainActor private func refreshFailureDiagnostics() {
+        guard !acting, !runningAutonomy else { return }
+        let id = report.taskID
+        acting = true
+        actionError = nil
+        Task {
+            defer { acting = false }
+            do {
+                let count = try await AgentApplicationAutonomy.shared.refreshIndependentDiagnostics(taskID: id)
+                await refresh()
+                executionMessage = "照合可能な診断 \(count) 件。"
+            } catch {
+                actionError = "保存した試行のログを取得できませんでした。既存の診断は保持されています。"
             }
         }
     }

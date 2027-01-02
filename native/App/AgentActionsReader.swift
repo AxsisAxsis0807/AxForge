@@ -485,6 +485,32 @@ actor AgentActionsReader {
               latest.conclusion == "failure" else { throw AgentActionsError.mismatchedRun }
     }
 
+    func collectFailureDiagnostics(failures: [AgentFailedCheck], run: Run, workflow: Int,
+                                   revision: String, allowedPaths: Set<String>) async throws
+        -> (diagnostics: [AgentFailureDiagnostic], fault: AgentTaskFault.Kind?, logsRead: Int) {
+        var diagnostics: [AgentFailureDiagnostic] = []
+        var fault: AgentTaskFault.Kind?
+        var logsRead = 0
+        for jobID in Set(failures.map(\.jobID)).sorted().prefix(4) {
+            do {
+                let log = try await failureLog(jobID: jobID, runID: run.id, workflow: workflow,
+                                               revision: revision, expectedAttempt: run.run_attempt)
+                diagnostics.append(contentsOf: AgentFailureDiagnostic.extract(log, allowedPaths: allowedPaths))
+                logsRead += 1
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch AgentActionsError.mismatchedRun {
+                throw AgentActionsError.mismatchedRun
+            } catch {
+                try Task.checkCancellation()
+                let kind = AgentTaskFault.classify(error)
+                fault = kind == .unknown ? .unavailable : kind
+            }
+        }
+        try await validateFailureAttempt(run, workflow: workflow, revision: revision)
+        return (diagnostics, fault, logsRead)
+    }
+
     func replayFailureDiagnostic(_ diagnostic: AgentFailureDiagnostic,
                                  context: AgentRepairContext, workflow: Int) async throws -> AgentFailedCheck {
         let run = try await run(id: context.runID, workflow: workflow, revision: context.revision)

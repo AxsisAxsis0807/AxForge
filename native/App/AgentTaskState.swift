@@ -825,13 +825,20 @@ struct AgentTaskState: Codable {
         phase = .investigating
     }
 
-    func compilerReproductionRequest() throws -> AgentCompilerReproductionRequest {
+    var independentDiagnostics: [AgentFailureDiagnostic] {
+        guard independentInvestigation == true, phase == .investigating,
+              let authorization = autonomy, let context = repairContext, context.workID == activeWorkID else { return [] }
+        return (context.diagnostics ?? []).filter { $0.canReplay && authorization.allows($0.path) }
+    }
+
+    func compilerReproductionRequest(selecting selected: AgentFailureDiagnostic? = nil) throws -> AgentCompilerReproductionRequest {
         guard independentInvestigation == true, phase == .investigating,
               let authorization = autonomy, let workflow = executionSettings?.reproductionWorkflow, workflow > 0,
-              let context = repairContext, context.workID == activeWorkID,
-              let diagnostic = context.diagnostics?.first(where: {
-                  $0.category == "compiler error" && authorization.allows($0.path)
-              }) else { throw AgentStateError.missingEvidence }
+              let context = repairContext, context.workID == activeWorkID else { throw AgentStateError.missingEvidence }
+        let diagnostics = independentDiagnostics.filter { $0.category == "compiler error" }
+        guard let diagnostic = selected ?? diagnostics.first, diagnostics.contains(diagnostic) else {
+            throw AgentStateError.missingEvidence
+        }
         let declared = Set(instruction?.requirements.flatMap(\.paths) ?? [])
         let paths = try authorization.developmentPaths(declared: declared)
         let request = AgentCompilerReproductionRequest(revision: context.revision, paths: paths,
@@ -894,7 +901,9 @@ struct AgentTaskState: Codable {
                   $0.commit == item.revision && $0.repository == target.repository && $0.branch == target.branch
               }) == true else { throw AgentStateError.missingEvidence }
         if let request = item.request {
-            guard try compilerReproductionRequest() == request else { throw AgentStateError.missingEvidence }
+            let diagnostic = AgentFailureDiagnostic(path: request.path, line: request.line,
+                category: "compiler error", signature: request.signature)
+            guard try compilerReproductionRequest(selecting: diagnostic) == request else { throw AgentStateError.missingEvidence }
         }
         if let runtime = item.runtimeRequest {
             guard item.result == "reproduced", let binding = runtime.binding,
@@ -923,6 +932,24 @@ struct AgentTaskState: Codable {
             throw AgentStateError.missingEvidence
         }
         return context
+    }
+
+    mutating func mergeIndependentDiagnostics(_ diagnostics: [AgentFailureDiagnostic],
+        for expected: AgentRepairContext, target: AgentFindingTarget) throws -> Int {
+        var context = try independentDiagnosticContext(target: target, revision: expected.revision)
+        guard context.operationID == expected.operationID, context.runID == expected.runID,
+              context.runAttempt == expected.runAttempt, let authorization = autonomy,
+              diagnostics.allSatisfy({ authorization.allows($0.path) }) else {
+            throw AgentStateError.staleApproval
+        }
+        var retained = context.diagnostics ?? []
+        for item in diagnostics where !retained.contains(item) {
+            if retained.count >= 96 { break }
+            retained.append(item)
+        }
+        context.diagnostics = retained
+        repairContext = context
+        return retained.filter { $0.canReplay }.count
     }
 
     mutating func saveIndependentCandidate(target: AgentFindingTarget, revision: String,

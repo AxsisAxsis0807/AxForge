@@ -55,6 +55,7 @@ struct AgentStopReport: Codable {
     let resumePhase: AgentPhase?
     let history: [AgentHistoryEntry]
     let findings: [AgentFinding]
+    let independentDiagnostics: [AgentFailureDiagnostic]?
     let gitOperations: [AgentGitOperation]?
     let pullRequest: AgentPullRequestIntent?
     let actionsObservations: [AgentActionsObservation]?
@@ -86,6 +87,7 @@ struct AgentStopReport: Codable {
         resumePhase = state.resumePhase
         history = state.history
         findings = state.findings
+        independentDiagnostics = state.independentDiagnostics
         gitOperations = state.gitOperations
         pullRequest = state.pullRequest
         actionsObservations = state.actionsObservations
