@@ -711,3 +711,4 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 取り込みは同じタスクの承認済みワークフローが出した同じタスクの確定SHAに限定する。既存のダイジェストを持たない古い成果物や、別のタスク・Run・attemptは参照証跡として登録できない。アプリ側の端末操作は未検証。
 - Phase Iの差分確認。Eの独立調査はログ再生、固定ケースの隔離CI、参考証跡取り込みをコードへ接続。P0/P1の個別障害の隔離実行契約と事実確認、自己開発実証、Phase I全件照合は残る。次は最新Coreの隔離実行と成果物を照合し、その共通基盤に承認済み再現ケースを接続する。通常0/5・最終0/10、正式完成未達、配布No-Go。
 - Core 53229702159 はコンパイル時に、失敗側のRunと修正後Runに同じローカル変数名を使用していたため失敗。失敗側を `failureObservation` に変更した。隔離実行と証跡の検査は修正版で再確認する。
+- テストの変数名修正を含む実装 `9d97598b20c7f65923a9c7579de68e651c9ca9ca` の [Core 53229840563](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229840563) は `in_progress`、[IPA 53229840585](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229840585) は `pending`。この実装SHAの成果物を確認してから端末の取り込み検査へ進む。
