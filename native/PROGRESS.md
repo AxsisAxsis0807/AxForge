@@ -661,3 +661,5 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - P0修正。独立原因候補の保存を同じCoordinatorの処理と直列化し、ソース取得後のHEAD再照合で調査中に進んだブランチの承認候補を拒否する。既知の認証情報マーカーを含む行は候補に保存しない。模擬リモートで読み取り中のHEAD更新を注入し、候補未保存かつ調査状態を維持する検査を追加した。
 - 独立調査の読み取り待機中でも当該タスクの停止・一時停止を受け付ける。停止要求が入った場合は候補保存へ進まない。保存側でも永続状態の調査フェーズを再検証する。
 - 調査時のHEAD競合検査は、独立したホストテスト関数内で直接 `precondition` を呼ぶよう修正した。中間コミットのCore結果と修正後の検証を区別する。
+- 指定されたプロジェクト連携のCore [53226729590](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53226729590) は `in_progress`、IPA [53226729518](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53226729518) は `queued`。記録時点の状態。P0修正を含む実装 `bddb66f05d2eb20e2f8754566ab63a4546ae9af9` のCore [53227346089](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53227346089) は `queued`、IPA [53227346028](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53227346028) は `pending`。
+- 次は最新Coreで調査中のHEAD更新・承認・再検証の回帰を確認し、隔離再現から検証証跡への接続、AxForge作業ブランチの承認付き全工程検証、Phase Iの全要求照合へ進む。通常監査0/5、最終監査0/10。
