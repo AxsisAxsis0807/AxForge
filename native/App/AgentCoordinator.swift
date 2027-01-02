@@ -608,6 +608,9 @@ actor AgentCoordinator {
     }
 
     func saveIndependentCandidate(taskID: UUID, writer: AgentGitWriter) async throws {
+        guard !busy, !controlInProgress else { throw AgentCoordinatorError.busy }
+        busy = true
+        defer { busy = false }
         let state = try await store.load(taskID)
         let revision = try await writer.currentHEAD()
         let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
@@ -619,6 +622,10 @@ actor AgentCoordinator {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         guard (1...lines.count).contains(diagnostic.line) else { throw AgentStateError.missingEvidence }
         let line = lines[diagnostic.line - 1]
+        guard !AgentRoleKnowledgeContext.containsCredentialMarker(line) else {
+            throw AgentStateError.missingEvidence
+        }
+        guard try await writer.currentHEAD() == revision else { throw AgentStateError.staleApproval }
         try Task.checkCancellation()
         try await store.update(taskID) { state in
             try state.saveIndependentCandidate(target: target, revision: revision, diagnostic: diagnostic, sourceLine: line)

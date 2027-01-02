@@ -897,6 +897,15 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
     try await store.create(checkpoint)
     try await coordinator.control(taskID: id, .stop)
     try await coordinator.startInvestigation(taskID: id)
+    let racingRemote = AgentIndependentRemote(revision: revision, newRevision: newRevision, path: path,
+                                              advancesOnRead: true)
+    let racingWriter = AgentGitWriter(scope: scope, remote: racingRemote)
+    do {
+        try await coordinator.saveIndependentCandidate(taskID: id, writer: racingWriter)
+        fatalError("Saved a finding after the branch advanced during source retrieval")
+    } catch AgentStateError.staleApproval {}
+    let stillInvestigating = try await store.load(id)
+    require(stillInvestigating.phase == .investigating && stillInvestigating.findings == checkpoint.findings)
     try await coordinator.saveIndependentCandidate(taskID: id, writer: writer)
     let investigation = try await store.load(id)
     guard let finding = investigation.findings.last, let work = investigation.activeWorkID else {
@@ -982,21 +991,27 @@ private actor AgentIndependentRemote: AgentGitWritingRemote {
     let newRevision: String
     let path: String
     private var operation: AgentGitOperation?
+    private let advancesOnRead: Bool
+    private var didRead = false
 
-    init(revision: String, newRevision: String, path: String) {
+    init(revision: String, newRevision: String, path: String, advancesOnRead: Bool = false) {
         self.revision = revision
         self.newRevision = newRevision
         self.path = path
+        self.advancesOnRead = advancesOnRead
     }
 
     func target() -> AgentGitTarget {
         AgentGitTarget(repository: "owner/repository", defaultBranch: "main",
-                       head: operation == nil ? revision : newRevision, canWrite: true)
+                       head: operation == nil && !(advancesOnRead && didRead) ? revision : newRevision, canWrite: true)
     }
 
     func file(path: String, revision: String) -> Data? {
         guard path == self.path else { return nil }
-        if revision == self.revision { return Data("new".utf8) }
+        if revision == self.revision {
+            didRead = true
+            return Data("new".utf8)
+        }
         return revision == newRevision ? operation?.diff?.first?.after : nil
     }
 
