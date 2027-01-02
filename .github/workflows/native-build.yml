@@ -13,15 +13,20 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  build:
+  checkpoint:
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Verify atomic checkpoint round trip and durable stop
         run: |
           swiftc -framework JavaScriptCore native/App/NativeTokenizer.swift native/App/InferenceCheckpoint.swift native/tools/checkpoint-host/main.swift -o "$RUNNER_TEMP/checkpoint-check"
           "$RUNNER_TEMP/checkpoint-check"
+  synthetic:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -29,6 +34,41 @@ jobs:
         run: |
           python -m pip install onnx==1.20.1 onnxruntime==1.30.0
           python native/tools/generate_smoke.py
+  partition:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode with the continued processing SDK
+        run: |
+          xcode=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort | tail -1)
+          test -n "$xcode"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+      - name: Verify native partition workspace
+        run: |
+          swiftc -parse-as-library native/App/NativePartitionWorkspace.swift native/tools/partition-host/main.swift -o "$RUNNER_TEMP/partition-workspace-check"
+          "$RUNNER_TEMP/partition-workspace-check" src/inference/threeStage/qwenRecipe.json
+  conversation:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode with the continued processing SDK
+        run: |
+          xcode=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort | tail -1)
+          test -n "$xcode"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+      - name: Verify conversation library recovery
+        run: |
+          swiftc -parse-as-library native/App/AgentInstruction.swift native/App/NativeConversationLibrary.swift native/tools/conversation-host/main.swift -o "$RUNNER_TEMP/conversation-check"
+          "$RUNNER_TEMP/conversation-check"
+  build:
+    needs: [checkpoint, synthetic, partition, conversation]
+    if: ${{ !cancelled() }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -72,14 +112,6 @@ jobs:
           xcode=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort | tail -1)
           test -n "$xcode"
           echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
-      - name: Verify native partition workspace
-        run: |
-          swiftc -parse-as-library native/App/NativePartitionWorkspace.swift native/tools/partition-host/main.swift -o "$RUNNER_TEMP/partition-workspace-check"
-          "$RUNNER_TEMP/partition-workspace-check" src/inference/threeStage/qwenRecipe.json
-      - name: Verify conversation library recovery
-        run: |
-          swiftc -parse-as-library native/App/AgentInstruction.swift native/App/NativeConversationLibrary.swift native/tools/conversation-host/main.swift -o "$RUNNER_TEMP/conversation-check"
-          "$RUNNER_TEMP/conversation-check"
       - name: Generate project
         run: |
           brew install xcodegen
@@ -102,6 +134,26 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print BGTaskSchedulerPermittedIdentifiers:0' "$app/Info.plist")" = 'com.axsis.axforge.native.inference.*'
           test "$(/usr/libexec/PlistBuddy -c 'Print BGTaskSchedulerPermittedIdentifiers:1' "$app/Info.plist")" = 'com.axsis.axforge.native.inference.current'
           test "$(/usr/libexec/PlistBuddy -c 'Print UIBackgroundModes:0' "$app/Info.plist")" = processing
+      - name: Verify atomic checkpoint round trip and durable stop
+        if: ${{ !cancelled() }}
+        env:
+          CHECK_RESULT: ${{ needs.checkpoint.result }}
+        run: test "$CHECK_RESULT" = success
+      - name: Generate and verify synthetic models on host CPU
+        if: ${{ !cancelled() }}
+        env:
+          CHECK_RESULT: ${{ needs.synthetic.result }}
+        run: test "$CHECK_RESULT" = success
+      - name: Verify native partition workspace
+        if: ${{ !cancelled() }}
+        env:
+          CHECK_RESULT: ${{ needs.partition.result }}
+        run: test "$CHECK_RESULT" = success
+      - name: Verify conversation library recovery
+        if: ${{ !cancelled() }}
+        env:
+          CHECK_RESULT: ${{ needs.conversation.result }}
+        run: test "$CHECK_RESULT" = success
       - name: Package and verify IPA
         run: |
           mkdir -p dist/Payload
