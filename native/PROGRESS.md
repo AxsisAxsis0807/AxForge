@@ -865,3 +865,57 @@ Web ローカルモバイル表示は Chromium で幅390 px、横方向のペー
 - 09-04。既存の公開検証 Job のみを再実行し、公開 Pages の cross-site smoke が成功。[Run 51752669600 試行2 / public-verification 164987293763](https://github.com/AxsisAxsis0807/AxForge/actions/runs/51752669600/attempts/2)。実ログで公開親・子3つ・Workers のビルド `1b936f968e6eef323c2a310a493bd8f15a5fdbb2` と protocol 3、JSPI/Asyncify の logits・状態、予算拒否と逐次解放、A/B/C/D の2ステップ出力、OPFS 保全を確認。デプロイ Job は全てスキップ。これは公開中の Web ビルドの証跡。
 - `890f191` の [IPA 53275625675](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53275625675) は成功、成果物 18456373069。Core 53275625703 はコンパイル後の実行で `staleApproval`、Step 3 失敗。Core fixture の通常自動書き込み対象を特別承認ファイル `AgentPermission.swift` に変えたことが既存ガードに反した。通常 fixture の対象を戻し、実行時再現候補だけをきり分けた修正 `737617ba45ed5702d45e4aa73e2e7c2e7e97a8e9` を反映した。製品の保護ガードは従来どおり。
 - 05-01・06・07 / Phase A/D/E / SD-07 / A-CHECKPOINT・A-RECOVERY。実装 `e84bb4f7622be68f93445c0b4a7cbba6ee731318`。チェックポイント保存の段階別障害注入をストアで利用できるようにし、送信前の保存失敗、GitHub 応答消失と照合保存失敗、Actions dispatch 応答消失と照合保存失敗、最終照合中断と回復保存失敗を Core に追加。再試行後の消費回数・操作ID・重複送信・成功証跡の有無を検査する。Planner・Coder・Reviewer・Guardian・Debugger は模擬タイムアウトを注入し、再読込後の試行と既存承認・証跡を検査する。構文解析済み。修正版 `737617b` の Core 53276091670 / IPA 53276091661 で検証する。実モデル生成、実際の OS 強制終了、全障害連鎖の網羅は残存。
+
+### 08-04 — 完了済みタスクの明示承認付き下書き PR
+
+Phase B、SD-06、NATIVE_REQUIREMENTS.md 3行の GitHub editing/PR。開始時の実装基準 `737617ba45ed5702d45e4aa73e2e7c2e7e97a8e9`。実装 `fc981d217f7e39d1e39e70d5c216a2ed6ace5bd0`。以前の Native API と画面では PR 作成の入口を見つけられなかった。
+
+- `AgentTaskState` が完了状態・最終必須CI証跡・確定コミット・承認済み対象を照合する。`AgentTaskBrowser` でリポジトリ、head、base、SHA とタイトルを表示し、利用者が明示操作で下書き PR を作る。 `AgentGitHubWriteRemote` は同じリポジトリ内のデフォルトブランチを base として再確認し、既存 PR と対象 HEAD を調べてから送る。マージ操作はない。
+- 作成操作 ID をタスク JSON に保存してから送る。応答消失後は操作マーカー・base・head・リポジトリ・SHA の一致する PR を読む。未確定の自動再送を拒否する。GitHub の作成 API に期待 HEAD の原子的な条件はないため、送信直前の照合と、返却された SHA の照合を両方実施する。競合後に違う SHA の応答を得た場合はタスク側で確定せず、未確定として表示する。
+- Core は未完了タスクの拒否、承認後の HEAD 変化、応答消失と再起動後の照合、重複送信の拒否を模擬する。ローカル Swift 構文解析済み。Core/IPA の結果と、PR 権限を持つ承認済み実 GitHub での検証は別途記録する。
+
+### 17-01 — 原文必須条件の追跡追加
+
+以下は行単位で照合を進めた範囲。検証対象と実施環境を併記し、原文全件照合と監査の完了判定は保留する。
+
+| 要求ID・原文 | Phase / 優先度 | 対応と現在の証跡 | 残る完了条件 |
+| --- | --- | --- | --- |
+| NR-02A、NATIVE_REQUIREMENTS.md 2行 | G/H / 必須 | `native/project.yml`、IPA ワークフロー、SideInstaller 手順。f87a263 の署名前 IPA の SHA-256・arm64・Bundle ID を検証 | iPhone 16e / iOS 27.2.1 の既存署名経路・上書き・PC不要かつ追加費用なしを実端末で確認 |
+| NR-02B、同 2行 | H/I / 必須 | `src` と Web ビルド定義の差分なし。公開版 1b936f9 の cross-site smoke 試行2と、ホスト Web の OPFS 回帰 | 最終実装 SHA の Web 差分を再照合 |
+| NR-02C、同 2行 | A/F/G/H / 必須 | `AgentTaskStore`、`AgentKnowledgeStore`、`NativeConversationLibrary`、`ModelStore`。f87a263 の Core・IPA と外部モデル保管を照合 | 既存実データの全種別の上書き保持と明示削除を実機試験 |
+| NR-03A、同 3行 | G / 必須 | `PinnedModel` と tokenizer pin のモデル・量子化・固定 revision を比較。過去の CPU 参照 53095420506 と f87a263 IPA の15トークナイザケース | 実機3方式のトークン・logits・全状態・許容条件を確認 |
+| NR-03B、同 3行 | B/C/G / 必須 | `NativeInference`、`ModelStore`、`BackgroundModelTransfer`、`AgentGitReader`。推論はローカル、GitHub は独立アダプター。トークン超過は拒否経路あり | 実機の上限、取得・停止・再開、接続権限とユーザー操作を検証 |
+| NR-03C、同 3行 | B/F/H / 必須 | 文書ビュー・チャット・テーマ・診断・GitHub 書込み経路。下書き PR と操作台帳を追加 | 実機 UI・Markdown と PR の実 GitHub 検証 |
+| NR-05、同 5行 | I / 必須 | 台帳と分割コミット。通常0/5・最終0/10 | 開始条件照合、通常5周・集中修正・最終10周、最終 SHA の正式判定 |
+| NIC-04〜05、NATIVE_INFERENCE_CONTRACT.md 4–5行 | G / 必須 | `ModelStore.prepareModel/acquireModel`、`NativeInference.load`。ソース照合と過去の範囲検査 | 実機の中断・容量不足・不正 Range・同時ロードを確認 |
+| NIC-06〜10、同 6–10行 | A/G / 必須 | `NativeInference.generate/stop/release`、`InferenceCheckpoint`。f87a263 IPA ホスト試験と過去の数値参照 | 受理要求ごとの終端回数、UI への遅延出力、メモリ警告、再開一致、別操作での明示削除を実機で確認 |
+| NIC-11、同 11行 | G/H / 必須 | actor と MainActor、固定 tokenizer 比較。IPA の15ケース完了 | 端末のコンテキストと温度別の3方式を計測。模擬 UI と実モデルの結果を分ける |
+| AES-05、native/AGENT_EXECUTION_SPEC.md 5行 | A/B/C / 必須 | `AgentTaskState`、`AgentTaskStore`、操作台帳。f87a263 の Core。保存・応答消失の連鎖を追加 | 最新 Core と実 GitHub の保存・照合、実機の再起動 |
+| AES-08〜12、同 8–12行 | A/C/D / 必須 | `AgentTaskState.transition/complete` と `AgentCoordinator`。必須証跡・独立調査・中断復旧の Core fixture | 最新 SHA の Core と固定モデルの通し実証 |
+| AES-15、同 15行 | B/D/E/F / 必須 | `AgentPermission`、`AgentRolePrompt`、`AgentCoordinator`、`AgentKnowledgeStore` | ロールごとの障害・実環境・実モデル品質、知識昇格を検証 |
+| AES-18、同 18行 | E / 必須 | 参考証跡・原因候補・承認・実行時依頼を照合。補助 workflow の対象 SHA と harness 制約 | 承認済み補助 Run と端末取込、個別ケース拡充、古い承認・依頼の否定試験 |
+| AES-21、同 21行 | A/D/G / 必須 | `AgentAttempt` と各ロール予算を開始前に保存。固定モデルの実トークン計測経路 | 実測限界、全停止報告・異なる修正・回数非巻き戻り。未確定な提案数値は採用せず |
+| AES-24、同 24行 | A/D/E / 必須 | `AgentStopReport.portableHandoff` は参照・要件ID・試行・未確定操作。プレビューあり | 原要求・必要コード・安全なログ抜粋・反証の明示共有と、外部提案の未検証取り込みを補完 |
+| AES-27、同 27行 | A/B/D/G / 必須 | Core の状態遷移・権限・停止・回復、固定モデル逐次実行 | 最新 Core と実 GitHub、iPhone で成功／失敗・停止／再開を一連で確認 |
+
+| 要求ID・原文 | Phase / 優先度 | 対応と現在の証跡 | 残る完了条件 |
+| --- | --- | --- | --- |
+| MIG-03、NATIVE_MIGRATION.md 3–12行 | G/H/I / 必須 | Swift/ORT と Web 経路のコードは別。固定グラフ・外部データ・Tokenizerの参照を `ModelStore`、`NativePartitionWorkspace`、`tokenizer-pins.json` で照合。公開 smoke 51752669600 試行2 | 端末での初回・更新・復元、ダウンロードと破損保全、最終 SHA |
+| MIG-21、同 21–36行 | G / 必須 | Git/LFS と固定パスの既存証跡、15例のトークン ID、64状態のホスト比較あり。ブラウザ実行予算を Native で再利用していない | iPhone の資源制約、各ステージでの所有権と再開の実測 |
+| RES-02、NATIVE_RESEARCH.md 2–7行 | G/I / 確定条件 | 同一固定 ONNX を ORT CPU で検証。候補形式への自動変換は導入なし。表示する計測値の端末とホストを分ける | iOS実機の導入・最初の生成・継続速度とメモリ、最終判定。候補 backend の調査を製品必須へ昇格しない |
+| RSR-08、NATIVE_RESEARCH_REPORT.md 8–23行 | G / 必須 | IPA 18455873347 の bundle ID・arm64・外部重み非内包と固定 ORT ビルドの Actions を確認 | SideInstaller が埋込 framework を扱えること、固定重みの実機検証 |
+| RSR-33、同 29–46行 | G / 必須 | 固定アセットと CPU 型経路の過去のホスト比較あり。GGUF/MLX 経路の追加なし | 合成 FP16 の成功と端末の固定実推論を区別して比較 |
+| RSR-53、同 48–78行 | G / 必須 | `ORTBridge`、`NativeInference` の資源寿命と段階実行を対象化。16トークンと64状態の参照 Run 53095420506 | cold load、長時間、メモリ・熱・解放、入出力状態パリティ。実測による判断 |
+| RSR-82、同 82–107行 | G/I / 確定条件 | 調査文書上の5回のレビューは製品通常監査に未算入。既存ホスト証跡を引継ぎ | 端末試験と実測条件を最新 SHA の証跡へ結合 |
+| PAR-03、NATIVE_PARALLEL_PLAN.md 3–4行 | G / 必須 | `reconstruct_partitions.py`、`NativePartitionWorkspace`、`ORTBridge`。既存3方式・固定レシピ | 実機の状態更新・ピーク、停止の資源解放 |
+| PAR-06、同 6行 | A–G / 必須 | 逐次ロールと決定論的ホスト、独立調査、承認、RAG、有限予算。今回の PR と外部提案経路は明示操作 | 実運用やロール品質、全予算条件、成功知識の再利用 |
+| PAR-08、同 8行 | G/H / 確定条件 | `NativeConversationLibraryView`、`AxForgeApp`、診断画面。ロードの排他と既存フォルダ/会話を維持 | 端末上のロード設定・階層・長文/添付/UIを操作確認 |
+
+### 実装優先の継続チェックポイント
+
+- 実装優先へ切り替えた。既存証跡を再利用し、網羅回帰、追加の監査と Actions 完了待機は全機能を実機検証へ回せる段階まで保留する。必須仕様・合格条件は既存どおり。
+- 04 / Phase E / SD-04。 `7e7385e` で `AgentPhase` を純粋な権限定義と同じファイルへ配置し、登録済みの読み取り専用ハーネスが指定の1ソースと共に単独コンパイルできるようにした。Linux で期待終了・出力 SHA-256 と一致。管理者承認済みの補助ワークフローによる実行と、他の障害への登録ケース拡充は残る。
+- 05–07 / SD-07。Core 53276091670 でテストが宣言前の `reopened` を参照しコンパイル失敗。後続で別ストアからの再起動をその場で生成するよう修正し、既存の検証項目を維持して巨大な Core fixture を機能別に分けた。Linux の全 Core 移植確認は未確定。最初の一括コンパイルは exit 137 と cgroup の OOM kill を確認したため、分割方式へ移行した。IPA 53276091661 は `737617b` で成功し、候補は 18457496258。
+- 11・12 / Phase D/E/F / SD-08。 `d569719` で引き継ぎに停止理由、試行、Job/Step、明示選択した原要求・コード・証拠を追加。既知の認証マーカーは共有文から除外し、共有前プレビューを維持。外部AI提案はプロジェクト・SHAつき未検証のローカル知識として保存し、自動承認・GitHub送信・成功知識への昇格経路を与えない。必須 CI 済みの完了タスクから要件・SHA・検証参照つきの知識を保存し、重複チェックと要件ID検索を追加。 `f97e250` でローカル知識の再有効化を追加。実モデルでの再利用と秘密検出の網羅は未検証。
+- 12・16 / Phase F/H / SD-08。 `f485d3f` で会話を起動画面とし、タスク・設定・診断への入口を移した。会話に見出し・コードブロック表示を追加。 `af3b758` で未抽出と文字化け兆候のページを表示し、判読不能時の文書タスク化・添付生成を止める。タスクの作業単位、実行中のロール、必須要件検証進捗、予算と再開地点を表示。Swift 構文解析済み。iPhone上の表示・操作は未検証。
+- 実装 HEAD `f97e250c3cc53551c4f4f29785d781d82eb25088`。次は実行時ハーネス登録範囲の拡充、各ロールと複合障害の残り、固定モデル・復旧の実機、承認済み GitHub/Actions と PR、自己開発の通し実証。最新実装の結果は既存 Actions に委ねる。 SD 完全解消0/10、通常監査0/5、最終0/10。自己開発移行・仮完成・正式完成は未達。配布 No-Go。
