@@ -701,3 +701,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 記録時点で指定Core [53228840573](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53228840573) は `queued`、指定IPA [53228840604](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53228840604) は `queued`。再実行なし。
 - 隔離CIの実装は `97f12c42b08bf98dcb7cd8762f973f2557fbb1e5`。障害報告まで含む実装 `d42f7e0b831e4485df3478a6ca0e2ae35964d2ce` の [Core 53229366045](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229366045) は `queued`、[IPA 53229365890](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229365890) は `pending`。
 - 再開地点は上記Coreの隔離実行ステップと成果物の確認、SHA・Run・attemptを照合するアプリ取り込み、任意障害の隔離実行と基本検証。通常監査0/5、最終監査0/10。自己開発移行未達、仮完成未達、正式完成未達、配布No-Go。
+
+### P0 隔離CI証跡のアプリ取り込み
+
+- 基準 `96a0a51fa1b7e0ad1c37d06f31489c98c005641b`。隔離コアCIが出力したJSONのSHA-256とattemptを成果物名に結び付ける。タスク画面でJSONを選ぶと、承認済みリポジトリ・ブランチ・ワークフロー内のRun、成功状態・SHA・attempt、期限内の一意な成果物、ファイルのバイト一致を読み取りで照合する。タスクに保存した確定コミットへの関連付けを再検証する。
+- 既知のHEAD競合ケースを参考証跡として保存する。修正承認、根本原因の確定、必須テストの合格には流用しない。同じレコードは再保存せず、未対応のケースを拒否する。Coreに同一バイトの成功と、JSONの意味が同じでもバイトが異なる場合の拒否を追加。
+- 任意の個別障害の実行は未実装。次は既存の隔離環境を使う承認済みケースの入力・実行・出力契約、端末上の取り込み、Phase I全要求照合。自己開発移行未達、仮完成未達、配布No-Go。

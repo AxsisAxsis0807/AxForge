@@ -891,6 +891,7 @@ import Foundation
                 [11, 12, 13, 14]
             }
         }
+        try await checkIsolatedEvidenceImport()
         print("Agent core checks passed")
     }
 }
@@ -1226,4 +1227,32 @@ private actor AgentRetryFixture {
         default: fatalError("Unexpected endpoint")
         }
     }
+}
+
+private func checkIsolatedEvidenceImport() async throws {
+    let sha = String(repeating: "a", count: 40)
+    let item = AgentIsolatedEvidence(schema: 1, kind: "isolated-product-core-execution",
+        repository: "owner/repository", revision: sha, run_id: 12, run_attempt: 1,
+        result: "preserved-investigation", remote: "in-memory-fixture", scenario: "stale-head-during-source-read")
+    let bytes = try JSONEncoder().encode(item)
+    let run = AgentActionsReader.Run(id: 12, workflow_id: 80, head_sha: sha, head_branch: "native/phase1",
+        event: "push", status: "completed", conclusion: "success", run_attempt: 1,
+        run_started_at: nil, updated_at: nil, display_title: nil)
+    let reader = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [80]) { path, _ in
+        if path.last == "artifacts" {
+            let name = "isolated-core-evidence-a1-" + AgentGitOperation.digest(bytes)
+            return Data("""
+                {"total_count":1,"artifacts":[{"id":24,"name":"\(name)","size_in_bytes":512,"expired":false}]}
+                """.utf8)
+        }
+        return try JSONEncoder().encode(run)
+    }
+    let verified = try await reader.verifyIsolatedEvidence(bytes, workflow: 80)
+    precondition(verified == item)
+    var changed = bytes
+    changed.append(0x20)
+    do {
+        _ = try await reader.verifyIsolatedEvidence(changed, workflow: 80)
+        fatalError("Accepted bytes not bound to the published artifact")
+    } catch AgentActionsError.mismatchedRun {}
 }

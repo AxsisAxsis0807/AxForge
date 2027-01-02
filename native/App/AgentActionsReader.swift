@@ -4,6 +4,31 @@ enum AgentActionsError: Error {
     case denied, mismatchedRun, incompletePage
 }
 
+struct AgentIsolatedEvidence: Codable, Equatable, Sendable {
+    let schema: Int
+    let kind: String
+    let repository: String
+    let revision: String
+    let run_id: Int
+    let run_attempt: Int
+    let result: String
+    let remote: String
+    let scenario: String
+
+    enum CodingKeys: String, CodingKey {
+        case schema, kind, repository, revision, run_id, run_attempt, result, remote
+        case scenario = "case"
+    }
+
+    var recordKey: String { "\(run_id)/\(run_attempt)/" + scenario }
+
+    var valid: Bool {
+        schema == 1 && kind == "isolated-product-core-execution" &&
+        scenario == "stale-head-during-source-read" && result == "preserved-investigation" &&
+        remote == "in-memory-fixture" && run_id > 0 && run_attempt > 0
+    }
+}
+
 actor AgentActionsReader {
     struct Run: Codable, Sendable {
         let id: Int
@@ -248,6 +273,25 @@ actor AgentActionsReader {
         let result = try JSONDecoder().decode(Artifacts.self, from: data)
         guard result.total_count == result.artifacts.count else { throw AgentActionsError.incompletePage }
         return result.artifacts
+    }
+
+    func verifyIsolatedEvidence(_ data: Data, workflow: Int) async throws -> AgentIsolatedEvidence {
+        guard (1...8192).contains(data.count) else { throw AgentActionsError.denied }
+        let evidence = try JSONDecoder().decode(AgentIsolatedEvidence.self, from: data)
+        guard evidence.valid, evidence.repository.caseInsensitiveCompare(repository) == .orderedSame else {
+            throw AgentActionsError.denied
+        }
+        let selected = try await run(id: evidence.run_id, workflow: workflow, revision: evidence.revision)
+        guard selected.run_attempt == evidence.run_attempt, selected.status == "completed",
+              selected.conclusion == "success" else { throw AgentActionsError.mismatchedRun }
+        let name = "isolated-core-evidence-a\(evidence.run_attempt)-" + AgentGitOperation.digest(data)
+        let listed = try await artifacts(runID: selected.id, workflow: workflow, revision: selected.head_sha)
+        let current = try await run(id: selected.id, workflow: workflow, revision: selected.head_sha)
+        guard current.run_attempt == selected.run_attempt, current.status == "completed", current.conclusion == "success",
+              listed.filter({ $0.name == name && !$0.expired && $0.id > 0 && $0.size_in_bytes > 0 }).count == 1 else {
+            throw AgentActionsError.mismatchedRun
+        }
+        return evidence
     }
 
     struct Requirement: Sendable {

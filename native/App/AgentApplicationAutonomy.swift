@@ -56,6 +56,26 @@ actor AgentApplicationAutonomy {
             approval: AgentRepairApproval(finding: finding, taskID: taskID), writer: writer)
     }
 
+    func importIsolatedEvidence(taskID: UUID, data: Data) async throws {
+        guard runningTask == nil else { throw AgentCoordinatorError.busy }
+        runningTask = taskID
+        defer { runningTask = nil }
+        let state = try await AgentTaskStore.application.load(taskID)
+        guard let authorization = state.autonomy, let settings = state.executionSettings,
+              let token = try await AgentGitCredentials().load(repository: authorization.target.repository) else {
+            throw AgentStateError.missingEvidence
+        }
+        let scope = AgentGitScope(repository: authorization.target.repository, branch: authorization.target.branch,
+                                  allowedDirectories: authorization.directories.sorted(),
+                                  allowedFiles: authorization.filePaths.sorted())
+        let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [settings.workflow], token: token)
+        let evidence = try await actions.verifyIsolatedEvidence(data, workflow: settings.workflow)
+        try Task.checkCancellation()
+        try await AgentTaskStore.application.update(taskID) {
+            try $0.recordIsolatedEvidence(evidence, target: authorization.target, workflow: settings.workflow)
+        }
+    }
+
     func reconcileDispatch(taskID: UUID) async throws -> Bool {
         guard runningTask == nil else { throw AgentCoordinatorError.busy }
         runningTask = taskID

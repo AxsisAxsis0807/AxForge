@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AgentTaskBrowser: View {
     var conversationID: UUID?
@@ -74,6 +75,7 @@ private struct AgentTaskReportView: View {
     @State private var showHandoff = false
     @State private var findingToApprove: AgentFinding?
     @State private var confirmIndependent = false
+    @State private var importingIsolatedEvidence = false
 
     init(report: AgentStopReport) {
         _report = State(initialValue: report)
@@ -190,6 +192,15 @@ private struct AgentTaskReportView: View {
                     }
                 }
             }
+            if report.autonomy != nil && report.executionSettings != nil {
+                Section("隔離CIの参考証跡") {
+                    Button("検証済みJSONを取り込む") { importingIsolatedEvidence = true }
+                        .disabled(acting || runningAutonomy)
+                    ForEach(report.isolatedEvidence ?? [], id: \.recordKey) { item in
+                        LabeledContent(item.scenario, value: "Run \(item.run_id) / \(item.run_attempt)")
+                    }
+                }
+            }
             if report.independentInvestigation == true && report.phase == .investigating {
                 Section("独立原因究明") {
                     Button("失敗証跡から原因候補を取得") { independentAction(nil) }
@@ -252,6 +263,9 @@ private struct AgentTaskReportView: View {
         .task(id: runningAutonomy) {
             if runningAutonomy { await runAutonomy() }
         }
+        .fileImporter(isPresented: $importingIsolatedEvidence, allowedContentTypes: [.json]) { result in
+            importIsolated(result)
+        }
         .sheet(isPresented: $showHandoff) {
             NavigationStack {
                 ScrollView {
@@ -295,6 +309,31 @@ private struct AgentTaskReportView: View {
             Button("タスクを停止", role: .destructive) { perform(.stop) }
         } message: {
             Text("送信済みのGitHub操作やActions Runは別途照合されます。")
+        }
+    }
+
+    @MainActor private func importIsolated(_ result: Result<URL, Error>) {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        Task { @MainActor in
+            defer { acting = false }
+            do {
+                let url = try result.get()
+                let granted = url.startAccessingSecurityScopedResource()
+                defer { if granted { url.stopAccessingSecurityScopedResource() } }
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                var data = Data()
+                while data.count <= 8192 {
+                    guard let chunk = try handle.read(upToCount: 8193 - data.count), !chunk.isEmpty else { break }
+                    data.append(chunk)
+                }
+                try await AgentApplicationAutonomy.shared.importIsolatedEvidence(taskID: report.taskID, data: data)
+                report = try await AgentTaskStore.application.report(report.taskID)
+            } catch {
+                actionError = "隔離CIの証跡を照合できませんでした。"
+            }
         }
     }
 

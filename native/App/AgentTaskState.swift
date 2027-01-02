@@ -31,6 +31,7 @@ struct AgentTaskState: Codable {
     private(set) var evidenceRevision: String?
     private var repairs: [AgentRepairIdentity]?
     private(set) var gitOperations: [AgentGitOperation]?
+    private(set) var isolatedEvidence: [AgentIsolatedEvidence]?
     private(set) var actionsObservations: [AgentActionsObservation]?
     private(set) var instruction: AgentInstruction?
     private(set) var workPlan: AgentWorkPlan?
@@ -721,6 +722,20 @@ struct AgentTaskState: Codable {
         evidence.removeAll()
         evidenceRevision = nil
         phase = .investigating
+    }
+
+    mutating func recordIsolatedEvidence(_ item: AgentIsolatedEvidence, target: AgentFindingTarget,
+                                         workflow: Int) throws {
+        guard autonomy?.target == target, executionSettings?.workflow == workflow, item.valid,
+              item.repository.caseInsensitiveCompare(target.repository) == .orderedSame,
+              gitOperations?.contains(where: {
+                  $0.commit == item.revision && $0.repository == target.repository && $0.branch == target.branch
+              }) == true else { throw AgentStateError.missingEvidence }
+        var records = isolatedEvidence ?? []
+        guard !records.contains(item) else { return }
+        guard records.count < 32 else { throw AgentStateError.exhausted }
+        records.append(item)
+        isolatedEvidence = records
     }
 
     func independentDiagnosticContext(target: AgentFindingTarget, revision: String) throws -> AgentRepairContext {

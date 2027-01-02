@@ -18,6 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Compile and run isolated core
+        id: isolated
         shell: bash
         run: |
           set -euo pipefail
@@ -62,8 +63,10 @@ jobs:
           }
           Path(sys.argv[1]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
           PYTHON
+          digest="$(shasum -a 256 "$RUNNER_TEMP/axforge-evidence/isolated-core.json" | cut -d ' ' -f 1)"
+          printf 'artifact=isolated-core-evidence-a%s-%s\n' "$GITHUB_RUN_ATTEMPT" "$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: isolated-core-evidence
+          name: ${{ steps.isolated.outputs.artifact }}
           path: ${{ runner.temp }}/axforge-evidence/isolated-core.json
           if-no-files-found: error
