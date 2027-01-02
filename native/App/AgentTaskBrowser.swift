@@ -2,6 +2,8 @@ import Foundation
 import SwiftUI
 
 struct AgentTaskBrowser: View {
+    var conversationID: UUID?
+
     @Environment(\.dismiss) private var dismiss
     @State private var reports: [AgentStopReport] = []
     @State private var unreadable = 0
@@ -46,7 +48,11 @@ struct AgentTaskBrowser: View {
     @MainActor private func reload() async {
         do {
             let checkpoint = try await store.reports()
-            reports = checkpoint.reports
+            if let conversationID {
+                reports = checkpoint.reports.filter { $0.source?.conversationID == conversationID }
+            } else {
+                reports = checkpoint.reports
+            }
             unreadable = checkpoint.unreadable
             loadFailed = false
         } catch {

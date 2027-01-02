@@ -3,6 +3,7 @@ import Darwin
 
 struct AgentStopReport: Codable {
     let taskID: UUID
+    let source: AgentInstruction.Source?
     let phase: AgentPhase
     let reason: String?
     let verifiedEvidence: [String: String]
@@ -26,6 +27,7 @@ struct AgentStopReport: Codable {
 
     init(state: AgentTaskState) {
         taskID = state.id
+        source = state.instruction?.source
         phase = state.phase
         reason = state.stopReason
         verifiedEvidence = state.evidence
