@@ -1,5 +1,10 @@
 import Foundation
 
+enum AgentPhase: String, Codable, Sendable {
+    case queued, planning, implementing, verifying, reviewing, investigating
+    case repairApproval, blocked, paused, stopped, completed
+}
+
 enum AgentOperation: String, Codable {
     case read, localReadOnlyTest, proposePatch, writeBranch, triggerCI, deploy, merge
 }
