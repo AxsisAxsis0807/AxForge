@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 enum AgentCheckpointFile {
-    enum Stage: CaseIterable {
+    enum Stage: CaseIterable, Sendable {
         case create, write, synchronize, rename
     }
 
@@ -156,7 +156,12 @@ actor AgentTaskStore {
         .appendingPathComponent("AgentTasks", isDirectory: true))
 
     private let directory: URL
-    init(directory: URL) { self.directory = directory }
+    private let beforeCheckpointStage: @Sendable (AgentCheckpointFile.Stage) throws -> Void
+
+    init(directory: URL, beforeCheckpointStage: @escaping @Sendable (AgentCheckpointFile.Stage) throws -> Void = { _ in }) {
+        self.directory = directory
+        self.beforeCheckpointStage = beforeCheckpointStage
+    }
 
     private func location(_ id: UUID) -> URL {
         directory.appendingPathComponent(id.uuidString).appendingPathExtension("json")
@@ -243,7 +248,7 @@ actor AgentTaskStore {
 
     private func persist(_ state: AgentTaskState) throws {
         let data = try JSONEncoder().encode(state)
-        try AgentCheckpointFile.replace(data, at: location(state.id))
+        try AgentCheckpointFile.replace(data, at: location(state.id), before: beforeCheckpointStage)
     }
 
     func load(_ id: UUID) throws -> AgentTaskState {

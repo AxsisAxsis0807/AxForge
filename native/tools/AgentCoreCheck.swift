@@ -54,6 +54,10 @@ import Foundation
         let directory = fixtureRoot.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = AgentTaskStore(directory: directory)
+        let failingSave = AgentTaskStore(directory: directory) { stage in
+            if stage == .rename { throw POSIXError(.ENOSPC) }
+        }
+        let failingSaveCoordinator = AgentCoordinator(store: failingSave)
         try await store.create(task)
         let checkpointURL = directory.appendingPathComponent(task.id.uuidString).appendingPathExtension("json")
         let originalCheckpoint = try Data(contentsOf: checkpointURL)
@@ -210,8 +214,15 @@ import Foundation
                                             changes: [change], problem: "R3", attempt: .repair)
                 fatalError("Stale HEAD allowed")
             } catch AgentGitScopeError.staleRevision {}
+            do {
+                try await failingSaveCoordinator.write(taskID: writing.id, writer: writer, expectedHEAD: revision,
+                                                       changes: [change], problem: "R3", attempt: .repair)
+                fatalError("Sent a write before the reservation was durable")
+            } catch let error as POSIXError where error.code == .ENOSPC {}
             let writesBefore = await remote.writes
             require(writesBefore == 0)
+            let unreserved = try await otherStore.load(writing.id)
+            require(unreserved.gitOperations == nil && unreserved.attempts[.repair] == nil)
             do {
                 try await coordinator.write(taskID: writing.id, writer: writer, expectedHEAD: revision,
                                             changes: [change], problem: "R3", attempt: .repair)
@@ -221,7 +232,13 @@ import Foundation
             guard let operation = checkpoint.gitOperations?.first else { fatalError("Missing reservation") }
             require(operation.diff?.first?.after == change.after && operation.commit == nil)
             if mode == .lostResponse {
-                try await coordinator.reconcileGit(taskID: writing.id, operationID: operation.id, writer: writer)
+                do {
+                    try await failingSaveCoordinator.reconcileGit(taskID: writing.id, operationID: operation.id, writer: writer)
+                    fatalError("Reconciliation succeeded despite failed persistence")
+                } catch let error as POSIXError where error.code == .ENOSPC {}
+                let stillUnresolved = try await otherStore.load(writing.id)
+                require(stillUnresolved.gitOperations?.first?.commit == nil && stillUnresolved.attempts[.repair] == 1)
+                try await reopened.reconcileGit(taskID: writing.id, operationID: operation.id, writer: writer)
                 let resolved = try await store.load(writing.id)
                 require(resolved.history.first?.revision == staleRevision &&
                         resolved.gitOperations?.first?.commit == staleRevision)
@@ -556,6 +573,13 @@ import Foundation
                 fatalError("Recovery interrupted live Actions verification")
             } catch AgentCoordinatorError.busy {}
         }
+        do {
+            _ = try await failingSave.recoverReadOnlyActionsAudit(interruptedID)
+            fatalError("Recovered Actions audit without persisting its outcome")
+        } catch let error as POSIXError where error.code == .ENOSPC {}
+        let unmodifiedAudit = try await store.load(interruptedID)
+        require(unmodifiedAudit.readOnlyActionsAudit != nil && unmodifiedAudit.phase == .reviewing)
+        require(unmodifiedAudit.attempts[.finalAudit] == 1 && unmodifiedAudit.history.isEmpty && unmodifiedAudit.evidence.isEmpty)
         let recoveredAudit = try await otherStore.recoverReadOnlyActionsAudit(interruptedID)
         require(recoveredAudit)
         let auditCheckpoint = try await otherStore.load(interruptedID)
@@ -638,6 +662,8 @@ import Foundation
                                          paths: ["native/Unauthorized.swift"], phase: .implementing)
         }
         try newPlanTask.transition(to: .planning)
+        try await checkRoleGenerationFault(checkpoint: newPlanTask, role: .planner, workID: newPlanTask.id,
+                                           revision: revision, directory: directory)
         var independent = newPlanTask
         try independent.stop()
         try independent.startIndependentInvestigation()
@@ -679,6 +705,9 @@ import Foundation
                                                           revision: revision, paths: ["native/Unapproved.swift"])
             fatalError("Read a file outside initial authorization")
         } catch AgentStateError.staleApproval {}
+        let coderCheckpoint = try await store.load(planTaskID)
+        try await checkRoleGenerationFault(checkpoint: coderCheckpoint, role: .coder, workID: firstID,
+                                           revision: revision, directory: directory)
         _ = try await coordinator.executeRole(taskID: planTaskID, workID: firstID, role: .coder,
                                                revision: revision, phase: .implementing, requirements: ["A"]) {
             AgentBoundRoleResponse(role: .coder, taskID: planTaskID, workID: firstID, revision: revision,
@@ -696,6 +725,9 @@ import Foundation
         let staged = try await store.load(planTaskID)
         guard let reviewed = staged.patchReview?.patch else { fatalError("Missing staged patch") }
         for role: AgentRole in [.reviewer, .guardian] {
+            try await checkRoleGenerationFault(checkpoint: try await store.load(planTaskID), role: role,
+                                               workID: firstID, revision: revision, directory: directory,
+                                               patchID: reviewed.id)
             _ = try await coordinator.executeRole(taskID: planTaskID, workID: firstID, role: role,
                                                    revision: revision, phase: .implementing, requirements: ["A"],
                                                    followSchedule: true, patchID: reviewed.id) {
@@ -807,6 +839,8 @@ import Foundation
         require(plannedRepair.patchReview == nil && plannedRepair.attempts[.repair] == 1)
         let repairStep = try plannedRepair.nextAutonomousStep(revision: staleRevision, target: autonomousTarget)
         require(repairStep == .diagnose)
+        try await checkRoleGenerationFault(checkpoint: plannedRepair, role: .debugger, workID: firstID,
+                                           revision: staleRevision, directory: directory)
         let diagnosticsA = AgentFailureDiagnostic.extract("2027-01-01T00:00:00Z /home/build/\(change.path):9:2: error: missing input",
                                                          allowedPaths: [change.path])
         let diagnosticsB = AgentFailureDiagnostic.extract("/another/build/\(change.path):9:2: error: invalid output",
@@ -901,6 +935,7 @@ import Foundation
         let unaffected = try await store.load(recoveryID)
         require(unaffected.id == recoveryID)
         try await checkDispatchRecovery(coordinator: coordinator, reopened: reopened, store: store,
+                                        failingSave: failingSaveCoordinator,
                                         taskID: concurrentID, operationID: operation.id, revision: staleRevision)
         let handoff = try await store.report(id).portableHandoff
         require(handoff.contains(id.uuidString) && handoff.contains("R1"))
@@ -948,6 +983,32 @@ import Foundation
         try await checkIsolatedEvidenceImport()
         print("Agent core checks passed")
     }
+}
+
+private func checkRoleGenerationFault(checkpoint: AgentTaskState, role: AgentRole, workID: UUID,
+                                      revision: String, directory: URL, patchID: UUID? = nil) async throws {
+    let location = directory.appendingPathComponent("role-fault-" + role.rawValue)
+    let store = AgentTaskStore(directory: location)
+    try await store.create(checkpoint)
+    let coordinator = AgentCoordinator(store: store)
+    do {
+        _ = try await coordinator.executeRole(taskID: checkpoint.id, workID: workID, role: role,
+                                               revision: revision, phase: checkpoint.phase, requirements: ["A"],
+                                               patchID: patchID) {
+            throw URLError(.timedOut)
+        }
+        fatalError("Timed-out role produced a proposal")
+    } catch let error as URLError where error.code == .timedOut {}
+    let reopened = AgentTaskStore(directory: location)
+    let failed = try await reopened.load(checkpoint.id)
+    let attempts = failed.roleAttempts ?? []
+    precondition(attempts.count == (checkpoint.roleAttempts?.count ?? 0) + 1)
+    precondition(attempts.last?.role == role && attempts.last?.result == .rejected && attempts.last?.proposal == nil)
+    precondition(failed.phase == checkpoint.phase && failed.evidence == checkpoint.evidence)
+    precondition(failed.patchReview?.patch.id == checkpoint.patchReview?.patch.id)
+    precondition(attempts.dropLast().map(\.id) == (checkpoint.roleAttempts ?? []).map(\.id))
+    precondition(attempts.dropLast().map(\.result) == (checkpoint.roleAttempts ?? []).map(\.result))
+    precondition(failed.gitOperations?.count == checkpoint.gitOperations?.count)
 }
 
 private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitScope, revision: String,
@@ -1181,7 +1242,8 @@ private actor AgentIndependentRemote: AgentGitWritingRemote {
 }
 
 private func checkDispatchRecovery(coordinator: AgentCoordinator, reopened: AgentCoordinator,
-                                   store: AgentTaskStore, taskID: UUID, operationID: UUID, revision: String) async throws {
+                                   store: AgentTaskStore, failingSave: AgentCoordinator,
+                                   taskID: UUID, operationID: UUID, revision: String) async throws {
     let fixture = AgentDispatchFixture(revision: revision)
     let dispatchPolicy = AgentActionsDispatchPolicy(workflow: 89, path: ".github/workflows/guarded.yml",
                                                      workflowSHA256: AgentActionsDispatchPolicy.guardedWorkflowSHA256)
@@ -1205,6 +1267,12 @@ private func checkDispatchRecovery(coordinator: AgentCoordinator, reopened: Agen
         fatalError("Sent a second dispatch")
     } catch AgentActionsError.denied {}
     await fixture.showMatchingRun()
+    do {
+        try await failingSave.reconcileActionsDispatch(taskID: taskID, observationID: observation.id, actions: actions)
+        fatalError("Reconciled a dispatch without persisting its outcome")
+    } catch let error as POSIXError where error.code == .ENOSPC {}
+    let preserved = try await store.load(taskID).actionsObservations?.first { $0.id == observation.id }
+    precondition(preserved?.run == nil && preserved?.dispatchIntent?.id == uncertain?.dispatchIntent?.id)
     try await reopened.reconcileActionsDispatch(taskID: taskID, observationID: observation.id, actions: actions)
     let confirmed = try await store.load(taskID).actionsObservations?.first { $0.id == observation.id }
     let sends = await fixture.sends
