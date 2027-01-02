@@ -124,6 +124,10 @@ private struct AgentTaskReportView: View {
                         Button("再開可能な状態に戻す") { perform(.resume) }
                             .disabled(hasUnresolvedOperation)
                     }
+                    if report.readOnlyActionsAudit != nil || report.roleAttempts?.contains(where: { $0.result == .pending }) == true {
+                        Button("中断した処理を照合") { recoverInterruptedWork() }
+                            .disabled(runningAutonomy)
+                    }
                     if report.phase == .blocked || report.phase == .stopped {
                         Button("読み取り専用の原因究明に切り替える") { perform(nil) }
                             .disabled(hasUnresolvedOperation)
@@ -455,6 +459,31 @@ private struct AgentTaskReportView: View {
                     Button("ローカルに保存") { importExternalProposal() }
                         .disabled(acting || externalProposalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+            }
+        }
+    }
+
+    @MainActor private func recoverInterruptedWork() {
+        guard !acting, !runningAutonomy else { return }
+        acting = true
+        actionError = nil
+        let id = report.taskID
+        let store = AgentTaskStore.application
+        Task { @MainActor in
+            defer { acting = false }
+            do {
+                let state = try await store.load(id)
+                if state.roleAttempts?.contains(where: { $0.result == .pending }) == true {
+                    _ = try await store.recoverRoleAttempt(id)
+                }
+                if state.readOnlyActionsAudit != nil {
+                    _ = try await store.recoverReadOnlyActionsAudit(id)
+                }
+                report = try await store.report(id)
+            } catch AgentCoordinatorError.busy {
+                actionError = "このタスクはまだ実行中です。"
+            } catch {
+                actionError = "中断した処理を照合できませんでした。"
             }
         }
     }
