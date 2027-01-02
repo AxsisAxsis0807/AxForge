@@ -130,11 +130,17 @@ extension AgentCoordinator {
         let files: [File]?
     }
 
+    private struct PlanningDocument: Encodable {
+        let instruction: AgentInstruction
+        let approvedSourcePaths: [String]
+    }
+
     func proposeNativeWorkPlan(taskID: UUID, writer: AgentGitWriter, contextLimit: Int,
                                maximumNewTokens: Int, maximumOutputBytes: Int) async throws -> AgentBoundRoleResponse {
         let source = try await planningInput(taskID: taskID)
         let revision = try await writer.currentHEAD()
-        let data = try JSONEncoder().encode(source.instruction)
+        let data = try JSONEncoder().encode(PlanningDocument(instruction: source.instruction,
+                                                            approvedSourcePaths: source.sourcePaths))
         let request = AgentNativeRoleRequest(role: .planner, taskID: taskID, workID: taskID,
                                              revision: revision, phase: .planning,
                                              requirements: source.requirements, evidence: [],
@@ -162,15 +168,16 @@ extension AgentCoordinator {
         let failure: AgentRepairContext
         let diagnosis: AgentBoundRoleResponse
         let requirements: [AgentInstruction.Requirement]
+        let allowedSourcePaths: [String]
     }
 
     func executeAutonomousRepairPlanner(taskID: UUID, writer: AgentGitWriter, revision: String,
                                         contextLimit: Int, maximumNewTokens: Int, maximumOutputBytes: Int) async throws {
         let target = AgentFindingTarget(repository: writer.scope.repository, branch: writer.scope.branch)
-        let (context, diagnosis, requirements) = try await autonomousRepairPlannerInput(taskID: taskID, target: target,
+        let (context, diagnosis, requirements, allowedPaths) = try await autonomousRepairPlannerInput(taskID: taskID, target: target,
                                                                                          revision: revision)
         let payload = try JSONEncoder().encode(RepairPlannerInput(failure: context, diagnosis: diagnosis,
-                                                                  requirements: requirements))
+                                                                  requirements: requirements, allowedSourcePaths: allowedPaths))
         let request = AgentNativeRoleRequest(role: .planner, taskID: taskID, workID: context.workID,
                                              revision: revision, phase: .investigating,
                                              requirements: Set(requirements.map(\.id)), evidence: context.evidenceReferences,

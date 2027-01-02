@@ -162,12 +162,17 @@ actor AgentCoordinator {
         try await store.update(taskID) { state in try state.saveActions(observed) }
     }
 
-    func planningInput(taskID: UUID) async throws -> (instruction: AgentInstruction, requirements: Set<String>) {
+    func planningInput(taskID: UUID) async throws
+        -> (instruction: AgentInstruction, requirements: Set<String>, sourcePaths: [String]) {
         let state = try await store.load(taskID)
-        guard state.phase == .planning, state.workPlan == nil, let instruction = state.instruction else {
+        guard state.phase == .planning, state.workPlan == nil,
+              let instruction = state.instruction, let authorization = state.autonomy else {
             throw AgentStateError.invalidTransition
         }
-        return (instruction, state.requirements)
+        let paths = try authorization.developmentPaths(for: instruction.requirements.filter {
+            authorization.requirements.contains($0.id)
+        })
+        return (instruction, state.requirements, paths)
     }
 
     func roleTimeout(taskID: UUID) async throws -> Int? {
@@ -405,14 +410,17 @@ actor AgentCoordinator {
     }
 
     func autonomousRepairPlannerInput(taskID: UUID, target: AgentFindingTarget, revision: String) async throws
-        -> (AgentRepairContext, AgentBoundRoleResponse, [AgentInstruction.Requirement]) {
+        -> (AgentRepairContext, AgentBoundRoleResponse, [AgentInstruction.Requirement], [String]) {
         let state = try await store.load(taskID)
         guard try state.nextAutonomousStep(revision: revision, target: target) == .planRepair,
               let repair = state.repairContext, let diagnosis = state.repairDiagnosis(for: repair),
               let instruction = state.instruction, let unit = state.workPlan?.units.first(where: { $0.id == repair.workID }) else {
             throw AgentStateError.missingEvidence
         }
-        return (repair, diagnosis, instruction.requirements.filter { unit.requirements.contains($0.id) })
+        let authorization = try state.validateAutonomousTarget(target)
+        let requirements = instruction.requirements.filter { unit.requirements.contains($0.id) }
+        let paths = try authorization.developmentPaths(for: requirements)
+        return (repair, diagnosis, requirements, paths)
     }
 
     func autonomousDebuggerInput(taskID: UUID, writer: AgentGitWriter, revision: String) async throws
@@ -426,8 +434,7 @@ actor AgentCoordinator {
             throw AgentStateError.missingEvidence
         }
         let requirements = instruction.requirements.filter { unit.requirements.contains($0.id) }
-        let paths = Set(requirements.flatMap(\.paths)).sorted()
-        guard !paths.isEmpty, paths.allSatisfy(authorization.allows) else { throw AgentStateError.staleApproval }
+        let paths = try authorization.developmentPaths(for: requirements)
         let files = try await writer.coderSources(paths: paths, expectedHEAD: revision)
         let history = (state.previousRepairs ?? []).filter { $0.workID == context.workID }
         return (context, history, requirements, files)
@@ -451,11 +458,10 @@ actor AgentCoordinator {
         let plan = state.repairContext.flatMap(state.repairPlan(for:))
         if role != .coder { return ([], required, state.repairContext, diagnosis, plan) }
         // Caller-selected paths are restricted by both the original instruction and initial authorization.
-        let declared = Set(required.flatMap(\.paths))
         let approvedPath = state.approvedRepair.flatMap { approval in
             state.findings.first(where: { $0.id == approval.findingID })?.path
         }
-        let unitPaths = Set(try authorization.developmentPaths(declared: declared))
+        let unitPaths = Set(try authorization.developmentPaths(for: required))
         let selected = paths.filter {
             unitPaths.contains($0) &&
                 (state.independentInvestigation == true ? $0 == approvedPath : (plan?.paths.contains($0) ?? true))

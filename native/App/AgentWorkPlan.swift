@@ -85,6 +85,12 @@ struct AgentAutonomyAuthorization: Codable, Sendable {
         return paths.sorted()
     }
 
+    func developmentPaths(for requirements: [AgentInstruction.Requirement]) throws -> [String] {
+        var declared = Set(requirements.flatMap(\.paths))
+        if requirements.contains(where: { $0.paths.isEmpty }) { declared.formUnion(filePaths) }
+        return try developmentPaths(declared: declared)
+    }
+
     func allows(_ path: String) -> Bool {
         filePaths.contains(path) || directories.contains { path.hasPrefix($0 + "/") }
     }

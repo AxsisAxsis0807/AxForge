@@ -676,8 +676,9 @@ struct AgentTaskState: Codable {
                           Set(proposal.requirementIDs) == unit.requirements,
                           proposal.evidenceReferences.contains(where: context.evidenceReferences.contains),
                           plan.paths.allSatisfy(authorization.allows) else { throw AgentStateError.staleApproval }
-                    let declared = Set(instruction?.requirements.filter { unit.requirements.contains($0.id) }.flatMap(\.paths) ?? [])
-                    guard Set(plan.paths).isSubset(of: declared) else { throw AgentStateError.staleApproval }
+                    let required = instruction?.requirements.filter { unit.requirements.contains($0.id) } ?? []
+                    let allowed = Set(try authorization.developmentPaths(for: required))
+                    guard Set(plan.paths).isSubset(of: allowed) else { throw AgentStateError.staleApproval }
                 }
             }
         } else if result == .proposed {

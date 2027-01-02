@@ -10,6 +10,7 @@ struct AgentDocumentTaskView: View {
     @State private var last = 1
     @State private var description = ""
     @State private var verification = ""
+    @State private var sourcePaths = ""
     @State private var mandatory = true
     @State private var repair = 3
     @State private var alternative = 2
@@ -59,6 +60,8 @@ struct AgentDocumentTaskView: View {
                     if let original { Text(original).textSelection(.enabled) }
                     TextField("要求内容", text: $description, axis: .vertical)
                     TextField("検証方法", text: $verification, axis: .vertical)
+                    TextField("作業ファイルの相対パス（1行ずつ、任意）", text: $sourcePaths, axis: .vertical)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
                     Toggle("必須", isOn: $mandatory)
                     Button("要求を追加") { addRequirement() }
                         .disabled(original == nil || description.isEmpty || verification.isEmpty)
@@ -134,11 +137,18 @@ struct AgentDocumentTaskView: View {
             return
         }
         reviewed = false
+        let paths = sourcePaths.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard paths.allSatisfy(AgentGitScope.validPath), Set(paths).count == paths.count else {
+            error = "重複のないリポジトリ相対パスを指定してください。"
+            return
+        }
         requirements.append(.init(id: UUID().uuidString, page: page, firstLine: first, lastLine: last,
                                   original: original, description: description, mandatory: mandatory,
-                                  constraints: [], dependencies: [], paths: [], verification: verification))
+                                  constraints: [], dependencies: [], paths: paths, verification: verification))
         description = ""
         verification = ""
+        sourcePaths = ""
         error = nil
     }
 

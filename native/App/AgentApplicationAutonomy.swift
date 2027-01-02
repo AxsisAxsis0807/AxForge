@@ -237,7 +237,9 @@ actor AgentApplicationAutonomy {
                                             retryWorkflows: settings.retryStartupFailures == true ? [settings.workflow] : [],
                                             dispatchPolicy: settings.dispatchPolicy, token: token)
         let checks = bindings.mapValues { AgentActionsReader.Requirement(job: $0.job, step: $0.step) }
-        let paths = try authorization.developmentPaths(declared: Set(instruction.requirements.flatMap(\.paths)))
+        let paths = try authorization.developmentPaths(for: instruction.requirements.filter {
+            authorization.requirements.contains($0.id)
+        })
         let policy = AgentNativeAutonomousPolicy(
             sourcePaths: paths, contextLimit: settings.contextLimit,
             maximumNewTokens: settings.maximumNewTokens, maximumOutputBytes: 2_000_000,
