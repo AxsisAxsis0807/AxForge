@@ -792,3 +792,57 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 実行時再現 `6126ce7353cc95d55f2d9bf84478eaeadd14859d` に続き、読み取り専用監査の復旧まで含む実装は `142c6866054f69bd1dec082a57ee46594a54cb7a`。先行IPA・隔離実行追加Core・最新Core/IPAの確認時点は [53231867306](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231867306) `queued`、[53232460824](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232460824) `in_progress`、[53232640436](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232640436) `in_progress`、[53232640417](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232640417) `pending`。成功済みの先行Core 53231867307は再実行していない。ローカルではPythonのコンパイル・実行呼び出しを模擬し、隔離プロファイル選択、空に近い環境、出力ハッシュの証跡化も確認した。macOSの実行結果とは区別する。
 - 再開時は最新CoreとIPAの結果確認、管理者登録済み補助ワークフローでの実行境界の確認、同じRun・試行・SHAのアプリ取り込み、Phase I未照合分を進める。SD-07の今回の追加は監査中断のみであり、全障害注入の解消とは数えない。
 - 実行時ハーネスと証跡型を追加した `6126ce7353cc95d55f2d9bf84478eaeadd14859d` の [Core 53232460824](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232460824) は成功。[隔離Core成果物 18439580191](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232460824/artifacts/18439580191) の対象SHAも一致した。これはCore検査と証跡型の結果で、手動補助ワークフローでの実行時ハーネス実行までは未検証。
+
+### 一括残工程 00–03 / 05-01 — CI確定と保存障害
+
+開始時リモート・ローカル HEAD は `7d572f6e12088be284ed482e660a55d364a9a857`。作業ツリーはクリーンで、`native/phase1` の差分は 0/0。直近2コミットは本台帳のみ。既存の実装基準は `142c6866054f69bd1dec082a57ee46594a54cb7a`。
+
+| 種別 | Run / attempt | 実装 SHA | Job・結果 | 成果物 |
+| --- | --- | --- | --- | --- |
+| Core | [53232640436](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232640436) / 1 | `142c686` | 164849066706。隔離 Core のコンパイル・実行とアップロード成功 | 18439136949 |
+| IPA | [53232640417](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232640417) / 1 | `142c686` | 164852560430。チェックポイント・Tokenizer 15例・分割ワークスペース・会話復元・端末ビルド・IPA検査成功。キャッシュ保存はスキップ | [18439985439](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53232640417/artifacts/18439985439) |
+| IPA | 53232460816 / 1 | `6126ce7` | 取消。Job 一覧は空 | — |
+| Core | 53232460824 / 1 | `6126ce7` | 164848483100。隔離 Core 実行成功 | 18439580191 |
+| IPA | [53231867306](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231867306) / 1 | `a2f0c64` | Run 失敗、Job 164847427089 取消。注釈はホスト Runner 未割当と macOS arm64 容量制約。Step なし。ログ URL は 403 | — |
+| Core | 53231867307 / 1 | `a2f0c64` | 164846588298。隔離 Core 実行成功 | 18437309294 |
+| CPU参照 | 53095420506 / 1 | `994b0d6` | 164416197811 / 164416198023。固定モデルの取得・16トークン・分割3方式・Range検査成功 | 過去のホスト結果 |
+
+GitHub のブランチ別一覧で 53232640436 / 53232640417 より新しい Run は見つからなかった。Core 3成果物は API の Run・SHA と成果物名の試行を照合済み。CLI では保存先の ZIP ダウンロードが 403。成果物内部の JSON のバイト照合と IPA の再検査は別工程。
+
+- Phase A / SD-07 / A-CHECKPOINT、AGENT_EXECUTION_SPEC の Durable state。実装 `f87a263aedc90062c1107ea244c580816391a73e`。対象は `native/App/AgentTaskStore.swift` と `native/tools/AgentCoreCheck.swift`。排他的な一時ファイル作成の直後に後片付けを登録し、同じファイル記述子で書き込みと同期を実施する。作成・書き込み・同期・rename の直前に ENOSPC を模擬し、以前のチェックポイントのバイト列と一時ファイルの後片付けを検査する。破損チェックポイントに対する更新が破損元データを保持する検査も追加した。ロックと JSON 形式は従来どおり。この実装 SHA の macOS Core / IPA は未実行。
+- Phase E / SD-01・02・04。既存の補助ワークフローと `AgentTaskState.recordIsolatedEvidence`、`AgentApplicationAutonomy.exportCompilerReproduction` を照合。実行時依頼の端末導線、永続的な依頼 ID と原因候補への結合、承認済み補助 Run の端末取込は残る。
+- Phase C/D / SD-03。既存の最終判定と監査中断復旧の基準 Core は成功。認可済み実環境の最終 SHA 照合は未実施。
+- SD-05 は過去ホスト比較を確認。最新 IPA での iPhone 16e の固定推論・停止復旧・上書き導入は未実施。SD-06 は模擬結果と実 GitHub 検証を分離し、承認先・資格情報・管理者登録が必要。SD-08 は文書・Guardian・RAG の固定モデルによる品質検証、SD-09 は自己開発の通し実証、SD-10 は原文全件の照合と不足修正が残る。
+- 通常監査 0/5、最終統合監査 0/10、SD 完全解消 0/10。自己開発移行・仮完成・正式完成は未達。配布 No-Go。再開地点は保存変更の Core と IPA、残りの障害連鎖、実行時依頼の生成・取込契約、原文全件照合。
+
+- 保存処理のローカル検証。Swift 6.2.4 で変更済み Swift 2 ファイルを構文解析。保存関数だけを抽出した Linux 検証では Darwin の POSIX 呼び出しを Glibc に置換し、ENOSPC の4段階と正常置換が成功した。破損 JSON を含む統合 Core と iOS の挙動はこの検査の範囲外。
+- Web はロック済み依存を `npm ci --ignore-scripts` で取得し、`npm run build` が成功。依存のインストール後スクリプトと実機相当 GPU 推論はこの結果に含まない。Web ソースと依存定義に差分なし。
+
+### 18-01 — iPhone 16e の検証手順
+
+最新の取得可能な候補は基準 SHA `142c6866054f69bd1dec082a57ee46594a54cb7a` の署名前 IPA 18439985439。保存修正の検証時は、その実装 SHA で新たに成功した成果物と付属の SHA-256 を使う。端末試験結果には IPA ID、対象 SHA、OS ビルド、試験日時、方式、入力と設定を記録する。
+
+1. iOS 27.2.1 の iPhone 16e で現在のモデル状態、会話、設定、タスク、知識を記録する。同じ署名経路と Bundle ID で SideInstaller 上書き導入し、再起動後も全項目が保持されることを確認する。
+2. 「Verify 15 tokenizer cases」を実行する。同じ既定入力と固定モデルで完全グラフ、セッション保持、逐次解放を個別にロードする。1トークンで起動と終端を確認し、16トークンで保存済みホスト参照と入力・出力 ID、logits、全64状態の比較結果を保存する。ロード時間、TTFT、tokens/s、各ステージ時間、ピークと解放後のフットプリント、温度を同条件で比較する。
+3. 各方式で長時間・画面ロック・前景復帰・期限切れを記録する。明示停止後の出力、メモリ警告または温度警告、アプリの強制終了、復旧中の再中断をそれぞれ試し、確定本文の保持、再開前の無出力、明示再開時の一致を確認する。
+4. ページ番号と行範囲を追跡できる PDF、画像だけのページを含む PDF で抽出と Guardian 照合を試す。候補と原文を照合し、未承認で保存されることを確認する。フォルダ内会話作成・移動・再起動・停止・復旧と、タスクの表示・進捗・承認操作を確認する。
+5. 承認済み検証先と固定モデルが揃った段階で、実際のタスクを流し、成功と意図的な通常 CI 失敗からの再計画、停止・復旧、最終 SHA、要求別必須証跡、成功知識の記録を同一タスクで照合する。補助 Run は別途、その SHA・Run・attempt の端末取込と参考証跡扱いを確認する。
+
+上記は準備手順。接続済み実機と承認済み実 GitHub 検証先が確認できていないため実行結果は未取得。
+
+### 02 / 09-04 — 状態の再照合
+
+| Phase | 現在の状態 | 追跡先 |
+| --- | --- | --- |
+| A | 保存境界の修正と Linux の段階別試験。統合 Core・実機・障害連鎖は残る | AgentTaskStore / AgentCoreCheck、SD-07 |
+| B | スコープ、期待 HEAD と操作台帳の既存実装。承認済み環境での書き込み・PR 検証は残る | AgentGitWriter / AgentGitOperation、SD-06 |
+| C | 基準 SHA の Core・IPA 結果を照合。実 dispatch・再照合・要件別の実証は残る | AgentActionsReader / AgentCoordinator、SD-02/03/06 |
+| D | 既存の構造化ロール・再計画・最終判定。固定モデル通し実証と障害注入は残る | AgentApplicationAutonomy / AgentNativeAutonomousDriver、SD-03/07/09 |
+| E | 旧 SHA の隔離 Core は成功。承認済み補助 Run と実行時依頼導線が残る | AgentPermission / AgentTaskState / AgentTaskBrowser、SD-01/02/04 |
+| F | 既存の文書抽出と知識管理。モデル品質と知識昇格の通し実証は残る | AgentDocumentReview / AgentKnowledgeStore、SD-08 |
+| G | 固定 revision の実装配置と過去のホスト比較を確認。実機での数値・資源・復旧を残す | ModelStore / NativeInference / ORTBridge / tokenizer-pins.json、SD-05 |
+| H | 基準 IPA の会話復旧検査成功。Native の操作・可読性・互換性確認は残る | NativeConversationLibraryView / AgentDocumentTaskView、SD-08 |
+| I | 部分追跡。原文の全要求台帳、統合回帰と15周の監査は未完了 | 本台帳、SD-10 |
+
+Web ローカルモバイル表示は Chromium で幅390 px、横方向のページ全体オーバーフローなし、推論検証ボタンと三段階推論実験のパネル表示後に捕捉したコンソール・ページエラー0。証跡はワークスペースの `/workspace/scratch/axforge-web-mobile.png`。GPU governor と queue drain の既存テストも成功。公開 Pages 用の cross-site smoke は今回未実施。
+- 既存の `tests/cache-recovery-ui.cjs` がローカル Chromium で成功。HTTP再試行、メタデータ・ハッシュ処理のキャンセル、Worker タイムアウト、OPFS 再走査、再読み込みと再開、進捗、Web Lock、キャッシュ保全、模擬 verifier 引き継ぎを確認。 `tests/three-stage-core.cjs` はロック済み依存へ戻した後に成功。小型 ONNX 合成モデルで WASM の全体・複数 prefill サイズ・逐次セッションの出力と状態経路、障害後の未確定状態を検証。固定モデルの実機結果とは別。
