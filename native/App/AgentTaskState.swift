@@ -903,15 +903,17 @@ struct AgentTaskState: Codable {
         let context = try independentDiagnosticContext(target: target, revision: revision)
         guard context.diagnostics?.contains(diagnostic) == true, context.failures.contains(replayed),
               autonomy?.allows(diagnostic.path) == true,
-              diagnostic.category == "compiler error",
+              diagnostic.canReplay,
               !sourceLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AgentStateError.missingEvidence
         }
         let refs = context.evidenceReferences.sorted()
+        let isCompiler = diagnostic.category == "compiler error"
         let details = AgentFindingDetails(
-            target: target, symptom: "Compiler reported an error on the selected revision",
-            expected: "The required check compiles the changed source", actual: "The required check failed",
-            explanation: "The compiler location matches the file and line in the pinned source. The root cause is still a hypothesis.",
+            target: target, symptom: isCompiler ? "Compiler error on the selected revision" : "Swift runtime failure on the selected revision",
+            expected: isCompiler ? "The required check compiles the changed source" : "The required check runs without a Swift runtime failure",
+            actual: "The required check failed",
+            explanation: "The diagnostic location matches the file and line in the pinned source. The root cause is still a hypothesis.",
             reproduction: "Reparsed the pinned Actions attempt log in a read-only replay",
             opposingEvidence: [], directEvidence: [
                 "actions/run/\(context.runID)/attempt/\(context.runAttempt)/job/\(replayed.jobID)/step/\(replayed.step)"

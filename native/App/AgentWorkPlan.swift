@@ -152,26 +152,36 @@ struct AgentFailureDiagnostic: Codable, Equatable, Sendable {
     let line: Int
     let category: String
     let signature: String
+    var canReplay: Bool { category == "compiler error" || category == "runtime failure" }
 
     // Only structural evidence is retained. Diagnostic messages, which may contain
     // credentials or user data, are hashed and never offered to the model as text.
     static func extract(_ log: String, allowedPaths: Set<String>) -> [Self] {
+        let forms = [
+            (": error: ", "compiler error", true), (": warning: ", "compiler warning", true),
+            (": Fatal error", "runtime failure", false), (": Precondition failed", "runtime failure", false),
+            (": Assertion failed", "runtime failure", false)
+        ]
         var output: [Self] = []
         for line in log.split(whereSeparator: \.isNewline) {
             guard output.count < 24 else { break }
-            guard let marker = line.range(of: ": error: ") ?? line.range(of: ": warning: ") else { continue }
-            let message = line[marker.upperBound...]
-            guard !message.isEmpty else { continue }
-            let prefix = line[..<marker.lowerBound].split(separator: ":")
-            guard prefix.count >= 3, let lineNumber = Int(prefix[prefix.count - 2]), lineNumber > 0,
-                  let column = Int(prefix[prefix.count - 1]), column > 0 else { continue }
-            let location = prefix.dropLast(2).joined(separator: ":")
+            let match = forms.compactMap { form in line.range(of: form.0).map { (form, $0) } }
+                .min { $0.1.lowerBound < $1.1.lowerBound }
+            guard let ((label, category, columnPresent), marker) = match else { continue }
+            let tail = line[marker.upperBound...]
+            guard columnPresent ? !tail.isEmpty : (tail.isEmpty || tail.first == ":") else { continue }
+            let prefix = line[..<marker.lowerBound].split(separator: ":", omittingEmptySubsequences: false)
+            let offset = columnPresent ? 2 : 1
+            guard prefix.count > offset, let lineNumber = Int(prefix[prefix.count - offset]),
+                  lineNumber > 0 else { continue }
+            if columnPresent, (Int(prefix[prefix.count - 1]) ?? 0) <= 0 { continue }
+            let location = prefix.dropLast(offset).joined(separator: ":")
             let candidates = allowedPaths.filter {
                 location == $0 || location.hasSuffix("/" + $0) || location.hasSuffix(" " + $0)
             }
             guard candidates.count == 1, let path = candidates.first else { continue }
+            let message = columnPresent ? String(tail) : label + String(tail)
             let signature = AgentGitOperation.digest(Data(message.utf8))
-            let category = line[marker] == ": error: " ? "compiler error" : "compiler warning"
             let item = Self(path: path, line: lineNumber, category: category, signature: signature)
             if !output.contains(item) { output.append(item) }
         }

@@ -890,6 +890,11 @@ import Foundation
                                                          allowedPaths: [change.path])
         require(diagnosticsA.first?.path == change.path && diagnosticsA.first?.line == 9)
         require(diagnosticsA.first?.signature != diagnosticsB.first?.signature)
+        let runtimeDiagnostics = AgentFailureDiagnostic.extract(
+            "prefix /build/\(change.path):12: Precondition failed: fixture\nOutside.swift:1: Fatal error: unrelated",
+            allowedPaths: [change.path])
+        require(runtimeDiagnostics.count == 1 && runtimeDiagnostics.first?.line == 12 &&
+                runtimeDiagnostics.first?.category == "runtime failure" && runtimeDiagnostics.first?.canReplay == true)
         do {
             _ = try await afterRestart.executeRole(taskID: planTaskID, workID: firstID, role: .debugger,
                                                     revision: staleRevision, phase: .investigating, requirements: ["A"]) {

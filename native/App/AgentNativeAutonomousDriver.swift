@@ -130,24 +130,33 @@ extension AgentCoordinator {
                         let failures = await actions.failedChecks(in: observation, requirements: checks)
                         guard !failures.isEmpty else { return .actionsFailed }
                         var diagnostics: [AgentFailureDiagnostic] = []
+                        var logFault: AgentTaskFault.Kind?
                         let allowedPaths = Set(policy.sourcePaths)
                         for jobID in Set(failures.map(\.jobID)).sorted().prefix(4) {
                             // Logs are an optional diagnostic aid. Keep verified Run/Step evidence if unavailable.
                             do {
                                 let log = try await actions.failureLog(jobID: jobID, runID: run.id,
-                                                                       workflow: policy.workflow, revision: revision)
+                                    workflow: policy.workflow, revision: revision, expectedAttempt: run.run_attempt)
                                 diagnostics.append(contentsOf: AgentFailureDiagnostic.extract(log, allowedPaths: allowedPaths))
                             } catch is CancellationError {
                                 throw CancellationError()
+                            } catch AgentActionsError.mismatchedRun {
+                                throw AgentActionsError.mismatchedRun
                             } catch {
                                 try Task.checkCancellation()
+                                let kind = AgentTaskFault.classify(error)
+                                logFault = kind == .unknown ? .unavailable : kind
                             }
                         }
+                        try await actions.validateFailureAttempt(run, workflow: policy.workflow, revision: revision)
+                        component = .gitHub
                         let latest = try await writer.currentHEAD()
                         guard latest == revision else { throw AgentStateError.staleApproval }
+                        component = .checkpoint
                         try await replanAfterAutonomousFailure(taskID: taskID, operationID: operationID,
                                                                observationID: observation.id, revision: revision,
-                                                               target: target, failures: failures, diagnostics: diagnostics)
+                                                               target: target, failures: failures, diagnostics: diagnostics,
+                                                               logFault: logFault)
                         return .advanced
                     }
                     component = .tester

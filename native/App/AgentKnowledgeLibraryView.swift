@@ -10,9 +10,24 @@ struct AgentKnowledgeLibraryView: View {
     @State private var exporting = false
     @State private var saving = false
     @State private var query = ""
+    @State private var project: String?
+    @State private var verification = Verification.all
     @State private var document: AgentKnowledgeDocument?
     @State private var disableID: String?
     @State private var confirmDisable = false
+
+    private enum Verification: String, CaseIterable {
+        case all = "すべて", verified = "検証済み", pending = "未検証", inactive = "無効"
+
+        func includes(_ entry: AgentKnowledgeEntry) -> Bool {
+            switch self {
+            case .all: return true
+            case .verified: return entry.verified && entry.metadata?.active != false
+            case .pending: return !entry.verified && entry.metadata?.active != false
+            case .inactive: return entry.metadata?.active == false
+            }
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -22,11 +37,32 @@ struct AgentKnowledgeLibraryView: View {
                     Button("JSONアーカイブを書き出す") { prepareExport() }
                 }
                 .disabled(saving)
+                Section("絞り込み") {
+                    Picker("検証状態", selection: $verification) {
+                        ForEach(Verification.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Picker("プロジェクト", selection: $project) {
+                        Text("すべて").tag(nil as String?)
+                        ForEach(projects, id: \.self) { Text($0).tag(Optional($0)) }
+                    }
+                }
                 if let message { Text(message).foregroundStyle(.secondary) }
                 ForEach(visibleEntries, id: \.id) { item in
                     DisclosureGroup {
                         Text(item.text).textSelection(.enabled)
                         Text(item.revision).font(.caption.monospaced()).textSelection(.enabled)
+                        LabeledContent("出典", value: item.source).textSelection(.enabled)
+                        if let metadata = item.metadata {
+                            if let project = metadata.project {
+                                LabeledContent("プロジェクト", value: project)
+                            }
+                            if let requirementIDs = metadata.requirementIDs, !requirementIDs.isEmpty {
+                                LabeledContent("要件ID", value: requirementIDs.joined(separator: ", "))
+                            }
+                            ForEach(Array(metadata.evidence.enumerated()), id: \.offset) { _, reference in
+                                Text(reference).font(.caption).textSelection(.enabled)
+                            }
+                        }
                         if item.metadata?.active != false {
                             Button("無効にする") {
                                 disableID = item.id
@@ -68,15 +104,20 @@ struct AgentKnowledgeLibraryView: View {
 
     private var visibleEntries: [AgentKnowledgeEntry] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return entries }
         return entries.filter { item in
-            guard item.metadata?.active != false else { return false }
+            guard verification.includes(item), project == nil || item.metadata?.project == project else { return false }
+            guard !term.isEmpty else { return true }
+            guard item.metadata?.active != false || verification == .inactive else { return false }
             let metadata = item.metadata
             let fields = [item.id, item.namespace, item.text, metadata?.title, metadata?.project].compactMap { $0 }
             let labels = (metadata?.requirementIDs ?? []) + (metadata?.files ?? []) +
                 (metadata?.tags ?? []) + (metadata?.technologies ?? [])
             return (fields + labels).contains { $0.localizedStandardContains(term) }
         }
+    }
+
+    private var projects: [String] {
+        Set(entries.compactMap { $0.metadata?.project }).sorted()
     }
 
     private func status(_ entry: AgentKnowledgeEntry) -> String {

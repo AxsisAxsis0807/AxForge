@@ -466,13 +466,23 @@ actor AgentActionsReader {
         }
     }
 
-    func failureLog(jobID: Int, runID: Int, workflow: Int, revision: String) async throws -> String {
-        let jobs = try await jobs(runID: runID, workflow: workflow, revision: revision)
+    func failureLog(jobID: Int, runID: Int, workflow: Int, revision: String, expectedAttempt: Int? = nil) async throws -> String {
+        let selected = try await run(id: runID, workflow: workflow, revision: revision)
+        if let expectedAttempt, selected.run_attempt != expectedAttempt {
+            throw AgentActionsError.mismatchedRun
+        }
+        let jobs = try await jobs(for: selected, revision: revision)
         guard let job = jobs.first(where: { $0.id == jobID }),
               job.status == "completed",
               ["failure", "timed_out", "cancelled", "startup_failure"].contains(job.conclusion ?? ""),
               let log else { throw AgentActionsError.denied }
         return try await log(jobID)
+    }
+
+    func validateFailureAttempt(_ expected: Run, workflow: Int, revision: String) async throws {
+        let latest = try await run(id: expected.id, workflow: workflow, revision: revision)
+        guard latest.run_attempt == expected.run_attempt, latest.status == "completed",
+              latest.conclusion == "failure" else { throw AgentActionsError.mismatchedRun }
     }
 
     func replayFailureDiagnostic(_ diagnostic: AgentFailureDiagnostic,

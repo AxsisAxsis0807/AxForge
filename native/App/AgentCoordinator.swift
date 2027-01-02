@@ -245,10 +245,17 @@ actor AgentCoordinator {
 
     func replanAfterAutonomousFailure(taskID: UUID, operationID: UUID, observationID: UUID,
                                       revision: String, target: AgentFindingTarget, failures: [AgentFailedCheck],
-                                      diagnostics: [AgentFailureDiagnostic] = []) async throws {
+                                      diagnostics: [AgentFailureDiagnostic] = [],
+                                      logFault: AgentTaskFault.Kind? = nil) async throws {
         try await store.update(taskID) { state in
             try state.replanAfterFailedChecks(operationID: operationID, observationID: observationID,
                                              revision: revision, target: target, failures: failures, diagnostics: diagnostics)
+            if let logFault {
+                state.recordFault(component: .actions, kind: logFault)
+                if let id = state.faults?.last?.id {
+                    state.finishFaultRecovery(id, outcome: "Kept verified failure evidence without unavailable logs")
+                }
+            }
         }
     }
 
@@ -635,7 +642,7 @@ actor AgentCoordinator {
             throw AgentStateError.missingEvidence
         }
         guard let diagnostic = context.diagnostics?.first(where: {
-            $0.category == "compiler error" && state.autonomy?.allows($0.path) == true
+            $0.canReplay && state.autonomy?.allows($0.path) == true
         }), let file = try await writer.coderSources(paths: [diagnostic.path], expectedHEAD: revision).first,
               let text = file.text else { throw AgentStateError.missingEvidence }
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
