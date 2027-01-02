@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       reproduction_request:
-        description: "AxForge JSON request for a pinned Swift compiler diagnostic"
+        description: "AxForge JSON request for pinned Swift compiler or runtime reproduction"
         type: string
         required: true
 permissions:
@@ -29,8 +29,9 @@ jobs:
           scratch="$(cd "$scratch" && pwd -P)"
           trap 'rm -rf "$scratch"' EXIT
           mkdir "$scratch/source" "$scratch/home" "$scratch/tmp"
-          git archive --format=tar "$GITHUB_SHA" native/App | tar -xf - -C "$scratch/source"
+          git archive --format=tar "$GITHUB_SHA" native/App .github/axforge/reproduction-host | tar -xf - -C "$scratch/source"
           cp .github/axforge/isolated-runtime.sb "$scratch/runtime.sb"
+          cp .github/axforge/product-runtime.sb "$scratch/product-runtime.sb"
           mkdir -p "$RUNNER_TEMP/axforge-evidence"
           output="$RUNNER_TEMP/axforge-evidence/isolated-core.json"
           python3 .github/axforge/isolated-typecheck.py "$scratch" "$output"

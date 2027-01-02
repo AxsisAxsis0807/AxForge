@@ -78,7 +78,7 @@ actor AgentApplicationAutonomy {
                                   allowedFiles: authorization.filePaths.sorted())
         guard (1...8192).contains(data.count) else { throw AgentActionsError.denied }
         let candidate = try JSONDecoder().decode(AgentIsolatedEvidence.self, from: data)
-        guard let workflow = candidate.request == nil ? settings.workflow : settings.reproductionWorkflow else {
+        guard let workflow = candidate.usesAuxiliaryWorkflow ? settings.reproductionWorkflow : settings.workflow else {
             throw AgentStateError.missingEvidence
         }
         let actions = try AgentActionsReader(scope: scope, allowedWorkflows: [workflow], token: token)

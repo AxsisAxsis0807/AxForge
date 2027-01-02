@@ -1,8 +1,10 @@
-"""Run one explicitly selected Swift compiler reproduction in the existing CI sandbox."""
+"""Run a pinned compiler or maintainer-authored runtime reproduction in CI."""
 import hashlib
 import json
 import os
 import re
+import resource
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -10,21 +12,29 @@ from pathlib import Path
 SOURCE = re.compile(r"native/App/[A-Za-z][A-Za-z0-9_]*\.swift")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 REQUIRED = {"revision", "paths", "path", "line", "signature"}
+RUNTIME = {"revision", "paths", "harness", "exit_code", "output_sha256"}
+HARNESS = re.compile(r"[A-Za-z][A-Za-z0-9_]*[.]swift")
 
 
 def checked_request(raw, revision, source):
     if not 0 < len(raw.encode("utf-8")) <= 8192:
         raise ValueError("Invalid reproduction request size")
     request = json.loads(raw)
-    if not isinstance(request, dict) or set(request) != REQUIRED or request["revision"] != revision:
+    if not isinstance(request, dict) or set(request) not in (REQUIRED, RUNTIME) or request["revision"] != revision:
         raise ValueError("Invalid reproduction request or checkout SHA")
     paths = request["paths"]
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 32
             or any(not isinstance(path, str) or not SOURCE.fullmatch(path) for path in paths)
-            or len(set(paths)) != len(paths) or request["path"] not in paths):
+            or len(set(paths)) != len(paths)):
         raise ValueError("Invalid reproduction source paths")
-    if (type(request["line"]) is not int or not 1 <= request["line"] <= 1_000_000
-            or not isinstance(request["signature"], str) or not DIGEST.fullmatch(request["signature"])):
+    if "harness" in request:
+        if (not isinstance(request["harness"], str) or not HARNESS.fullmatch(request["harness"])
+                or type(request["exit_code"]) is not int or not 0 <= request["exit_code"] <= 125
+                or not isinstance(request["output_sha256"], str) or not DIGEST.fullmatch(request["output_sha256"])):
+            raise ValueError("Invalid runtime expectation")
+    elif (request["path"] not in paths or type(request["line"]) is not int
+          or not 1 <= request["line"] <= 1_000_000 or not isinstance(request["signature"], str)
+          or not DIGEST.fullmatch(request["signature"])):
         raise ValueError("Invalid expected diagnostic")
     for path in paths:
         selected = source / path
@@ -55,27 +65,61 @@ def main():
     request = checked_request(os.environ["AXFORGE_REPRODUCTION_REQUEST"], revision, source)
     swift = subprocess.check_output(["/usr/bin/xcrun", "--find", "swiftc"], text=True).strip()
     env = {"HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp") + "/", "PATH": "/usr/bin:/bin"}
-    with (scratch / "compiler.log").open("wb") as log:
-        result = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-D", f"SCRATCH={scratch}", "-f", str(scratch / "runtime.sb"),
-             swift, "-typecheck", "-parse-as-library", "-module-cache-path", str(scratch / "tmp"),
-             *request["paths"]], cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT,
-            timeout=90, check=False,
-        )
-    if result.returncode not in (0, 1):
-        raise RuntimeError("Isolated compiler did not complete")
-    with (scratch / "compiler.log").open("rb") as log:
-        diagnostics = log.read(1_048_577)
-    if len(diagnostics) > 1_048_576:
-        raise ValueError("Compiler diagnostics exceed the evidence limit")
-    matched = result.returncode == 1 and reproduced(diagnostics.decode("utf-8"), request)
+    commands = ["/usr/bin/sandbox-exec", "-D", f"SCRATCH={scratch}"]
+    compiler = commands + ["-f", str(scratch / "runtime.sb"), swift, "-parse-as-library",
+                           "-module-cache-path", str(scratch / "tmp")]
+
+    def limit_output():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1_048_576, 1_048_576))
+
+    def capture(command, name, seconds, limit_writes=False):
+        destination = scratch / name
+        with destination.open("wb") as log:
+            with subprocess.Popen(command, cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                  start_new_session=True, preexec_fn=limit_output if limit_writes else None) as process:
+                try:
+                    status = process.wait(timeout=seconds)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    raise
+        if destination.stat().st_size > 1_048_576:
+            raise ValueError("Isolated output exceeded the evidence limit")
+        return status, destination.read_bytes()
+
     evidence = {
-        "schema": 1, "kind": "isolated-swift-typecheck", "repository": os.environ["GITHUB_REPOSITORY"],
+        "schema": 1, "repository": os.environ["GITHUB_REPOSITORY"],
         "revision": revision, "run_id": int(os.environ["GITHUB_RUN_ID"]),
-        "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
-        "case": "swift-compiler-diagnostic", "result": "reproduced" if matched else "not-reproduced",
-        "remote": "none", "request": request,
+        "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "remote": "none",
     }
+    if "harness" in request:
+        harness = source / ".github/axforge/reproduction-host" / request["harness"]
+        if not harness.is_file() or harness.resolve() != harness:
+            raise ValueError("Maintainer-authored reproduction harness unavailable")
+        executable = scratch / "runtime-check"
+        status, _ = capture(compiler + ["-o", str(executable), *request["paths"], str(harness)],
+                            "compiler.log", 90)
+        if status != 0:
+            raise RuntimeError("Runtime reproduction harness did not compile")
+        status, observed = capture(commands + ["-D", f"EXECUTABLE={executable}", "-f",
+                                               str(scratch / "product-runtime.sb"), str(executable)],
+                                   "runtime.log", 30, limit_writes=True)
+        if not 0 <= status <= 125:
+            raise RuntimeError("Isolated runtime did not complete normally")
+        observed_hash = hashlib.sha256(observed).hexdigest()
+        matched = status == request["exit_code"] and observed_hash == request["output_sha256"]
+        evidence.update(kind="isolated-swift-runtime", case="swift-runtime-observation",
+                        result="reproduced" if matched else "not-reproduced", runtime_request=request,
+                        observed_exit=status, observed_sha256=observed_hash)
+    else:
+        status, diagnostics = capture(compiler + ["-typecheck", *request["paths"]], "compiler.log", 90)
+        if status not in (0, 1):
+            raise RuntimeError("Isolated compiler did not complete")
+        matched = status == 1 and reproduced(diagnostics.decode("utf-8"), request)
+        evidence.update(kind="isolated-swift-typecheck", case="swift-compiler-diagnostic",
+                        result="reproduced" if matched else "not-reproduced", request=request)
     output.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
 

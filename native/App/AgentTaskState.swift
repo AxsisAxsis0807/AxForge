@@ -753,13 +753,21 @@ struct AgentTaskState: Codable {
     mutating func recordIsolatedEvidence(_ item: AgentIsolatedEvidence, target: AgentFindingTarget,
                                          workflow: Int) throws {
         guard let settings = executionSettings, autonomy?.target == target,
-              (item.request == nil ? settings.workflow : settings.reproductionWorkflow) == workflow, item.valid,
+              (item.usesAuxiliaryWorkflow ? settings.reproductionWorkflow : settings.workflow) == workflow, item.valid,
               item.repository.caseInsensitiveCompare(target.repository) == .orderedSame,
               gitOperations?.contains(where: {
                   $0.commit == item.revision && $0.repository == target.repository && $0.branch == target.branch
               }) == true else { throw AgentStateError.missingEvidence }
         if let request = item.request {
             guard try compilerReproductionRequest() == request else { throw AgentStateError.missingEvidence }
+        }
+        if let runtime = item.runtimeRequest {
+            guard independentInvestigation == true, phase == .investigating,
+                  let authorization = autonomy, let repairContext,
+                  repairContext.workID == activeWorkID, repairContext.revision == runtime.revision,
+                  runtime.paths.allSatisfy({ authorization.allows($0) }) else {
+                throw AgentStateError.missingEvidence
+            }
         }
         var records = isolatedEvidence ?? []
         guard !records.contains(item) else { return }

@@ -1,0 +1,10 @@
+(version 1)
+(deny default)
+(allow process-exec (literal (param "EXECUTABLE")))
+(allow sysctl-read)
+(allow file-read*
+    (subpath (param "SCRATCH"))
+    (subpath "/System")
+    (subpath "/usr/lib")
+    (literal "/dev/null"))
+(allow file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))

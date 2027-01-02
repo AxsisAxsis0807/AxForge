@@ -1284,6 +1284,16 @@ private func checkIsolatedEvidenceImport() async throws {
     var unsupported = item
     unsupported.additionalCases = [.init(scenario: "unknown", result: "rejected-evidence")]
     precondition(!unsupported.valid)
+    let outputHash = AgentGitOperation.digest(Data("observed".utf8))
+    let runtime = AgentRuntimeReproductionRequest(revision: sha, paths: ["native/App/AgentPermission.swift"],
+        harness: "readOnlyBoundary.swift", exit_code: 0, output_sha256: outputHash)
+    var runtimeEvidence = AgentIsolatedEvidence(schema: 1, kind: "isolated-swift-runtime",
+        repository: "owner/repository", revision: sha, run_id: 12, run_attempt: 1,
+        result: "reproduced", remote: "none", scenario: "swift-runtime-observation",
+        runtimeRequest: runtime, observedExit: 0, observedSHA256: outputHash)
+    precondition(runtimeEvidence.valid)
+    runtimeEvidence.observedExit = 1
+    precondition(!runtimeEvidence.valid)
     var changed = bytes
     changed.append(0x20)
     do {

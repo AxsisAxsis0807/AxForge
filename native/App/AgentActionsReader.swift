@@ -20,6 +20,25 @@ struct AgentCompilerReproductionRequest: Codable, Equatable, Sendable {
     }
 }
 
+struct AgentRuntimeReproductionRequest: Codable, Equatable, Sendable {
+    let revision: String
+    let paths: [String]
+    let harness: String
+    let exit_code: Int
+    let output_sha256: String
+
+    var valid: Bool {
+        (1...32).contains(paths.count) && Set(paths).count == paths.count &&
+        (0...125).contains(exit_code) &&
+        revision.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil &&
+        output_sha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil &&
+        harness.range(of: "^[A-Za-z][A-Za-z0-9_]*[.]swift$", options: .regularExpression) != nil &&
+        paths.allSatisfy {
+            $0.range(of: "^native/App/[A-Za-z][A-Za-z0-9_]*[.]swift$", options: .regularExpression) != nil
+        }
+    }
+}
+
 struct AgentIsolatedEvidence: Codable, Equatable, Sendable {
     struct CaseResult: Codable, Equatable, Sendable {
         let scenario: String
@@ -42,18 +61,37 @@ struct AgentIsolatedEvidence: Codable, Equatable, Sendable {
     let scenario: String
     var additionalCases: [CaseResult]? = nil
     var request: AgentCompilerReproductionRequest? = nil
+    var runtimeRequest: AgentRuntimeReproductionRequest? = nil
+    var observedExit: Int? = nil
+    var observedSHA256: String? = nil
+
+    var usesAuxiliaryWorkflow: Bool { request != nil || runtimeRequest != nil }
 
     enum CodingKeys: String, CodingKey {
         case schema, kind, repository, revision, run_id, run_attempt, result, remote
         case scenario = "case"
         case additionalCases = "additional_cases"
         case request
+        case runtimeRequest = "runtime_request"
+        case observedExit = "observed_exit"
+        case observedSHA256 = "observed_sha256"
     }
 
     var recordKey: String { "\(run_id)/\(run_attempt)/" + scenario }
 
     var valid: Bool {
         guard schema == 1, run_id > 0, run_attempt > 0 else { return false }
+        if kind == "isolated-swift-runtime" {
+            guard scenario == "swift-runtime-observation", remote == "none", request == nil, additionalCases == nil,
+                  let runtimeRequest, runtimeRequest.valid, runtimeRequest.revision == revision,
+                  let observedExit, (0...125).contains(observedExit),
+                  let observedSHA256, observedSHA256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+                return false
+            }
+            let matched = observedExit == runtimeRequest.exit_code && observedSHA256 == runtimeRequest.output_sha256
+            return result == (matched ? "reproduced" : "not-reproduced")
+        }
+        guard runtimeRequest == nil, observedExit == nil, observedSHA256 == nil else { return false }
         if kind == "isolated-swift-typecheck" {
             return scenario == "swift-compiler-diagnostic" && remote == "none" &&
                 ["reproduced", "not-reproduced"].contains(result) && additionalCases == nil &&
@@ -324,10 +362,10 @@ actor AgentActionsReader {
             throw AgentActionsError.denied
         }
         let selected = try await run(id: evidence.run_id, workflow: workflow, revision: evidence.revision)
-        guard (evidence.request == nil || selected.event == "workflow_dispatch"),
+        guard (!evidence.usesAuxiliaryWorkflow || selected.event == "workflow_dispatch"),
               selected.run_attempt == evidence.run_attempt, selected.status == "completed",
               selected.conclusion == "success" else { throw AgentActionsError.mismatchedRun }
-        if evidence.request != nil {
+        if evidence.usesAuxiliaryWorkflow {
             let jobs = try await jobs(for: selected, revision: evidence.revision)
             guard jobs.count == 1, let job = jobs.first, job.name == Self.auxiliaryCompilerJob,
                   job.status == "completed", job.conclusion == "success",
