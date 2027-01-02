@@ -175,6 +175,18 @@ private struct AgentTaskReportView: View {
                 }
             }
             Section("要件") {
+                if let required = report.mandatoryRequirements, !required.isEmpty {
+                    let count = required.intersection(report.verifiedEvidence.keys).count
+                    ProgressView(value: Double(count), total: Double(required.count)) {
+                        Text("必須要件の検証 \(count) / \(required.count)")
+                    }
+                }
+                if let title = report.activeWorkTitle {
+                    LabeledContent("作業単位", value: title)
+                }
+                if let current = report.roleAttempts?.last(where: { $0.result == .pending }) {
+                    LabeledContent("実行中のロール", value: current.role.rawValue)
+                }
                 ForEach(report.verifiedEvidence.keys.sorted(), id: \.self) { id in
                     VStack(alignment: .leading) {
                         Text(id)
@@ -182,6 +194,15 @@ private struct AgentTaskReportView: View {
                     }
                 }
                 ForEach(report.unresolved, id: \.self) { id in Text(id).foregroundStyle(.secondary) }
+            }
+            Section("試行予算") {
+                ForEach(AgentAttempt.allCases, id: \.self) { attempt in
+                    LabeledContent(attempt.rawValue,
+                        value: "\(report.attempts[attempt, default: 0]) / \(report.limits[attempt, default: 0])")
+                }
+                if let resumePhase = report.resumePhase {
+                    LabeledContent("再開地点", value: resumePhase.taskLabel)
+                }
             }
             if let operations = report.gitOperations, !operations.isEmpty {
                 Section("GitHub") {

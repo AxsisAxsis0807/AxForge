@@ -215,7 +215,8 @@ struct NativeConversationLibraryView: View {
             blocks.append(code ? .code(content) : .text(content))
             lines.removeAll(keepingCapacity: true)
         }
-        for line in source.components(separatedBy: .newlines) {
+        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
+        for line in normalized.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if (!code && trimmed.hasPrefix("```")) || (code && trimmed == "```") {
                 flush()
@@ -378,7 +379,7 @@ struct NativeConversationLibraryView: View {
         let text = message
         let user = NativeConversationLibrary.Entry(id: UUID(), assistant: false, text: text, incomplete: false)
         let pages = selected.attachments.flatMap(\.pages)
-        guard pages.allSatisfy({ $0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }) else {
+        guard pages.allSatisfy({ $0.extractionIssue == nil }) else {
             error = "読み取れない添付ページがあります。"
             return
         }

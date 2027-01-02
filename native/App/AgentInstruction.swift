@@ -2,9 +2,25 @@ import Foundation
 
 struct AgentInstruction: Codable, Sendable {
     struct Page: Codable, Sendable {
+        enum ExtractionIssue: Equatable {
+            case missingText, damagedText
+        }
+
         let number: Int
         // nil is a page that could not be extracted. Its original page number is retained.
         let text: String?
+
+        var extractionIssue: ExtractionIssue? {
+            guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .missingText
+            }
+            if text.unicodeScalars.contains(where: {
+                $0.value == 0xfffd || ($0.value < 32 && ![9, 10, 12, 13].contains($0.value))
+            }) {
+                return .damagedText
+            }
+            return nil
+        }
     }
 
     struct Requirement: Codable, Sendable {
@@ -48,12 +64,12 @@ struct AgentInstruction: Codable, Sendable {
         guard !pages.isEmpty, pages.map(\.number) == Array(1...pages.count) else {
             throw ValidationError.invalidPages
         }
+        let unreadable = pages.filter { $0.extractionIssue != nil }.map(\.number)
+        guard unreadable.isEmpty else { throw ValidationError.unreadablePages(unreadable) }
         var drafts: [Requirement] = []
-        var unreadable: [Int] = []
         for page in pages {
             let lines = page.text?.components(separatedBy: "\n") ?? []
             let content = lines.indices.filter { !lines[$0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            if content.isEmpty { unreadable.append(page.number) }
             var next = 0
             while next < content.count {
                 let start = content[next]
@@ -71,7 +87,6 @@ struct AgentInstruction: Codable, Sendable {
                                           verification: "原文の要求と実際の検証証跡を照合する"))
             }
         }
-        guard unreadable.isEmpty else { throw ValidationError.unreadablePages(unreadable) }
         return drafts
     }
 
@@ -79,9 +94,7 @@ struct AgentInstruction: Codable, Sendable {
         guard !pages.isEmpty, pages.map(\.number) == Array(1...pages.count) else {
             throw ValidationError.invalidPages
         }
-        let unreadable = pages.filter {
-            $0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
-        }.map(\.number)
+        let unreadable = pages.filter { $0.extractionIssue != nil }.map(\.number)
         guard unreadable.isEmpty else { throw ValidationError.unreadablePages(unreadable) }
         let ids = Set(requirements.map(\.id))
         guard ids.count == requirements.count, !ids.contains(""),

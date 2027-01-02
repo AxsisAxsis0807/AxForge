@@ -59,6 +59,8 @@ struct AgentStopReport: Codable {
     let pullRequest: AgentPullRequestIntent?
     let actionsObservations: [AgentActionsObservation]?
     let activeWorkID: UUID?
+    let activeWorkTitle: String?
+    let mandatoryRequirements: Set<String>?
     let verifiedWork: [UUID: AgentWorkVerification]?
     let roleAttempts: [AgentRoleAttemptRecord]?
     let autonomy: AgentAutonomyAuthorization?
@@ -87,6 +89,8 @@ struct AgentStopReport: Codable {
         pullRequest = state.pullRequest
         actionsObservations = state.actionsObservations
         activeWorkID = state.activeWorkID
+        activeWorkTitle = state.workPlan?.units.first { $0.id == state.activeWorkID }?.title
+        mandatoryRequirements = state.requirements
         verifiedWork = state.verifiedWork
         roleAttempts = state.roleAttempts
         autonomy = state.autonomy

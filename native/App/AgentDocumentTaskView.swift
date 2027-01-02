@@ -20,8 +20,7 @@ struct AgentDocumentTaskView: View {
     @State private var error: String?
 
     private var unreadable: [Int] {
-        attachment.pages.filter { $0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false }
-            .map(\.number)
+        attachment.pages.filter { $0.extractionIssue != nil }.map(\.number)
     }
 
     private var lines: [String] {
@@ -41,7 +40,12 @@ struct AgentDocumentTaskView: View {
                         LabeledContent("プロジェクトの対象", value: project.repository + " / " + project.branch)
                     }
                     if !unreadable.isEmpty {
-                        Text("未抽出ページ " + unreadable.map { String($0) }.joined(separator: ", "))
+                        ForEach(attachment.pages.filter { $0.extractionIssue != nil }, id: \.number) { item in
+                            let issue = item.extractionIssue == .damagedText
+                                ? "抽出テキストに文字化けがあります"
+                                : "抽出できるテキストがありません"
+                            Text("ページ \(item.number)  \(issue)")
+                        }
                     }
                     Button("ローカルモデルで抽出・Guardian照合") { reviewDocument() }
                         .disabled(!unreadable.isEmpty || !requirements.isEmpty)
