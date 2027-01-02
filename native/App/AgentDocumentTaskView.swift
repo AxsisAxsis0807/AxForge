@@ -15,6 +15,7 @@ struct AgentDocumentTaskView: View {
     @State private var alternative = 2
     @State private var retry = 2
     @State private var reviewed = false
+    @State private var reviewTask: Task<Void, Never>?
     @State private var saving = false
     @State private var error: String?
 
@@ -39,6 +40,8 @@ struct AgentDocumentTaskView: View {
                     if !unreadable.isEmpty {
                         Text("未抽出ページ " + unreadable.map { String($0) }.joined(separator: ", "))
                     }
+                    Button("ローカルモデルで抽出・Guardian照合") { reviewDocument() }
+                        .disabled(!unreadable.isEmpty || !requirements.isEmpty)
                     Button("原文から要件候補を追加") { extractDrafts() }
                         .disabled(!unreadable.isEmpty || !requirements.isEmpty)
                     Picker("ページ", selection: $page) {
@@ -77,9 +80,34 @@ struct AgentDocumentTaskView: View {
                 Button("未承認タスクとして保存") { save() }
                     .disabled(saving || !reviewed || !unreadable.isEmpty || !requirements.contains(where: \.mandatory))
             }
+            .disabled(reviewTask != nil)
             .navigationTitle("文書からタスクを準備")
-            .toolbar { Button("閉じる") { dismiss() }.disabled(saving) }
-            .interactiveDismissDisabled(saving)
+            .toolbar {
+                if reviewTask != nil {
+                    Button("照合を停止") { reviewTask?.cancel() }
+                } else {
+                    Button("閉じる") { dismiss() }.disabled(saving)
+                }
+            }
+            .interactiveDismissDisabled(saving || reviewTask != nil)
+        }
+    }
+
+    private func reviewDocument() {
+        guard reviewTask == nil else { return }
+        reviewed = false
+        error = nil
+        reviewTask = Task { @MainActor in
+            defer { reviewTask = nil }
+            do {
+                let candidates = try await AgentDocumentReview.drafts(pages: attachment.pages)
+                try Task.checkCancellation()
+                requirements = candidates
+            } catch is CancellationError {
+                error = "文書の照合を中断しました。"
+            } catch {
+                self.error = "抽出結果を原文と照合できませんでした。候補は反映していません。 " + error.localizedDescription
+            }
         }
     }
 

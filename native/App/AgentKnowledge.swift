@@ -146,7 +146,7 @@ struct AgentRoleKnowledgeContext: Codable, Sendable {
             .map { Reference(id: $0.id, revision: $0.revision, text: $0.text) }
     }
 
-    private static func containsCredentialMarker(_ text: String) -> Bool {
+    static func containsCredentialMarker(_ text: String) -> Bool {
         let lower = text.lowercased()
         return ["github_pat_", "ghp_", "gho_", "ghs_", "authorization:", "bearer ", "private key-----"]
             .contains { lower.contains($0) }

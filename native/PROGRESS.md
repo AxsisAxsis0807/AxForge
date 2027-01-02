@@ -628,3 +628,10 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 | D-PERMISSION — Retrieved documents cannot grant permissions. (`AGENT_EXECUTION_SPEC.md`) | 文書からのタスクは `AgentTaskStore.create` で未承認として保存し、初回範囲承認へ渡す。[Core 53222815802](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53222815802) | 関連経路の基本検証済み。最終統合と実環境のGitHub操作は別途確認待ち。 |
 
 全仕様の要求単位照合は未完了。次は `AgentDocumentTaskView` の候補レビューに意味別抽出とGuardian照合を接続する。起動直後の自動再開を避け、既存タスクの外部操作台帳と会話のローカル再生を分離して維持する。
+
+### Phase H ローカル文書抽出とGuardian照合
+
+- 基準 `a3db805e2c24fa20aa1e062c318b36756261222d`。文書の原文範囲を4件ずつ同じ固定モデルで処理し、要件説明と検証案のJSONを得る。別のGuardian推論で原文との整合を各IDについて確認する。ID集合・件数が一致し、全判定が承認された場合にのみ候補を反映する。原文、行範囲、必須区分、権限に関わる項目は既存データから再構成する。
+- 構造不正、上限、未承認、キャンセルで候補を反映しない。原文を保持する手動経路と、未承認タスク保存前の利用者確認は維持する。意味上の取りこぼしをどの程度防げるかは固定実モデルでの検証待ち。
+- 将来の性能評価では、外部収集の市場・技術資料を使い、既存製品の不満点を改善しながら長所を維持できるかを確認する。今回の実装範囲は既存仕様に限る。
+- 次はプロジェクトIDと承認済み対象・RAGの接続、Phase Iの全仕様要求単位の照合。不足が残っているため仮完成未達、配布No-Go。
