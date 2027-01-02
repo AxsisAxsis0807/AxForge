@@ -56,6 +56,7 @@ extension AgentCoordinator {
                                                     contextLimit: policy.contextLimit,
                                                     maximumNewTokens: policy.maximumNewTokens,
                                                     maximumOutputBytes: policy.maximumOutputBytes)
+                await saveRepairObservations(taskID: taskID)
             case .planRepair:
                 component = .inference
                 try await prepareAutonomousInference()
@@ -157,6 +158,7 @@ extension AgentCoordinator {
                                                                observationID: observation.id, revision: revision,
                                                                target: target, failures: failures, diagnostics: diagnostics,
                                                                logFault: logFault)
+                        await saveRepairObservations(taskID: taskID)
                         return .advanced
                     }
                     component = .tester

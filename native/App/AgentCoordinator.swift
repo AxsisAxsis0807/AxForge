@@ -170,6 +170,24 @@ actor AgentCoordinator {
         return (instruction, state.requirements)
     }
 
+    func roleTimeout(taskID: UUID) async throws -> Int? {
+        try await store.load(taskID).executionSettings?.roleTimeoutSeconds
+    }
+
+    func saveRepairObservations(taskID: UUID, knowledge: AgentKnowledgeStore = .application) async {
+        do {
+            let task = try await store.load(taskID)
+            try await knowledge.archiveRepairObservations(task)
+        } catch {
+            try? await store.update(taskID) {
+                $0.recordFault(component: .knowledge, kind: .unavailable)
+                if let fault = $0.faults?.last {
+                    $0.finishFaultRecovery(fault.id, outcome: "Repair checkpoint retained without optional history")
+                }
+            }
+        }
+    }
+
     func acceptPlannerProposal(taskID: UUID, attemptID: UUID, writer: AgentGitWriter) async throws {
         let revision = try await writer.currentHEAD()
         try Task.checkCancellation()

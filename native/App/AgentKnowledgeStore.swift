@@ -2,6 +2,8 @@ import Foundation
 
 actor AgentKnowledgeStore {
     static let externalProposalsNamespace = "ExternalProposals"
+    static let failedRepairsNamespace = "FailedRepairs"
+    static let hypothesesNamespace = "DiagnosticHypotheses"
     static let maximumExternalProposalBytes = 16_384
     static let application = AgentKnowledgeStore(file: URL.applicationSupportDirectory
         .appendingPathComponent("AxForge", isDirectory: true)
@@ -20,7 +22,9 @@ actor AgentKnowledgeStore {
     // Called only by trusted host after independent verification, never directly by model output.
     func remember(_ entry: AgentKnowledgeEntry, verifiedTask: AgentTaskState,
                   evidenceRequirement: String) throws {
-        guard entry.verified, entry.namespace != Self.externalProposalsNamespace, verifiedTask.phase == .completed,
+        guard entry.verified,
+              ![Self.externalProposalsNamespace, Self.failedRepairsNamespace, Self.hypothesesNamespace].contains(entry.namespace),
+              verifiedTask.phase == .completed,
               verifiedTask.evidenceRevision == entry.revision,
               verifiedTask.evidence[evidenceRequirement] == entry.source,
               !entry.source.isEmpty else { throw AgentKnowledgeError.invalidEntry }
@@ -48,6 +52,51 @@ actor AgentKnowledgeStore {
         try JSONEncoder().encode(AgentKnowledgeArchive(version: 1, entries: load()))
     }
 
+    func archiveRepairObservations(_ task: AgentTaskState, at date: Date = Date()) throws {
+        guard let context = task.repairContext, let target = task.autonomy?.target,
+              !context.failures.isEmpty,
+              let operation = task.gitOperations?.first(where: {
+                  $0.id == context.operationID && $0.commit == context.revision &&
+                  $0.repository == target.repository && $0.branch == target.branch
+              }),
+              task.actionsObservations?.contains(where: {
+                  $0.gitOperationID == operation.id && $0.run?.id == context.runID &&
+                  $0.run?.run_attempt == context.runAttempt && $0.revision == context.revision &&
+                  $0.run?.conclusion == "failure"
+              }) == true else { throw AgentKnowledgeError.invalidEntry }
+        let reference = "actions/run/\(context.runID)/attempt/\(context.runAttempt)"
+        let key = task.id.uuidString + "/" + operation.id.uuidString + "/" + reference
+        let requirements = Set(context.failures.map(\.requirement)).sorted()
+        let files = operation.changes.map(\.path)
+        let evidence = context.evidenceReferences.sorted()
+        guard !(requirements + files).contains(where: AgentRoleKnowledgeContext.containsCredentialMarker) else { return }
+        let failedText = "必須チェックが失敗した修正。\n" + evidence.joined(separator: "\n")
+        let metadata = AgentKnowledgeMetadata(project: target.repository, projectID: task.instruction?.source?.project?.id,
+            title: "検証に失敗した修正", requirementIDs: requirements, files: files, evidence: evidence,
+            created: date, updated: date)
+        var additions = [AgentKnowledgeEntry(id: "failed/" + key, namespace: Self.failedRepairsNamespace,
+            revision: context.revision, source: reference, text: failedText, verified: false, metadata: metadata)]
+        if let diagnosis = task.repairDiagnosis(for: context) {
+            let text = ([diagnosis.summary] + diagnosis.findings + diagnosis.unresolved).joined(separator: "\n")
+            if text.utf8.count <= Self.maximumExternalProposalBytes,
+               !AgentRoleKnowledgeContext.containsCredentialMarker(text) {
+                var hypothesisMetadata = metadata
+                hypothesisMetadata.title = "未検証の原因仮説"
+                hypothesisMetadata.relatedIDs = additions.map(\.id)
+                let digest = AgentGitOperation.digest(Data(text.utf8))
+                additions.append(.init(id: "hypothesis/" + key + "/" + digest, namespace: Self.hypothesesNamespace,
+                    revision: context.revision, source: reference, text: text, verified: false, metadata: hypothesisMetadata))
+            }
+        }
+        var entries = try load()
+        let existing = Set(entries.map(\.id))
+        additions.removeAll { existing.contains($0.id) }
+        if !additions.isEmpty {
+            entries.append(contentsOf: additions)
+            try save(entries)
+        }
+    }
+
     func recordVerifiedCompletion(_ task: AgentTaskState, at date: Date = Date()) throws {
         guard task.phase == .completed, let target = task.autonomy?.target,
               let revision = task.evidenceRevision, task.hasFinalActionsEvidence(for: revision),
@@ -70,10 +119,21 @@ actor AgentKnowledgeStore {
                 }
                 continue
             }
+            let unit = task.workPlan?.units.first(where: { $0.requirements.contains(requirement.id) })
+            let verifiedWork = unit.flatMap { task.verifiedWork?[$0.id] }
+            let applied = unit.flatMap { unit in
+                task.gitOperations?.last {
+                    $0.workID == unit.id && $0.commit != nil && $0.commit == verifiedWork?.revision &&
+                    $0.repository == target.repository && $0.branch == target.branch
+                }
+            }
+            let files = (applied?.changes.map(\.path) ?? requirement.paths)
+                .filter { !AgentRoleKnowledgeContext.containsCredentialMarker($0) }
+            let evidence = Set([reference, verifiedWork?.evidence[requirement.id]].compactMap { $0 }).sorted()
             let metadata = AgentKnowledgeMetadata(project: target.repository, projectID: instruction.source?.project?.id,
                 title: requirement.id,
-                requirementIDs: [requirement.id], files: requirement.paths,
-                evidence: [reference], created: date, updated: date)
+                requirementIDs: [requirement.id], files: files,
+                evidence: evidence, verifiedCommit: applied?.commit, created: date, updated: date)
             entries.append(AgentKnowledgeEntry(id: id, namespace: "Project", revision: revision,
                                                source: reference, text: text, verified: true, metadata: metadata))
         }

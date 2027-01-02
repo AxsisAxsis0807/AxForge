@@ -14,6 +14,7 @@ struct AgentExecutionSettingsView: View {
     @State private var dispatchPath = ""
     @State private var context = "4096"
     @State private var generation = "1024"
+    @State private var roleTimeout = ""
     @State private var saving = false
     @State private var failed = false
 
@@ -24,7 +25,8 @@ struct AgentExecutionSettingsView: View {
         return AgentExecutionSettings(workflow: workflowID, job: "", step: "",
                                contextLimit: Int(context) ?? 0, maximumNewTokens: Int(generation) ?? 0,
                                retryStartupFailures: retryStartupFailures, checksByRequirement: checks, dispatchPolicy: policy,
-                               reproductionWorkflow: reproductionWorkflow.isEmpty ? nil : (Int(reproductionWorkflow) ?? 0))
+                               reproductionWorkflow: reproductionWorkflow.isEmpty ? nil : (Int(reproductionWorkflow) ?? 0),
+                               roleTimeoutSeconds: roleTimeout.isEmpty ? nil : (Int(roleTimeout) ?? 0))
     }
 
     var body: some View {
@@ -65,9 +67,10 @@ struct AgentExecutionSettingsView: View {
                         TextField("ステップ名", text: binding(id, field: \.step))
                     }
                 }
-                Section("固定モデルのトークン上限") {
+                Section("固定モデルの実行上限") {
                     TextField("コンテキスト", text: $context).keyboardType(.numberPad)
                     TextField("生成", text: $generation).keyboardType(.numberPad)
+                    TextField("ロール生成の制限時間（秒、任意）", text: $roleTimeout).keyboardType(.numberPad)
                 }
                 Section {
                     Button("接続と実行設定を保存") { save() }
@@ -88,6 +91,7 @@ struct AgentExecutionSettingsView: View {
                 dispatchPath = saved.dispatchPolicy?.path ?? ""
                 context = String(saved.contextLimit)
                 generation = String(saved.maximumNewTokens)
+                roleTimeout = saved.roleTimeoutSeconds.map { String($0) } ?? ""
             }
         }
     }

@@ -59,6 +59,9 @@ struct AgentKnowledgeLibraryView: View {
                             if let requirementIDs = metadata.requirementIDs, !requirementIDs.isEmpty {
                                 LabeledContent("要件ID", value: requirementIDs.joined(separator: ", "))
                             }
+                            if let commit = metadata.verifiedCommit {
+                                LabeledContent("修正コミット", value: commit).textSelection(.enabled)
+                            }
                             ForEach(Array(metadata.evidence.enumerated()), id: \.offset) { _, reference in
                                 Text(reference).font(.caption).textSelection(.enabled)
                             }

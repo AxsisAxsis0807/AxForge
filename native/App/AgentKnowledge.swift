@@ -10,6 +10,7 @@ struct AgentKnowledgeMetadata: Codable {
     var files: [String] = []
     var roles: [AgentRole] = []
     var evidence: [String] = []
+    var verifiedCommit: String?
     var created: Date?
     var updated: Date?
     var version: Int = 1
@@ -128,6 +129,8 @@ struct AgentRoleKnowledgeContext: Codable, Sendable {
         let id: String
         let revision: String
         let text: String
+        var verifiedCommit: String? = nil
+        var evidence: [String]? = nil
     }
 
     let mandatory: [AgentInstruction.Requirement]
@@ -154,7 +157,16 @@ struct AgentRoleKnowledgeContext: Codable, Sendable {
         return try index.search(query: query, namespaces: namespaces, maximumBytes: 4_096,
                                 maximumResults: 4, project: project, role: role, projectID: projectID)
             .filter { !containsCredentialMarker($0.text) && !containsCredentialMarker($0.id) }
-            .map { Reference(id: $0.id, revision: $0.revision, text: $0.text) }
+            .map { entry in
+                let commit = entry.metadata?.verifiedCommit.flatMap { value in
+                    value.range(of: "^[0-9a-f]{40}$", options: .regularExpression) == nil ? nil : value
+                }
+                let evidence = (entry.metadata?.evidence ?? []).filter {
+                    $0.range(of: "^actions/run/[0-9]+/attempt/[0-9]+/job/[0-9]+/step/[0-9]+$", options: .regularExpression) != nil
+                }
+                return Reference(id: entry.id, revision: entry.revision, text: entry.text,
+                                 verifiedCommit: commit, evidence: evidence.isEmpty ? nil : evidence)
+            }
     }
 
     static func containsCredentialMarker(_ text: String) -> Bool {

@@ -30,7 +30,24 @@ enum AgentNativeRoleRunner {
         var knowledge: AgentRoleKnowledgeContext
     }
 
-    static func run(_ request: AgentNativeRoleRequest, knowledge: AgentRoleKnowledgeContext) async throws -> AgentBoundRoleResponse {
+    static func run(_ request: AgentNativeRoleRequest, knowledge: AgentRoleKnowledgeContext,
+                    timeoutSeconds: Int?) async throws -> AgentBoundRoleResponse {
+        guard let timeoutSeconds else { return try await generate(request, knowledge: knowledge) }
+        guard timeoutSeconds > 0 else { throw AgentStateError.invalidBudget }
+        return try await withThrowingTaskGroup(of: AgentBoundRoleResponse.self) { group in
+            group.addTask { try await generate(request, knowledge: knowledge) }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeoutSeconds))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let response = try await group.next() else { throw CancellationError() }
+            return response
+        }
+    }
+
+    private static func generate(_ request: AgentNativeRoleRequest,
+                                 knowledge: AgentRoleKnowledgeContext) async throws -> AgentBoundRoleResponse {
         guard request.maximumOutputBytes > 0, !request.requirements.isEmpty,
               request.revision.utf8.count == 40,
               request.revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
@@ -212,10 +229,11 @@ extension AgentCoordinator {
                            patchID: UUID? = nil) async throws -> AgentBoundRoleResponse {
         let knowledge = try await nativeRoleKnowledge(taskID: request.taskID, role: request.role,
                                                       requirementIDs: request.requirements)
+        let timeout = try await roleTimeout(taskID: request.taskID)
         return try await executeRole(taskID: request.taskID, workID: request.workID, role: request.role,
                                      revision: request.revision, phase: request.phase,
                                      requirements: request.requirements, followSchedule: followSchedule, patchID: patchID) {
-            try await AgentNativeRoleRunner.run(request, knowledge: knowledge)
+            try await AgentNativeRoleRunner.run(request, knowledge: knowledge, timeoutSeconds: timeout)
         }
     }
 }

@@ -210,9 +210,11 @@ struct AgentExecutionSettings: Codable, Sendable {
     var checksByRequirement: [String: AgentCheckBinding]? = nil
     var dispatchPolicy: AgentActionsDispatchPolicy? = nil
     var reproductionWorkflow: Int? = nil
+    var roleTimeoutSeconds: Int? = nil
 
     var isValid: Bool {
         workflow > 0 && (1...262_144).contains(contextLimit) && (1...contextLimit).contains(maximumNewTokens) &&
+        (roleTimeoutSeconds.map { $0 > 0 } ?? true) &&
         (dispatchPolicy.map { $0.isValid && $0.workflow == workflow } ?? true) &&
         (reproductionWorkflow.map { $0 > 0 && $0 != workflow } ?? true)
     }
