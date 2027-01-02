@@ -303,6 +303,8 @@ struct NativeConversationLibraryView: View {
             defer { generation = nil }
             var finished = false
             var failure: String?
+            var saved = ""
+            var checkpointTime = ProcessInfo.processInfo.systemUptime
             do {
                 let inference = NativeInference.shared
                 if case .ready = await inference.status {} else { try await inference.load() }
@@ -310,7 +312,17 @@ struct NativeConversationLibraryView: View {
                 let stream = await inference.generate(request, persistsCheckpoint: false)
                 for try await event in stream {
                     switch event {
-                    case .textDelta(let text): transient += text
+                    case .textDelta(let text):
+                        transient += text
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if now - checkpointTime >= 1 {
+                            let draft = saved + transient
+                            guard saveResponse(draft, conversationID: selected.id, entryID: assistant.id, finished: false)
+                            else { throw InferenceFailure(detail: error) }
+                            saved = draft
+                            transient = ""
+                            checkpointTime = now
+                        }
                     case .finished(.limit), .finished(.eos): finished = true
                     case .finished(.failed(let detail)): failure = detail
                     default: break
@@ -318,13 +330,21 @@ struct NativeConversationLibraryView: View {
                 }
             } catch is CancellationError {
             } catch { failure = error.localizedDescription }
-            if update({
-                guard let index = $0.conversations.firstIndex(where: { $0.id == selected.id }),
-                      let entry = $0.conversations[index].entries.firstIndex(where: { $0.id == assistant.id }) else { return }
-                $0.conversations[index].entries[entry].text = transient
-                $0.conversations[index].entries[entry].incomplete = !finished
-            }) { transient = "" }
+            if saveResponse(saved + transient, conversationID: selected.id, entryID: assistant.id, finished: finished) {
+                transient = ""
+            }
             if let failure { error = failure }
+        }
+    }
+
+    private func saveResponse(_ text: String, conversationID: UUID, entryID: UUID, finished: Bool) -> Bool {
+        update {
+            guard let index = $0.conversations.firstIndex(where: { $0.id == conversationID }),
+                  let entry = $0.conversations[index].entries.firstIndex(where: { $0.id == entryID }) else {
+                throw NativeConversationLibrary.Failure.invalidLibrary
+            }
+            $0.conversations[index].entries[entry].text = text
+            $0.conversations[index].entries[entry].incomplete = !finished
         }
     }
 }
