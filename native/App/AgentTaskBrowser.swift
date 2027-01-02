@@ -197,7 +197,12 @@ private struct AgentTaskReportView: View {
                     Button("検証済みJSONを取り込む") { importingIsolatedEvidence = true }
                         .disabled(acting || runningAutonomy)
                     ForEach(report.isolatedEvidence ?? [], id: \.recordKey) { item in
-                        LabeledContent(item.scenario, value: "Run \(item.run_id) / \(item.run_attempt)")
+                        DisclosureGroup("Run \(item.run_id) / \(item.run_attempt)") {
+                            LabeledContent(item.scenario, value: item.result)
+                            ForEach(item.additionalCases ?? [], id: \.scenario) { outcome in
+                                LabeledContent(outcome.scenario, value: outcome.result)
+                            }
+                        }
                     }
                 }
             }

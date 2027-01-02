@@ -49,7 +49,9 @@ import Foundation
         rejects { try task.beginAttempt(.alternativeRepair, repair: repeated) }
         require(task.attempts[.alternativeRepair] == nil)
         try task.pause()
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fixtureRoot = ProcessInfo.processInfo.environment["AXFORGE_FIXTURE_ROOT"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
+        let directory = fixtureRoot.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = AgentTaskStore(directory: directory)
         try await store.create(task)
@@ -933,12 +935,16 @@ private func checkIndependentRepair(checkpoint: AgentTaskState, scope: AgentGitS
         try await coordinator.saveIndependentCandidate(taskID: id, writer: writer,
             actions: replayReader(attempt: context.runAttempt + 1, message: "fixture error"))
         fatalError("Accepted a different workflow attempt")
-    } catch AgentActionsError.mismatchedRun {}
+    } catch AgentActionsError.mismatchedRun {
+        print("AXFORGE_REPRODUCTION wrong-actions-attempt rejected-evidence")
+    }
     do {
         try await coordinator.saveIndependentCandidate(taskID: id, writer: writer,
             actions: replayReader(attempt: context.runAttempt, message: "unrelated error"))
         fatalError("Accepted a different compiler diagnostic")
-    } catch AgentActionsError.denied {}
+    } catch AgentActionsError.denied {
+        print("AXFORGE_REPRODUCTION changed-compiler-diagnostic rejected-evidence")
+    }
     let racingRemote = AgentIndependentRemote(revision: revision, newRevision: newRevision, path: path,
                                               advancesOnRead: true)
     let racingWriter = AgentGitWriter(scope: scope, remote: racingRemote)
@@ -1233,7 +1239,11 @@ private func checkIsolatedEvidenceImport() async throws {
     let sha = String(repeating: "a", count: 40)
     let item = AgentIsolatedEvidence(schema: 1, kind: "isolated-product-core-execution",
         repository: "owner/repository", revision: sha, run_id: 12, run_attempt: 1,
-        result: "preserved-investigation", remote: "in-memory-fixture", scenario: "stale-head-during-source-read")
+        result: "preserved-investigation", remote: "in-memory-fixture", scenario: "stale-head-during-source-read",
+        additionalCases: [
+            .init(scenario: "wrong-actions-attempt", result: "rejected-evidence"),
+            .init(scenario: "changed-compiler-diagnostic", result: "rejected-evidence")
+        ])
     let bytes = try JSONEncoder().encode(item)
     let run = AgentActionsReader.Run(id: 12, workflow_id: 80, head_sha: sha, head_branch: "native/phase1",
         event: "push", status: "completed", conclusion: "success", run_attempt: 1,
@@ -1249,6 +1259,9 @@ private func checkIsolatedEvidenceImport() async throws {
     }
     let verified = try await reader.verifyIsolatedEvidence(bytes, workflow: 80)
     precondition(verified == item)
+    var unsupported = item
+    unsupported.additionalCases = [.init(scenario: "unknown", result: "rejected-evidence")]
+    precondition(!unsupported.valid)
     var changed = bytes
     changed.append(0x20)
     do {

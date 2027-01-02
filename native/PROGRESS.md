@@ -712,3 +712,9 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - Phase Iの差分確認。Eの独立調査はログ再生、固定ケースの隔離CI、参考証跡取り込みをコードへ接続。P0/P1の個別障害の隔離実行契約と事実確認、自己開発実証、Phase I全件照合は残る。次は最新Coreの隔離実行と成果物を照合し、その共通基盤に承認済み再現ケースを接続する。通常0/5・最終0/10、正式完成未達、配布No-Go。
 - Core 53229702159 はコンパイル時に、失敗側のRunと修正後Runに同じローカル変数名を使用していたため失敗。失敗側を `failureObservation` に変更した。隔離実行と証跡の検査は修正版で再確認する。
 - テストの変数名修正を含む実装 `9d97598b20c7f65923a9c7579de68e651c9ca9ca` の [Core 53229840563](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229840563) は `in_progress`、[IPA 53229840585](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229840585) は `pending`。この実装SHAの成果物を確認してから端末の取り込み検査へ進む。
+
+### P0 共通の隔離ケースと再現実行の修正
+
+- 基準 `ba2c795b598aa53c53766dea5a8bbbc9e0d9294d`。[Core 53229840563](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229840563) は製品コアのコンパイル後、macOSがFoundationの一時領域をサンドボックス外に解決し失敗した。テストフィクスチャへ許可済みのディレクトリを明示で渡す。ネットワーク拒否と一時領域外書き込み拒否は維持する。
+- HEAD読取競合のほか、Actions attemptの取り違えとコンパイラ診断の食い違いを同じ隔離ランナー、模擬リモート、JSON証跡で扱う。すべてのケースがテストを通り、期待された結果が一度ずつ出た場合にのみ成果物を発行する。端末は同一のバイト照合で追加ケースも取り込み、参考証跡として表示する。未知のケースは拒否する。
+- ワークフローYAML・Bash・成果物生成Pythonの構文をローカル確認。macOS隔離実行、変更を含むIPAと実機は後続Runで確認する。任意の個別障害向けの安全な実行入力、個別障害での根本原因の再現、Phase I全件照合は実装残。自己開発移行未達、仮完成未達、正式完成未達、配布No-Go。

@@ -39,17 +39,34 @@ jobs:
           cd "$scratch/source"
           export TMPDIR="$scratch/tmp"
           swiftc native/App/AgentTaskState.swift native/App/AgentTaskStore.swift native/App/AgentPermission.swift native/App/AgentCoordinator.swift native/App/AgentRolePrompt.swift native/App/AgentInstruction.swift native/App/AgentWorkPlan.swift native/App/AgentFault.swift native/App/AgentKnowledge.swift native/App/AgentKnowledgeStore.swift native/App/AgentGitScope.swift native/App/AgentGitOperation.swift native/App/AgentGitWriter.swift native/App/AgentActionsReader.swift native/App/AgentGitReader.swift native/App/AgentGitCredentials.swift native/tools/AgentCoreCheck.swift -o "$scratch/agent-core-check"
-          /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin \
+          /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp/" AXFORGE_FIXTURE_ROOT="$scratch/tmp" PATH=/usr/bin:/bin \
             /usr/bin/sandbox-exec -D "SCRATCH=$scratch" -f "$scratch/runtime.sb" "$scratch/agent-core-check" |
             tee "$scratch/result.log"
-          grep -Fxq 'AXFORGE_REPRODUCTION stale-head-during-source-read preserved-investigation' "$scratch/result.log"
           mkdir -p "$RUNNER_TEMP/axforge-evidence"
-          python3 - "$RUNNER_TEMP/axforge-evidence/isolated-core.json" <<'PYTHON'
+          python3 - "$RUNNER_TEMP/axforge-evidence/isolated-core.json" "$scratch/result.log" <<'PYTHON'
           import json
           import os
           import sys
           from pathlib import Path
 
+          expected = {
+              ("stale-head-during-source-read", "preserved-investigation"),
+              ("wrong-actions-attempt", "rejected-evidence"),
+              ("changed-compiler-diagnostic", "rejected-evidence"),
+          }
+          prefix = "AXFORGE_REPRODUCTION "
+          cases = [
+              tuple(line[len(prefix):].split())
+              for line in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
+              if line.startswith(prefix)
+          ]
+          if len(cases) != len(expected) or set(cases) != expected:
+              raise SystemExit("Missing, duplicate or unexpected isolated reproduction results")
+          additional = [
+              {"case": case, "result": result}
+              for case, result in sorted(expected)
+              if case != "stale-head-during-source-read"
+          ]
           evidence = {
               "schema": 1,
               "kind": "isolated-product-core-execution",
@@ -60,6 +77,7 @@ jobs:
               "case": "stale-head-during-source-read",
               "result": "preserved-investigation",
               "remote": "in-memory-fixture",
+              "additional_cases": additional,
           }
           Path(sys.argv[1]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
           PYTHON

@@ -5,6 +5,16 @@ enum AgentActionsError: Error {
 }
 
 struct AgentIsolatedEvidence: Codable, Equatable, Sendable {
+    struct CaseResult: Codable, Equatable, Sendable {
+        let scenario: String
+        let result: String
+
+        enum CodingKeys: String, CodingKey {
+            case scenario = "case"
+            case result
+        }
+    }
+
     let schema: Int
     let kind: String
     let repository: String
@@ -14,15 +24,21 @@ struct AgentIsolatedEvidence: Codable, Equatable, Sendable {
     let result: String
     let remote: String
     let scenario: String
+    var additionalCases: [CaseResult]? = nil
 
     enum CodingKeys: String, CodingKey {
         case schema, kind, repository, revision, run_id, run_attempt, result, remote
         case scenario = "case"
+        case additionalCases = "additional_cases"
     }
 
     var recordKey: String { "\(run_id)/\(run_attempt)/" + scenario }
 
     var valid: Bool {
+        let others = additionalCases ?? []
+        let allowed: Set<String> = ["wrong-actions-attempt", "changed-compiler-diagnostic"]
+        return others.count == Set(others.map(\.scenario)).count &&
+        others.allSatisfy { allowed.contains($0.scenario) && $0.result == "rejected-evidence" } &&
         schema == 1 && kind == "isolated-product-core-execution" &&
         scenario == "stale-head-during-source-read" && result == "preserved-investigation" &&
         remote == "in-memory-fixture" && run_id > 0 && run_attempt > 0
