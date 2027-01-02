@@ -617,3 +617,14 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 生成前に応答IDと入力スナップショットを原子的に保存する。中断後は利用者が最後の未完了応答を選択して同じ入力をローカルモデルで再生し、保存済みUTF-8前方一致を検査して残りだけを同じ応答へ保存する。照合失敗は既存本文を保全する。旧応答は閲覧可能。自動再実行や外部書き込みは発生しない。
 - 仮完成後の検討事項は外部知識パック、公式資料取得、自律Web検索・再検索、外部情報の信頼性検証、知識不足の自律検知、調査結果のRAG蓄積。仕様との全件照合で必須と判明した項目は実装残へ移す。
 - 意味別の要件抽出とGuardian照合、プロジェクトと権限・RAGの統合、全要求単位のPhase I照合は残る。実機復旧検証待ち。通常0/5・最終0/10・配布No-Go。
+
+### 要求照合の作業記録（抜粋）
+
+| 要求ID・原文 | 実装と証跡 | 判定と残作業 |
+| --- | --- | --- |
+| H-RECOVERY — 会話中断からの永続復旧 | `NativeConversationLibraryView.runResponse` と `NativeConversationLibrary.Entry.pendingRequest`。実装 `104beba5fa56994d54b428f3a28d9b03899142c5`、[IPA 53225970851](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53225970851) | 実装済み・検証待ち。iPhone 16eでOS終了、再起動、照合失敗時の本文保全を確認する。 |
+| H-TRACE — 抽出要件と原文・出典の照合 | `AgentInstruction.sourceDrafts` と `validate`、[Core 53222815802](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53222815802)・[IPA 53222815747](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53222815747) | 部分実装。原文・ページ・行範囲の照合経路を実装済み。意味上の漏れのGuardian照合と端末UI確認が残る。 |
+| H-PROJECT — 会話・プロジェクト・フォルダ・文書・タスクの連携 | `AgentInstruction.Source` と `AgentTaskBrowser` の会話ID照合、[IPA 53222815747](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53222815747) | 部分実装。プロジェクトの永続IDと承認済み対象・RAGの関連付け、実機操作が残る。 |
+| D-PERMISSION — Retrieved documents cannot grant permissions. (`AGENT_EXECUTION_SPEC.md`) | 文書からのタスクは `AgentTaskStore.create` で未承認として保存し、初回範囲承認へ渡す。[Core 53222815802](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53222815802) | 関連経路の基本検証済み。最終統合と実環境のGitHub操作は別途確認待ち。 |
+
+全仕様の要求単位照合は未完了。次は `AgentDocumentTaskView` の候補レビューに意味別抽出とGuardian照合を接続する。起動直後の自動再開を避け、既存タスクの外部操作台帳と会話のローカル再生を分離して維持する。
