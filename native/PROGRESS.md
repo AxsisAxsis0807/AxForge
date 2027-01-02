@@ -764,3 +764,5 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 次の再開地点は最新Coreの実行結果。続いて `.github/workflows/native-isolated-reproduction.yml` の承認済み検証先での動作確認、個別実行時障害の型付き実行契約、Phase I未照合要求の補完。今回の件数は10件中3件の実装不足を解消、検証まで解消0件、移行判定としての残件10件。
 - Core 53231400678 はSwiftコンパイルと隔離環境での起動まで進んだが、テスト中に `AgentStateError.missingEvidence` で停止した。出力から停止箇所を特定できなかったため、再現・承認・最終チェックの各境界にテスト診断を追加した。証跡条件を緩和せず先に失敗箇所を特定する。
 - 隔離Coreでの `missingEvidence` を追跡し、候補保存時の診断SHA-256をActions参照IDの配列へ入れていたことが失敗条件と一致することを確認した。診断ハッシュを専用の任意フィールドへ保存し、参照IDの既存照合は維持する。修正後のCoreで確認する。
+- 診断SHAの参照分離を含む実装 `a2f0c6441fe6575c0a1d5916b0a9c7c5f754e45a`。確認できた後続CIは [Native IPA 53231867306](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231867306) `pending`、[Native agent core checks 53231867307](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53231867307) `in_progress`。自己開発移行台帳は10件のうち実装不足解消3件、検証まで解消0件、残件10件。追加の保存障害修正はSD-07の一部であり件数に重複加算しない。
+- 再開地点はこのSHAのCoreとIPAの確定、補助ワークフローの管理者登録済み検証先での実行、実行時障害を受ける隔離ケース契約、Phase I残項目。最新の隔離実行は未合格のため、実機だけが残る段階ではない。
