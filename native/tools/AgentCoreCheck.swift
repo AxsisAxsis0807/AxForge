@@ -55,6 +55,22 @@ import Foundation
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = AgentTaskStore(directory: directory)
         try await store.create(task)
+        let checkpointURL = directory.appendingPathComponent(task.id.uuidString).appendingPathExtension("json")
+        let originalCheckpoint = try Data(contentsOf: checkpointURL)
+        for stage in AgentCheckpointFile.Stage.allCases {
+            do {
+                try AgentCheckpointFile.replace(Data("replacement".utf8), at: checkpointURL) { current in
+                    if current == stage { throw POSIXError(.ENOSPC) }
+                }
+                fatalError("Checkpoint write unexpectedly succeeded at \(stage)")
+            } catch let error as POSIXError {
+                require(error.code == .ENOSPC)
+            }
+            let preserved = try Data(contentsOf: checkpointURL)
+            let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            require(preserved == originalCheckpoint)
+            require(!names.contains(where: { $0.hasPrefix(".axforge-") }))
+        }
         task = try await store.load(task.id)
         require(task.phase == .paused)
         require(task.attempts[.repair] == 1)
@@ -411,11 +427,18 @@ import Foundation
         let reportDirectory = directory.appendingPathComponent("task-list")
         let reportStore = AgentTaskStore(directory: reportDirectory)
         try await reportStore.create(documented)
-        let corrupt = reportDirectory.appendingPathComponent(UUID().uuidString + ".json")
-        try Data("{".utf8).write(to: corrupt)
+        let corruptID = UUID()
+        let corrupt = reportDirectory.appendingPathComponent(corruptID.uuidString + ".json")
+        let corruptBytes = Data("{".utf8)
+        try corruptBytes.write(to: corrupt)
+        do {
+            try await reportStore.update(corruptID) { _ in fatalError("Mutated unreadable checkpoint") }
+            fatalError("Updated unreadable checkpoint")
+        } catch is DecodingError {}
         let listing = try await reportStore.reports()
         require(listing.reports.map(\.taskID) == [documented.id] && listing.unreadable == 1)
-        require(FileManager.default.fileExists(atPath: corrupt.path))
+        let preservedCorruption = try Data(contentsOf: corrupt)
+        require(preservedCorruption == corruptBytes)
         let retryRemote = AgentRetryFixture(revision: staleRevision)
         let retryReader = AgentActionsReader(branch: "native/phase1", allowedWorkflows: [9], retryWorkflows: [9],
                                              rerun: { id in try await retryRemote.rerun(id: id) }) { path, _ in

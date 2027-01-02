@@ -2,21 +2,34 @@ import Foundation
 import Darwin
 
 enum AgentCheckpointFile {
-    static func replace(_ data: Data, at destination: URL) throws {
+    enum Stage: CaseIterable {
+        case create, write, synchronize, rename
+    }
+
+    static func replace(_ data: Data, at destination: URL,
+                        before: (Stage) throws -> Void = { _ in }) throws {
         // Foundation's atomic write can use an OS replacement directory outside the
         // allowed scratch directory. A same-directory rename provides atomic visibility.
         let temporary = destination.deletingLastPathComponent()
             .appendingPathComponent(".axforge-" + UUID().uuidString)
-        try data.write(to: temporary, options: .withoutOverwriting)
+        try before(.create)
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         defer { try? FileManager.default.removeItem(at: temporary) }
-        let handle = try FileHandle(forWritingTo: temporary)
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         do {
+            try before(.write)
+            try handle.write(contentsOf: data)
+            try before(.synchronize)
             try handle.synchronize()
             try handle.close()
         } catch {
             try? handle.close()
             throw error
         }
+        try before(.rename)
         let result = temporary.withUnsafeFileSystemRepresentation { source in
             destination.withUnsafeFileSystemRepresentation { target in
                 guard let source, let target else { return EINVAL }
