@@ -214,8 +214,19 @@ private struct AgentTaskReportView: View {
             if let observations = report.actionsObservations, !observations.isEmpty {
                 Section("Actions") {
                     ForEach(observations, id: \.id) { item in
-                        LabeledContent("ワークフロー \(item.workflow)",
-                                       value: item.run?.conclusion ?? item.run?.status ?? "Run未特定")
+                        DisclosureGroup("ワークフロー \(item.workflow) · \(item.run?.conclusion ?? item.run?.status ?? "Run未特定")") {
+                            Text(item.revision).font(.caption.monospaced()).textSelection(.enabled)
+                            if let run = item.run {
+                                LabeledContent("Run \(run.id)", value: "試行 \(run.run_attempt)")
+                            }
+                            ForEach(item.jobs ?? [], id: \.id) { job in
+                                DisclosureGroup(job.name + " · " + (job.conclusion ?? job.status)) {
+                                    ForEach(job.steps ?? [], id: \.number) { step in
+                                        LabeledContent(step.name, value: step.conclusion ?? step.status)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
