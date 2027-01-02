@@ -118,10 +118,15 @@ actor AgentKnowledgeStore {
     }
 
     func disable(id: String, at date: Date = Date()) throws {
+        try setActive(false, id: id, at: date)
+    }
+
+    func setActive(_ active: Bool, id: String, at date: Date = Date()) throws {
         var entries = try load()
         guard let index = entries.firstIndex(where: { $0.id == id }) else { throw AgentKnowledgeError.invalidEntry }
         var metadata = entries[index].metadata ?? AgentKnowledgeMetadata()
-        metadata.active = false
+        guard metadata.active != active else { return }
+        metadata.active = active
         metadata.updated = date
         entries[index].metadata = metadata
         try save(entries)

@@ -33,6 +33,9 @@ struct AgentKnowledgeLibraryView: View {
                                 confirmDisable = true
                             }
                             .disabled(saving)
+                        } else {
+                            Button("有効にする") { updateEntry(id: item.id, active: true) }
+                                .disabled(saving)
                         }
                     } label: {
                         VStack(alignment: .leading) {
@@ -133,16 +136,22 @@ struct AgentKnowledgeLibraryView: View {
     }
 
     @MainActor private func disableEntry() {
-        guard let id = disableID, !saving else { return }
+        guard let id = disableID else { return }
+        disableID = nil
+        updateEntry(id: id, active: false)
+    }
+
+    @MainActor private func updateEntry(id: String, active: Bool) {
+        guard !saving else { return }
         saving = true
         Task {
             defer { saving = false }
             do {
-                try await AgentKnowledgeStore.application.disable(id: id)
+                try await AgentKnowledgeStore.application.setActive(active, id: id)
                 message = nil
                 await reload()
             } catch {
-                message = "無効化を保存できませんでした。"
+                message = "知識の状態を保存できませんでした。"
             }
         }
     }
