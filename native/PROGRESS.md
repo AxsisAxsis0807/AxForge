@@ -718,3 +718,6 @@ DisableCpuMemArena and DisableMemPattern on fixed-model session options only; sy
 - 基準 `ba2c795b598aa53c53766dea5a8bbbc9e0d9294d`。[Core 53229840563](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229840563) は製品コアのコンパイル後、macOSがFoundationの一時領域をサンドボックス外に解決し失敗した。テストフィクスチャへ許可済みのディレクトリを明示で渡す。ネットワーク拒否と一時領域外書き込み拒否は維持する。
 - HEAD読取競合のほか、Actions attemptの取り違えとコンパイラ診断の食い違いを同じ隔離ランナー、模擬リモート、JSON証跡で扱う。すべてのケースがテストを通り、期待された結果が一度ずつ出た場合にのみ成果物を発行する。端末は同一のバイト照合で追加ケースも取り込み、参考証跡として表示する。未知のケースは拒否する。
 - ワークフローYAML・Bash・成果物生成Pythonの構文をローカル確認。macOS隔離実行、変更を含むIPAと実機は後続Runで確認する。任意の個別障害向けの安全な実行入力、個別障害での根本原因の再現、Phase I全件照合は実装残。自己開発移行未達、仮完成未達、正式完成未達、配布No-Go。
+- ローカルで実際の成果物生成コードを実行し、3件の完全な入力をJSON化できることと、1件しかない入力では成果物を作らず失敗することを確認した。これは生成処理の検証で、製品コアの隔離実行結果ではない。
+- 指定IPA [53229840585](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53229840585) は確認時点で `success`。共通ケース対応の実装 `a2d6fa302ca02b0bfeea91a44179eaa564c01c21` の [Core 53230429141](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53230429141) は `queued`、[IPA 53230429012](https://github.com/AxsisAxsis0807/AxForge/actions/runs/53230429012) は `queued`。
+- Phase Iの追加照合は `AGENT_EXECUTION_SPEC.md` の “Read-only evidence collection and isolated non-mutating tests only” を対象とした。固定3ケース、参照証跡の分離、アプリでの承認対象照合は実装済み・統合検証待ち。任意障害の隔離再現と全要求照合は未完了。次はCoreの実行結果と成果物を検査し、同じSHAのIPAと端末取り込みで照合する。通常0/5、最終0/10。
